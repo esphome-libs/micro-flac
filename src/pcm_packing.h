@@ -36,14 +36,21 @@ namespace micro_flac {
 /// 24-bit stereo, 32-bit stereo/mono) and falls back to a general path for
 /// other configurations.
 ///
+/// Packs `count` interleaved frames starting at `block_samples`, so a caller
+/// outputs part of a block by offsetting `block_samples` to the first frame
+/// and passing the block size as `stride`.
+///
 /// @param output_buffer    Destination for interleaved PCM samples
-/// @param block_samples    Decoded samples in planar layout [ch0...ch0, ch1...ch1, ...]
-/// @param block_size       Number of samples per channel in this block
-/// @param bits_per_sample     Bit depth of the decoded samples (e.g. 16, 24)
+/// @param block_samples    First decoded sample of channel 0 to pack, in planar layout:
+///                         channel j's sample i is at block_samples[j * stride + i]
+/// @param stride           Distance between channels in block_samples (the block size)
+/// @param count            Number of samples per channel (interleaved frames) to pack
+/// @param bits_per_sample  Bit depth of the decoded samples (e.g. 16, 24)
 /// @param num_channels     Number of audio channels
 /// @param output_32bit     If true, output all samples as 32-bit left-justified values
-void write_samples(uint8_t* output_buffer, const int32_t* block_samples, uint32_t block_size,
-                   uint32_t bits_per_sample, uint32_t num_channels, bool output_32bit);
+void write_samples(uint8_t* output_buffer, const int32_t* block_samples, uint32_t stride,
+                   uint32_t count, uint32_t bits_per_sample, uint32_t num_channels,
+                   bool output_32bit);
 
 // ============================================================================
 // Unpacking

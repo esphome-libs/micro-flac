@@ -277,14 +277,24 @@ public:
     /// 3 bytes for 24-bit), little-endian on every host. Use the int32_t* overload for
     /// uniform 32-bit output.
     ///
+    /// The output buffer must hold at least one interleaved frame (num_channels *
+    /// bytes_per_sample bytes); a smaller one returns FLAC_DECODER_ERROR_OUTPUT_TOO_SMALL.
+    /// A buffer of get_output_buffer_size_samples() samples (max_block_size * num_channels *
+    /// bytes_per_sample bytes) is recommended: it always takes a whole FLAC frame per call.
+    /// A smaller buffer receives as many whole interleaved frames as fit, and the following
+    /// calls output the rest of that FLAC frame before any more input is read: each returns
+    /// FLAC_DECODER_SUCCESS with bytes_consumed == 0 until get_pending_samples() is 0. The
+    /// frame is decoded only once; those calls only copy out the next part of it.
+    ///
     /// @param input Pointer to input data buffer (must not be null, even when input_len is 0)
     /// @param input_len Number of bytes available in input buffer
     /// @param output Pointer to output buffer for PCM samples (may be nullptr before HEADER_READY)
-    /// @param output_size_bytes Size of the output buffer in bytes
+    /// @param output_size_bytes Size of the output buffer in bytes (at least one interleaved frame)
     /// @param bytes_consumed [out] Number of input bytes consumed by this call
     /// @param samples_decoded [out] Number of total interleaved samples decoded (all channels)
     /// @return FLAC_DECODER_HEADER_READY when header is complete (allocate output buffer now)
-    ///         FLAC_DECODER_SUCCESS when a frame was decoded
+    ///         FLAC_DECODER_SUCCESS when samples were output (a whole frame, or with a
+    ///         buffer smaller than the frame, the part that fit)
     ///         FLAC_DECODER_NEED_MORE_DATA when more input is needed
     ///         FLAC_DECODER_END_OF_STREAM when decoding is complete
     ///         Negative error code on failure (call reset() before decoding a new stream)
@@ -315,7 +325,9 @@ public:
     /// @param input_len Number of bytes available in input buffer
     /// @param output Pointer to int32_t output buffer (may be nullptr before HEADER_READY)
     /// @param output_size_samples Size of the output buffer in samples (number of int32_t elements,
-    ///        all channels; e.g., stereo block_size=4096 → 8192 samples)
+    ///        all channels; e.g., stereo block_size=4096 → 8192 samples). At least num_channels;
+    ///        a buffer smaller than a frame is filled across calls as in the uint8_t* overload
+    ///        (get_output_buffer_size_samples() is the recommended full-frame size)
     /// @param bytes_consumed [out] Number of input bytes consumed by this call
     /// @param samples_decoded [out] Number of total interleaved samples decoded (all channels)
     /// @return Same result codes as the uint8_t* overload
@@ -343,10 +355,26 @@ public:
     // Output Buffer Helpers
     // ========================================
 
-    /// @brief Get required output buffer size in samples (max_block_size * num_channels)
+    /// @brief Get the recommended output buffer size in samples (max_block_size * num_channels)
+    ///
+    /// A buffer this size receives every frame in one decode() call. Smaller buffers (down to
+    /// one interleaved frame) also work; see decode().
+    ///
     /// @return Output buffer size in total samples (all channels)
     uint32_t get_output_buffer_size_samples() const {
         return this->stream_info_.max_block_size() * this->stream_info_.num_channels();
+    }
+
+    /// @brief Get the decoded samples still waiting to be output
+    ///
+    /// Nonzero only after decode() was given an output buffer smaller than the frame it
+    /// decoded. The next decode() calls output these samples first, consuming no input.
+    ///
+    /// @return Pending interleaved samples (frames * num_channels), 0 when nothing is pending
+    // Public API accessor; no in-tree library caller needs it, but consumers do.
+    // cppcheck-suppress unusedFunction
+    uint32_t get_pending_samples() const {
+        return this->pending_output_frames_ * this->stream_info_.num_channels();
     }
 
     // ========================================
@@ -526,22 +554,28 @@ private:
 
     /// @brief Native FLAC decode path
     FLACDecoderResult decode_native(const uint8_t* input, size_t input_len, uint8_t* output,
-                                    size_t& bytes_consumed, size_t& samples_decoded,
-                                    bool output_32bit);
+                                    size_t output_size, size_t& bytes_consumed,
+                                    size_t& samples_decoded, bool output_32bit);
 
 #ifndef MICRO_FLAC_DISABLE_OGG
     /// @brief Ogg FLAC decode path
     FLACDecoderResult decode_ogg(const uint8_t* input, size_t input_len, uint8_t* output,
-                                 size_t& bytes_consumed, size_t& samples_decoded,
-                                 bool output_32bit);
+                                 size_t output_size, size_t& bytes_consumed,
+                                 size_t& samples_decoded, bool output_32bit);
 #endif
 
     FLACDecoderResult read_header(const uint8_t* buffer, size_t buffer_length,
                                   size_t& bytes_consumed);
 
     FLACDecoderResult decode_frame(const uint8_t* buffer, size_t buffer_length,
-                                   uint8_t* output_buffer, uint32_t* num_samples,
-                                   bool output_32bit);
+                                   uint8_t* output_buffer, size_t output_size,
+                                   uint32_t* num_samples, bool output_32bit);
+
+    /// @brief Pack the decoded block's frames [first, first + count) into the output, as many
+    ///        whole interleaved frames as fit, and record the rest as pending
+    /// @return Frames (samples per channel) written
+    uint32_t output_block(uint8_t* output, size_t output_size, uint32_t first, uint32_t count,
+                          bool output_32bit);
 
     void reset_frame_state();
 
@@ -626,11 +660,10 @@ private:
         return error;
     }
 
-    /// @brief Get required output buffer size in bytes (accounts for 32-bit mode)
-    uint32_t get_output_buffer_size_bytes(bool output_32bit) const {
+    /// @brief Get the size in bytes of one interleaved output frame (accounts for 32-bit mode)
+    uint32_t get_output_frame_bytes(bool output_32bit) const {
         uint32_t bytes_per_sample = output_32bit ? 4 : this->stream_info_.bytes_per_sample();
-        return this->stream_info_.max_block_size() * this->stream_info_.num_channels() *
-               bytes_per_sample;
+        return this->stream_info_.num_channels() * bytes_per_sample;
     }
 
     size_t get_bytes_index() const {
@@ -650,6 +683,8 @@ private:
     uint32_t curr_frame_block_size_{0};       // Block size of current frame
     uint32_t curr_frame_channel_assign_{0};   // Channel assignment of current frame
     uint32_t curr_frame_bits_per_sample_{0};  // Bits per sample of current frame
+    uint32_t pending_output_offset_{0};       // Next frame of block_samples_ to output
+    uint32_t pending_output_frames_{0};       // Decoded frames not yet output
 
     // Decode buffers
     int32_t* block_samples_{nullptr};   // Working buffer for decoded samples (all channels)

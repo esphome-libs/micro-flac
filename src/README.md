@@ -214,7 +214,9 @@ Both assembly files are scheduled against the measured pipeline. On both cores a
 
 ### Output
 
-Output packing converts the internal planar 32-bit representation to interleaved PCM in the user's output buffer. The implementation is in `pcm_packing.cpp` with optimized fast paths dispatched by `write_samples()`:
+Output packing converts the internal planar 32-bit representation to interleaved PCM in the user's output buffer. The implementation is in `pcm_packing.cpp` with optimized fast paths dispatched by `write_samples()`, which packs any range of the block: it takes the first frame's samples, the channel stride (the block size) and the frame count separately.
+
+An output buffer smaller than the frame gets as many whole interleaved frames as fit (`output_block()`). The rest stays in `block_samples_` as pending output (`pending_output_offset_`, `pending_output_frames_`), and `decode_impl()` drains it at the top of each later call, before reading input or pulling an Ogg packet, so the frame is never decoded twice and `FLAC_DECODER_END_OF_STREAM` never comes while samples are pending. A full-size buffer costs one compare over the old path.
 
 **Native output mode** (bytes per sample matches bit depth):
 

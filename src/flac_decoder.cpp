@@ -147,6 +147,8 @@ void FLACDecoder::reset() {
     this->curr_frame_block_size_ = 0;
     this->curr_frame_channel_assign_ = 0;
     this->curr_frame_bits_per_sample_ = 0;
+    this->pending_output_offset_ = 0;
+    this->pending_output_frames_ = 0;
 
     // Reset input buffer state (stale pointers from the previous stream are not valid)
     this->buffer_ = nullptr;
@@ -239,14 +241,24 @@ FLACDecoderResult FLACDecoder::decode_impl(const uint8_t* input, size_t input_le
         // Fall through: remaining bytes after detection go to header parsing
     }
 
-    // Validate the output buffer at the API boundary, before delegating, so the Ogg demuxer
-    // never pulls a packet it can't output: null is a caller error, undersized a sizing error.
+    // Validate the output buffer at the API boundary, before delegating: null is a caller
+    // error, and a buffer that can't hold one interleaved frame a sizing error.
     if (this->decode_phase_ == DecodePhase::AUDIO) {
         if (output == nullptr) {
             return FLAC_DECODER_ERROR_INVALID_ARGUMENT;
         }
-        if (output_size < this->get_output_buffer_size_bytes(output_32bit)) {
+        if (output_size < this->get_output_frame_bytes(output_32bit)) {
             return FLAC_DECODER_ERROR_OUTPUT_TOO_SMALL;
+        }
+
+        // Finish outputting the last decoded frame before touching the input or the Ogg
+        // demuxer. The frame is already decoded, so this only packs the next range.
+        if (this->pending_output_frames_ != 0) {
+            const uint32_t frames =
+                this->output_block(output, output_size, this->pending_output_offset_,
+                                   this->pending_output_frames_, output_32bit);
+            samples_decoded = static_cast<size_t>(frames) * this->stream_info_.num_channels();
+            return FLAC_DECODER_SUCCESS;
         }
     }
 
@@ -258,13 +270,13 @@ FLACDecoderResult FLACDecoder::decode_impl(const uint8_t* input, size_t input_le
     FLACDecoderResult result = FLAC_DECODER_ERROR_INTERNAL;
 #ifndef MICRO_FLAC_DISABLE_OGG
     if (this->container_type_ == ContainerType::OGG_FLAC) {
-        result = this->decode_ogg(remaining_input, remaining_len, output, delegate_consumed,
-                                  samples_decoded, output_32bit);
+        result = this->decode_ogg(remaining_input, remaining_len, output, output_size,
+                                  delegate_consumed, samples_decoded, output_32bit);
     } else
 #endif
     {
-        result = this->decode_native(remaining_input, remaining_len, output, delegate_consumed,
-                                     samples_decoded, output_32bit);
+        result = this->decode_native(remaining_input, remaining_len, output, output_size,
+                                     delegate_consumed, samples_decoded, output_32bit);
     }
     bytes_consumed += delegate_consumed;
     return result;
@@ -327,8 +339,9 @@ const FLACMetadataBlock* FLACDecoder::get_metadata_block(FLACMetadataType type) 
 // ============================================================================
 
 FLACDecoderResult FLACDecoder::decode_native(const uint8_t* input, size_t input_len,
-                                             uint8_t* output, size_t& bytes_consumed,
-                                             size_t& samples_decoded, bool output_32bit) {
+                                             uint8_t* output, size_t output_size,
+                                             size_t& bytes_consumed, size_t& samples_decoded,
+                                             bool output_32bit) {
     bytes_consumed = 0;
     samples_decoded = 0;
 
@@ -379,7 +392,8 @@ FLACDecoderResult FLACDecoder::decode_native(const uint8_t* input, size_t input_
     if (this->decode_phase_ == DecodePhase::AUDIO) {
         // Output buffer is validated at the API boundary (decode_impl) before delegation.
         uint32_t num_samples = 0;
-        auto result = this->decode_frame(input, input_len, output, &num_samples, output_32bit);
+        auto result =
+            this->decode_frame(input, input_len, output, output_size, &num_samples, output_32bit);
         bytes_consumed = this->get_bytes_index();
 
         if (result == FLAC_DECODER_NEED_MORE_DATA) {
@@ -402,8 +416,8 @@ FLACDecoderResult FLACDecoder::decode_native(const uint8_t* input, size_t input_
 
 #ifndef MICRO_FLAC_DISABLE_OGG
 FLACDecoderResult FLACDecoder::decode_ogg(const uint8_t* input, size_t input_len, uint8_t* output,
-                                          size_t& bytes_consumed, size_t& samples_decoded,
-                                          bool output_32bit) {
+                                          size_t output_size, size_t& bytes_consumed,
+                                          size_t& samples_decoded, bool output_32bit) {
     bytes_consumed = 0;
     samples_decoded = 0;
 
@@ -481,8 +495,8 @@ FLACDecoderResult FLACDecoder::decode_ogg(const uint8_t* input, size_t input_len
         // Step 3: Delegate body bytes to decode_native for header/frame decoding
         size_t native_consumed = 0;
         size_t native_samples = 0;
-        auto result = this->decode_native(body, body_len, output, native_consumed, native_samples,
-                                          output_32bit);
+        auto result = this->decode_native(body, body_len, output, output_size, native_consumed,
+                                          native_samples, output_32bit);
         samples_decoded = native_samples;
 
         // The demuxer assumes all offered data is consumed (it auto-advances).
@@ -714,8 +728,8 @@ static bool reserve_buffer(T** buffer, size_t* capacity, size_t count) {
 }
 
 FLAC_HOT FLACDecoderResult FLACDecoder::decode_frame(const uint8_t* buffer, size_t buffer_length,
-                                                     uint8_t* output_buffer, uint32_t* num_samples,
-                                                     bool output_32bit) {
+                                                     uint8_t* output_buffer, size_t output_size,
+                                                     uint32_t* num_samples, bool output_32bit) {
     *num_samples = 0;
 
     // Allocate block_samples_ if this stream needs more than it holds
@@ -793,12 +807,11 @@ FLAC_HOT FLACDecoderResult FLACDecoder::decode_frame(const uint8_t* buffer, size
         this->frame_.stage = FrameDecodeStage::IDLE;
     }
 
-    // Output phase
+    // Output phase: output what fits; decode_impl() drains the rest on later calls
     if (this->frame_.stage == FrameDecodeStage::IDLE) {
-        *num_samples = this->curr_frame_block_size_ * this->stream_info_.num_channels();
-        write_samples(output_buffer, this->block_samples_, this->curr_frame_block_size_,
-                      this->curr_frame_bits_per_sample_, this->stream_info_.num_channels(),
-                      output_32bit);
+        const uint32_t frames = this->output_block(output_buffer, output_size, 0,
+                                                   this->curr_frame_block_size_, output_32bit);
+        *num_samples = frames * this->stream_info_.num_channels();
         return FLAC_DECODER_SUCCESS;
     }
 
@@ -807,7 +820,27 @@ FLAC_HOT FLACDecoderResult FLACDecoder::decode_frame(const uint8_t* buffer, size
     return FLAC_DECODER_ERROR_INTERNAL;
 }
 
+uint32_t FLACDecoder::output_block(uint8_t* output, size_t output_size, uint32_t first,
+                                   uint32_t count, bool output_32bit) {
+    // The caller has checked that output_size holds at least one interleaved frame
+    uint32_t frames = count;
+    const size_t frame_bytes = this->get_output_frame_bytes(output_32bit);
+    if (static_cast<size_t>(count) * frame_bytes > output_size) {
+        frames = static_cast<uint32_t>(output_size / frame_bytes);
+    }
+
+    write_samples(output, this->block_samples_ + first, this->curr_frame_block_size_, frames,
+                  this->curr_frame_bits_per_sample_, this->stream_info_.num_channels(),
+                  output_32bit);
+
+    this->pending_output_offset_ = first + frames;
+    this->pending_output_frames_ = count - frames;
+    return frames;
+}
+
 void FLACDecoder::reset_frame_state() {
+    this->pending_output_offset_ = 0;
+    this->pending_output_frames_ = 0;
     this->frame_ = FrameState{};
     this->subframe_ = SubframeState{};
     this->residual_ = ResidualState{};

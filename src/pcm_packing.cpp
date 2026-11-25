@@ -28,14 +28,14 @@ namespace micro_flac {
 // ============================================================================
 
 FLAC_OPTIMIZE_O3
-static void write_samples_nch(uint8_t* output_buffer, const int32_t* block_samples,
-                              uint32_t block_size, uint32_t bytes_per_sample, uint32_t shift_amount,
+static void write_samples_nch(uint8_t* output_buffer, const int32_t* block_samples, uint32_t stride,
+                              uint32_t count, uint32_t bytes_per_sample, uint32_t shift_amount,
                               uint32_t num_channels) {
     uint32_t output_index = 0;
 
-    for (uint32_t i = 0; i < block_size; i++) {
+    for (uint32_t i = 0; i < count; i++) {
         for (uint32_t j = 0; j < num_channels; j++) {
-            int32_t sample = block_samples[(j * block_size) + i];
+            int32_t sample = block_samples[(j * stride) + i];
             sample = wshl32(sample, shift_amount);
 
             for (uint32_t byte = 0; byte < bytes_per_sample; byte++) {
@@ -48,13 +48,13 @@ static void write_samples_nch(uint8_t* output_buffer, const int32_t* block_sampl
 
 FLAC_OPTIMIZE_O3
 static void write_samples_16bit_1ch(uint8_t* output_buffer, const int32_t* block_samples,
-                                    uint32_t block_size) {
+                                    uint32_t count) {
     // 16-bit mono fast path with pointer arithmetic and loop unrolling
     int16_t* output_samples = reinterpret_cast<int16_t*>(output_buffer);
     const int32_t* samples = block_samples;
 
     uint32_t i = 0;
-    const uint32_t unroll_limit = block_size & ~3U;  // Round down to multiple of 4
+    const uint32_t unroll_limit = count & ~3U;  // Round down to multiple of 4
 
     for (; i < unroll_limit; i += 4) {
         output_samples[i] = static_cast<int16_t>(samples[i]);
@@ -63,21 +63,21 @@ static void write_samples_16bit_1ch(uint8_t* output_buffer, const int32_t* block
         output_samples[i + 3] = static_cast<int16_t>(samples[i + 3]);
     }
 
-    for (; i < block_size; ++i) {
+    for (; i < count; ++i) {
         output_samples[i] = static_cast<int16_t>(samples[i]);
     }
 }
 
 FLAC_OPTIMIZE_O3
 static void write_samples_16bit_2ch(uint8_t* output_buffer, const int32_t* block_samples,
-                                    uint32_t block_size) {
+                                    uint32_t stride, uint32_t count) {
     // 16-bit stereo fast path with pointer arithmetic and 4-sample unrolling
     int16_t* output_samples = reinterpret_cast<int16_t*>(output_buffer);
     const int32_t* left = block_samples;
-    const int32_t* right = block_samples + block_size;
+    const int32_t* right = block_samples + stride;
 
     uint32_t i = 0;
-    const uint32_t unroll_limit = block_size & ~3U;  // Round down to multiple of 4
+    const uint32_t unroll_limit = count & ~3U;  // Round down to multiple of 4
 
     for (; i < unroll_limit; i += 4) {
         output_samples[0] = static_cast<int16_t>(left[i]);
@@ -91,7 +91,7 @@ static void write_samples_16bit_2ch(uint8_t* output_buffer, const int32_t* block
         output_samples += 8;
     }
 
-    for (; i < block_size; ++i) {
+    for (; i < count; ++i) {
         output_samples[0] = static_cast<int16_t>(left[i]);
         output_samples[1] = static_cast<int16_t>(right[i]);
         output_samples += 2;
@@ -100,7 +100,7 @@ static void write_samples_16bit_2ch(uint8_t* output_buffer, const int32_t* block
 
 FLAC_OPTIMIZE_O3
 static void write_samples_24bit_2ch_aligned(uint8_t* output_buffer, const int32_t* block_samples,
-                                            uint32_t block_size) {
+                                            uint32_t stride, uint32_t count) {
     // 24-bit stereo fast path for 4-byte-aligned buffers. Packs 2 stereo
     // pairs (12 bytes) into 3 uint32_t stores per iteration instead of 12
     // byte stores. Caller has verified output_buffer alignment.
@@ -110,10 +110,10 @@ static void write_samples_24bit_2ch_aligned(uint8_t* output_buffer, const int32_
     //   \------ word0 ------/     \------ word1 ------/     \------ word2 ------/
     uint32_t* out32 = reinterpret_cast<uint32_t*>(output_buffer);
     const int32_t* left = block_samples;
-    const int32_t* right = block_samples + block_size;
+    const int32_t* right = block_samples + stride;
 
     uint32_t i = 0;
-    const uint32_t unroll_limit = block_size & ~1U;
+    const uint32_t unroll_limit = count & ~1U;
 
     for (; i < unroll_limit; i += 2) {
         const uint32_t l0 = static_cast<uint32_t>(left[i]);
@@ -129,7 +129,7 @@ static void write_samples_24bit_2ch_aligned(uint8_t* output_buffer, const int32_
 
     // Odd-count tail: one stereo sample (6 bytes) remains. Fall back to byte
     // stores for the final pair to keep the 2-sample fast path simple.
-    if (i < block_size) {
+    if (i < count) {
         uint8_t* tail = reinterpret_cast<uint8_t*>(out32);
         const int32_t sample_l = left[i];
         const int32_t sample_r = right[i];
@@ -144,19 +144,19 @@ static void write_samples_24bit_2ch_aligned(uint8_t* output_buffer, const int32_
 
 FLAC_OPTIMIZE_O3
 static void write_samples_24bit_2ch(uint8_t* output_buffer, const int32_t* block_samples,
-                                    uint32_t block_size) {
+                                    uint32_t stride, uint32_t count) {
     // 24-bit stereo fast path with 2-sample unrolling (due to larger sample size)
     uint32_t output_index = 0;
     uint32_t i = 0;
-    const uint32_t unroll_limit = block_size & ~1U;  // Round down to multiple of 2
+    const uint32_t unroll_limit = count & ~1U;  // Round down to multiple of 2
 
     for (; i < unroll_limit; i += 2) {
         // Sample 0 - Left and Right channels
         int32_t sample_0_l = block_samples[i];
-        int32_t sample_0_r = block_samples[block_size + i];
+        int32_t sample_0_r = block_samples[stride + i];
         // Sample 1 - Left and Right channels
         int32_t sample_1_l = block_samples[i + 1];
-        int32_t sample_1_r = block_samples[block_size + i + 1];
+        int32_t sample_1_r = block_samples[stride + i + 1];
 
         // Direct 24-bit writes (little-endian)
         output_buffer[output_index++] = static_cast<uint8_t>(sample_0_l & 0xFF);
@@ -174,9 +174,9 @@ static void write_samples_24bit_2ch(uint8_t* output_buffer, const int32_t* block
         output_buffer[output_index++] = static_cast<uint8_t>((sample_1_r >> 16) & 0xFF);
     }
 
-    for (; i < block_size; ++i) {
+    for (; i < count; ++i) {
         int32_t sample_l = block_samples[i];
-        int32_t sample_r = block_samples[block_size + i];
+        int32_t sample_r = block_samples[stride + i];
 
         output_buffer[output_index++] = static_cast<uint8_t>(sample_l & 0xFF);
         output_buffer[output_index++] = static_cast<uint8_t>((sample_l >> 8) & 0xFF);
@@ -189,13 +189,13 @@ static void write_samples_24bit_2ch(uint8_t* output_buffer, const int32_t* block
 
 FLAC_OPTIMIZE_O3
 static void write_samples_32bit_1ch(uint8_t* output_buffer, const int32_t* block_samples,
-                                    uint32_t block_size, uint32_t shift_amount) {
+                                    uint32_t count, uint32_t shift_amount) {
     // 32-bit mono fast path with pointer arithmetic and loop unrolling
     int32_t* output_samples = reinterpret_cast<int32_t*>(output_buffer);
     const int32_t* samples = block_samples;
 
     uint32_t i = 0;
-    const uint32_t unroll_limit = block_size & ~3U;  // Round down to multiple of 4
+    const uint32_t unroll_limit = count & ~3U;  // Round down to multiple of 4
 
     for (; i < unroll_limit; i += 4) {
         output_samples[i] = wshl32(samples[i], shift_amount);
@@ -204,21 +204,21 @@ static void write_samples_32bit_1ch(uint8_t* output_buffer, const int32_t* block
         output_samples[i + 3] = wshl32(samples[i + 3], shift_amount);
     }
 
-    for (; i < block_size; ++i) {
+    for (; i < count; ++i) {
         output_samples[i] = wshl32(samples[i], shift_amount);
     }
 }
 
 FLAC_OPTIMIZE_O3
 static void write_samples_32bit_2ch(uint8_t* output_buffer, const int32_t* block_samples,
-                                    uint32_t block_size, uint32_t shift_amount) {
+                                    uint32_t stride, uint32_t count, uint32_t shift_amount) {
     // 32-bit stereo fast path with pointer arithmetic and 4-sample unrolling
     int32_t* output_samples = reinterpret_cast<int32_t*>(output_buffer);
     const int32_t* left = block_samples;
-    const int32_t* right = block_samples + block_size;
+    const int32_t* right = block_samples + stride;
 
     uint32_t i = 0;
-    const uint32_t unroll_limit = block_size & ~3U;  // Round down to multiple of 4
+    const uint32_t unroll_limit = count & ~3U;  // Round down to multiple of 4
 
     for (; i < unroll_limit; i += 4) {
         output_samples[0] = wshl32(left[i], shift_amount);
@@ -232,7 +232,7 @@ static void write_samples_32bit_2ch(uint8_t* output_buffer, const int32_t* block
         output_samples += 8;
     }
 
-    for (; i < block_size; ++i) {
+    for (; i < count; ++i) {
         output_samples[0] = wshl32(left[i], shift_amount);
         output_samples[1] = wshl32(right[i], shift_amount);
         output_samples += 2;
@@ -241,21 +241,21 @@ static void write_samples_32bit_2ch(uint8_t* output_buffer, const int32_t* block
 
 FLAC_OPTIMIZE_O3
 static void write_samples_32bit_nch(uint8_t* output_buffer, const int32_t* block_samples,
-                                    uint32_t block_size, uint32_t shift_amount,
+                                    uint32_t stride, uint32_t count, uint32_t shift_amount,
                                     uint32_t num_channels) {
     int32_t* output_samples = reinterpret_cast<int32_t*>(output_buffer);
     uint32_t output_index = 0;
 
-    for (uint32_t i = 0; i < block_size; ++i) {
+    for (uint32_t i = 0; i < count; ++i) {
         for (uint32_t ch = 0; ch < num_channels; ++ch) {
-            output_samples[output_index++] =
-                wshl32(block_samples[ch * block_size + i], shift_amount);
+            output_samples[output_index++] = wshl32(block_samples[ch * stride + i], shift_amount);
         }
     }
 }
 
-void write_samples(uint8_t* output_buffer, const int32_t* block_samples, uint32_t block_size,
-                   uint32_t bits_per_sample, uint32_t num_channels, bool output_32bit) {
+void write_samples(uint8_t* output_buffer, const int32_t* block_samples, uint32_t stride,
+                   uint32_t count, uint32_t bits_per_sample, uint32_t num_channels,
+                   bool output_32bit) {
     // Check output buffer alignment for fast paths that use reinterpret_cast.
     const bool aligned_4 = (reinterpret_cast<uintptr_t>(output_buffer) % 4) == 0;
     const bool aligned_2 = (reinterpret_cast<uintptr_t>(output_buffer) % 2) == 0;
@@ -267,14 +267,14 @@ void write_samples(uint8_t* output_buffer, const int32_t* block_samples, uint32_
         uint32_t shift_amount = 32 - bits_per_sample;
 
         if (aligned_4 && num_channels == 1) {
-            write_samples_32bit_1ch(output_buffer, block_samples, block_size, shift_amount);
+            write_samples_32bit_1ch(output_buffer, block_samples, count, shift_amount);
         } else if (aligned_4 && num_channels == 2) {
-            write_samples_32bit_2ch(output_buffer, block_samples, block_size, shift_amount);
+            write_samples_32bit_2ch(output_buffer, block_samples, stride, count, shift_amount);
         } else if (aligned_4) {
-            write_samples_32bit_nch(output_buffer, block_samples, block_size, shift_amount,
+            write_samples_32bit_nch(output_buffer, block_samples, stride, count, shift_amount,
                                     num_channels);
         } else {
-            write_samples_nch(output_buffer, block_samples, block_size, 4, shift_amount,
+            write_samples_nch(output_buffer, block_samples, stride, count, 4, shift_amount,
                               num_channels);
         }
     } else {
@@ -289,16 +289,16 @@ void write_samples(uint8_t* output_buffer, const int32_t* block_samples, uint32_
         const bool native_stores = FLAC_LITTLE_ENDIAN != 0;
 
         if (native_stores && aligned_2 && bits_per_sample == 16 && num_channels == 1) {
-            write_samples_16bit_1ch(output_buffer, block_samples, block_size);
+            write_samples_16bit_1ch(output_buffer, block_samples, count);
         } else if (native_stores && aligned_2 && bits_per_sample == 16 && num_channels == 2) {
-            write_samples_16bit_2ch(output_buffer, block_samples, block_size);
+            write_samples_16bit_2ch(output_buffer, block_samples, stride, count);
         } else if (native_stores && aligned_4 && bits_per_sample == 24 && num_channels == 2) {
-            write_samples_24bit_2ch_aligned(output_buffer, block_samples, block_size);
+            write_samples_24bit_2ch_aligned(output_buffer, block_samples, stride, count);
         } else if (bits_per_sample == 24 && num_channels == 2) {
-            write_samples_24bit_2ch(output_buffer, block_samples, block_size);
+            write_samples_24bit_2ch(output_buffer, block_samples, stride, count);
         } else {
             uint32_t bytes_per_sample = (bits_per_sample + 7) / 8;
-            write_samples_nch(output_buffer, block_samples, block_size, bytes_per_sample,
+            write_samples_nch(output_buffer, block_samples, stride, count, bytes_per_sample,
                               shift_amount, num_channels);
         }
     }
