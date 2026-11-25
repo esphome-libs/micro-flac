@@ -52,6 +52,7 @@ python3 test_flac_decoder.py --format flac              # Native FLAC only
 python3 test_flac_decoder.py --format ogg               # Ogg FLAC only
 python3 test_flac_decoder.py --mode streaming            # Streaming tests only
 python3 test_flac_decoder.py --chunk-sizes 1,64,4096     # Custom chunk sizes
+python3 test_flac_decoder.py --mode partial              # Output buffers smaller than a block (1,7,100,max-1 frames)
 ```
 
 ```bash
