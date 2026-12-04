@@ -53,6 +53,9 @@ cppcheck \
     -i examples/decode_benchmark/.pio \
     -i examples/encode_benchmark/.pio \
     -i examples/test_lpc_asm/.pio \
+    -i examples/decode_benchmark/build \
+    -i examples/encode_benchmark/build \
+    -i examples/test_lpc_asm/build \
     -I include \
     -I src \
     -I lib/micro-ogg-demuxer/include \

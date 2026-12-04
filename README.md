@@ -325,9 +325,10 @@ python3 test_flac_decoder.py
 Tests validate bit-perfect PCM output, MD5 signatures, various bit depths (8-32; the encoder's round-trip suite covers 4-7), sample rates, channel counts (1-8), embedded album art, byte-by-byte streaming, and Ogg FLAC containers. See [host_examples/flac_to_wav/TESTING.md](host_examples/flac_to_wav/TESTING.md) for full test suite details, test categories, and troubleshooting.
 
 ```bash
-# ESP32 benchmark
+# ESP32 benchmark (ESP-IDF; see examples/decode_benchmark/README.md)
 cd examples/decode_benchmark
-pio run -e esp32s3 -t upload -t monitor
+idf.py -B build/esp32s3 -DSDKCONFIG=build/esp32s3/sdkconfig set-target esp32s3 build
+idf.py -B build/esp32s3 -p /dev/ttyUSB0 flash monitor
 ```
 
 The encoder is validated with a round-trip suite: synthetic and real-audio WAV sources are encoded, decoded back with the decoder above (and, when available, `ffmpeg`/`flac`), and checked for bit-exact PCM.
@@ -347,9 +348,10 @@ ctest --test-dir build
 ```
 
 ```bash
-# ESP32 benchmark
+# ESP32 benchmark (ESP-IDF; see examples/encode_benchmark/README.md)
 cd examples/encode_benchmark
-pio run -e esp32s3 -t upload -t monitor
+idf.py -B build/esp32s3 -DSDKCONFIG=build/esp32s3/sdkconfig set-target esp32s3 build
+idf.py -B build/esp32s3 -p /dev/ttyUSB0 flash monitor
 ```
 
 ## Advanced Features

@@ -28,18 +28,17 @@ cmake -B build && cmake --build build
 cmake -DENABLE_SANITIZERS=ON -B build && cmake --build build
 ```
 
-### ESP32 Build (PlatformIO)
+### ESP32 Build (ESP-IDF)
+
+The ESP32 apps in `examples/` build with `idf.py` (CI: ESP-IDF v5.5), one build directory per target with its `sdkconfig` inside. ESP-IDF names a component after its directory, so the checkout must be named `micro-flac`.
 
 ```bash
-cd examples/decode_benchmark
-pio run -e esp32s3                          # Build only
-pio run -e esp32s3 -t upload -t monitor     # Build, flash, and monitor
-```
+cd examples/decode_benchmark                # or encode_benchmark, test_lpc_asm
+idf.py -B build/esp32s3 -DSDKCONFIG=build/esp32s3/sdkconfig set-target esp32s3 build   # Configure + build
+idf.py -B build/esp32s3 -p /dev/ttyUSB0 flash monitor                                  # Flash and monitor
 
-```bash
-cd examples/encode_benchmark
-pio run -e esp32s3                          # Build only
-pio run -e esp32s3 -t upload -t monitor     # Build, flash, and monitor
+# decode_benchmark's 24-bit clip (ESP32-S3/P4 only: needs the 16 MB partition table)
+idf.py -B build/esp32s3_24bit -DSDKCONFIG=build/esp32s3_24bit/sdkconfig -DBENCHMARK_INCLUDE_24BIT=ON set-target esp32s3 build
 ```
 
 ### Run Tests
@@ -113,7 +112,8 @@ python3 test_flac_encoder.py --skip-lpc --skip-partitions  # Skip the LPC and Ri
 
    ```bash
    cd examples/decode_benchmark
-   pio run -e esp32s3 -t upload -t monitor
+   idf.py -B build/esp32s3 -DSDKCONFIG=build/esp32s3/sdkconfig set-target esp32s3 build
+   idf.py -B build/esp32s3 -p /dev/ttyUSB0 flash monitor
    ```
 
 3. **Encoder host tests**:
@@ -138,7 +138,8 @@ python3 test_flac_encoder.py --skip-lpc --skip-partitions  # Skip the LPC and Ri
 
    ```bash
    cd examples/encode_benchmark
-   pio run -e esp32s3 -t upload -t monitor
+   idf.py -B build/esp32s3 -DSDKCONFIG=build/esp32s3/sdkconfig set-target esp32s3 build
+   idf.py -B build/esp32s3 -p /dev/ttyUSB0 flash monitor
    ```
 
 ### Debugging decode issues

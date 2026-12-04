@@ -22,25 +22,15 @@ The benchmark reuses `test_audio_flac.h` from the `decode_benchmark` example (a 
 
 ## Building and Running
 
-### PlatformIO
+The project takes the library from this repository through `EXTRA_COMPONENT_DIRS` in `CMakeLists.txt`. ESP-IDF names a component after its directory, so the repository checkout must be named micro-flac, the default git clone name. CI builds it with ESP-IDF v5.5. From this directory, with one build directory per target:
 
 ```bash
-# Build and flash for ESP32-S3
-pio run -e esp32s3 -t upload -t monitor
-
-# Build and flash for ESP32-P4
-pio run -e esp32p4 -t upload -t monitor
+# ESP32-S3 or ESP32-P4
+idf.py -B build/esp32s3 -DSDKCONFIG=build/esp32s3/sdkconfig set-target esp32s3 build
+idf.py -B build/esp32s3 -p /dev/ttyUSB0 flash monitor
 ```
 
-### ESP-IDF
-
-```bash
-idf.py set-target esp32s3   # or esp32p4
-idf.py build
-idf.py flash monitor
-```
-
-When switching targets in an existing build directory, run `idf.py fullclean` (or delete `sdkconfig`) first.
+ESP-IDF adds the target's `sdkconfig.defaults.<target>` on its own. Each build keeps its `sdkconfig` in its build directory, so targets build side by side; after the first build, `-B` alone finds the right one.
 
 ## Expected Output
 
@@ -178,7 +168,6 @@ encode_benchmark/
 │   └── main.cpp                # Benchmark code (test clip decode + encode timing)
 ├── CMakeLists.txt              # ESP-IDF project file
 ├── partitions_4mb.csv          # Partition table with a ~4 MB app partition
-├── platformio.ini              # PlatformIO configuration
 ├── sdkconfig.defaults          # ESP-IDF settings
 ├── sdkconfig.defaults.esp32s3  # ESP32-S3 specific settings
 ├── sdkconfig.defaults.esp32p4  # ESP32-P4 specific settings

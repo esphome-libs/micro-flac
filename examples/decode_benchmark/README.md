@@ -54,28 +54,20 @@ Use public domain music from [Musopen on Archive.org](https://archive.org/detail
 
 ## Building and Running
 
-### PlatformIO
+The project takes the library from this repository through `EXTRA_COMPONENT_DIRS` in `CMakeLists.txt`. ESP-IDF names a component after its directory, so the repository checkout must be named micro-flac, the default git clone name. CI builds it with ESP-IDF v5.5. From this directory, with one build directory per target:
 
 ```bash
-# Build and flash for ESP32
-pio run -e esp32 -t upload -t monitor
+# ESP32, ESP32-S3 or ESP32-P4
+idf.py -B build/esp32s3 -DSDKCONFIG=build/esp32s3/sdkconfig set-target esp32s3 build
+idf.py -B build/esp32s3 -p /dev/ttyUSB0 flash monitor
 
-# Build and flash for ESP32-S3
-pio run -e esp32s3 -t upload -t monitor
-pio run -e esp32s3_24bit -t upload -t monitor
-
-# Build and flash for ESP32-P4
-pio run -e esp32p4 -t upload -t monitor
-pio run -e esp32p4_24bit -t upload -t monitor
+# With the 24-bit clip (ESP32-S3 or ESP32-P4, which use the 16 MB partition table)
+idf.py -B build/esp32s3_24bit -DSDKCONFIG=build/esp32s3_24bit/sdkconfig \
+    -DBENCHMARK_INCLUDE_24BIT=ON set-target esp32s3 build
+idf.py -B build/esp32s3_24bit -p /dev/ttyUSB0 flash monitor
 ```
 
-### ESP-IDF
-
-```bash
-idf.py set-target esp32   # or esp32s3
-idf.py build
-idf.py flash monitor
-```
+ESP-IDF adds the target's `sdkconfig.defaults.<target>` on its own. Each build keeps its `sdkconfig` in its build directory, so targets build side by side; after the first build, `-B` alone finds the right one.
 
 ## Expected Output
 
@@ -180,7 +172,7 @@ Performance varies based on:
 
 ### ESP32 flash and PSRAM clocks
 
-The `esp32` environment runs flash at 80 MHz in DIO mode (`CONFIG_ESPTOOLPY_FLASHFREQ_80M` in `sdkconfig.defaults.esp32`, `board_build.f_flash` in `platformio.ini`), and PSRAM at 80 MHz. ESP-IDF only offers 80 MHz PSRAM with 80 MHz flash: at 40 MHz flash, `CONFIG_SPIRAM_SPEED_80M` silently falls back to 40 MHz.
+The ESP32 build runs flash at 80 MHz in DIO mode (`CONFIG_ESPTOOLPY_FLASHFREQ_80M` in `sdkconfig.defaults.esp32`), and PSRAM at 80 MHz. ESP-IDF only offers 80 MHz PSRAM with 80 MHz flash: at 40 MHz flash, `CONFIG_SPIRAM_SPEED_80M` silently falls back to 40 MHz.
 
 Measured on an ESP32 (rev v1.0), 16-bit clip, full frame, decode speed as a multiple of real time (`1 / RTF`), CRC off / on:
 
@@ -197,7 +189,7 @@ Caveats before using these settings in an application:
 - Some ESP32-WROVER-B and -E batches run flash at 80 MHz but PSRAM only at 40 MHz, and fail at boot with "PSRAM chip not found or not supported" ([forum report](https://esp32.com/viewtopic.php?p=86792)). Set `CONFIG_SPIRAM_SPEED_40M=y` on those boards.
 - QIO is another 6-7% faster but needs the flash's WP/HD pins wired for quad mode, which DIO does not. In a QIO build `CONFIG_ESPTOOLPY_FLASHMODE` still reads "dio" (the bootloader switches modes); the boot log's `SPI Mode : QIO` confirms it.
 - With some 32 Mbit PSRAM chips at 80 MHz, ESP-IDF uses an SPI peripheral (HSPI or VSPI, `CONFIG_SPIRAM_OCCUPY_*_HOST`) to output the PSRAM clock, so the application cannot use it.
-- An existing generated `sdkconfig.esp32` keeps its old clock settings: delete it once to pick up these defaults.
+- An existing `build/esp32/sdkconfig` keeps its old clock settings: delete it once to pick up these defaults.
 
 ## File Structure
 
@@ -210,8 +202,10 @@ decode_benchmark/
 │   └── test_audio_flac_24bit.h # Generated 24-bit FLAC data header
 ├── CMakeLists.txt             # ESP-IDF project file
 ├── convert_flac.py            # FLAC to C header converter
-├── platformio.ini             # PlatformIO configuration
+├── partitions_4mb.csv         # Partition table with a ~4 MB app partition (ESP32)
+├── partitions_16mb.csv        # Partition table with an ~8 MB app partition (ESP32-S3, ESP32-P4)
 ├── sdkconfig.defaults         # ESP-IDF settings
+├── sdkconfig.defaults.<target> # Per-target settings (flash size, clocks, PSRAM, partition table)
 └── README.md                  # This file
 ```
 
