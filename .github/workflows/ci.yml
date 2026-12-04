@@ -318,50 +318,47 @@ jobs:
           UBSAN_OPTIONS: halt_on_error=1
         run: ./tests/fuzz/build/fuzz_flac_decode
 
-  platformio:
-    name: PlatformIO Build
+  # The ESP32 apps in examples/, built as their READMEs build them: one build directory per
+  # target with its sdkconfig inside (ESP-IDF adds the target's sdkconfig.defaults.<target>).
+  # A build name ending in _24bit also compiles decode_benchmark's 24-bit clip.
+  esp-idf:
+    name: ESP-IDF Build (${{ matrix.example }})
     runs-on: ubuntu-26.04
     timeout-minutes: 30
+    container: espressif/idf:v5.5.6
     strategy:
+      fail-fast: false
       matrix:
         include:
           - example: decode_benchmark
-            environments: esp32,esp32s3
+            builds: esp32 esp32s3 esp32s3_24bit
           - example: encode_benchmark
-            environments: esp32s3,esp32p4
+            builds: esp32s3 esp32p4
           - example: test_lpc_asm
-            environments: esp32,esp32s3
+            builds: esp32 esp32s3
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: false
 
       - name: Initialize library submodules
-        run: git submodule update --init --depth 1 lib/micro-ogg-demuxer
-
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: '3.12'
-
-      - name: Cache PlatformIO
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.platformio
-            examples/${{ matrix.example }}/.pio
-          key: pio-${{ matrix.example }}-${{ hashFiles(format('examples/{0}/platformio.ini', matrix.example)) }}
-          restore-keys: |
-            pio-${{ matrix.example }}-
-
-      - name: Install PlatformIO
-        run: pip install platformio
+        run: |
+          git config --global --add safe.directory '*'
+          git submodule update --init --depth 1 lib/micro-ogg-demuxer
 
       - name: Build ${{ matrix.example }}
+        shell: bash
+        env:
+          EXAMPLE: ${{ matrix.example }}
+          BUILDS: ${{ matrix.builds }}
         run: |
-          IFS=',' read -ra ENVS <<< "${{ matrix.environments }}"
-          for env in "${ENVS[@]}"; do
-            echo "Building environment: $env"
-            pio run -d examples/${{ matrix.example }} -e "$env"
+          . "$IDF_PATH/export.sh"
+          cd "examples/$EXAMPLE"
+          for b in $BUILDS; do
+            echo "Building $b"
+            extra=()
+            if [[ "$b" == *_24bit ]]; then extra=(-DBENCHMARK_INCLUDE_24BIT=ON); fi
+            idf.py -B "build/$b" -DSDKCONFIG="build/$b/sdkconfig" "${extra[@]}" set-target "${b%%_*}" build
           done
 
   # Single aggregating status for branch protection: require only "CI success" instead of every job.
@@ -380,7 +377,7 @@ jobs:
       - encoder-test
       - encoder-switches
       - fuzz
-      - platformio
+      - esp-idf
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     steps:
