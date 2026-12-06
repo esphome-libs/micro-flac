@@ -73,24 +73,17 @@ FLACMetadataBlock& FLACMetadataBlock::operator=(FLACMetadataBlock&& other) noexc
 // ============================================================================
 
 // NOLINTBEGIN(readability-magic-numbers) -- byte offsets per FLAC STREAMINFO spec
-void FLACStreamInfo::set_format(uint32_t rate, uint32_t channels, uint32_t depth,
-                                bool keep_totals) {
+void FLACStreamInfo::set_format(uint32_t rate, uint32_t channels, uint32_t depth) {
     // Bytes 10-13: sample_rate(20) | channels-1(3) | bps-1(5) | total_samples(36), the low 4
-    // bits of byte 13 starting total_samples. Unless keep_totals, total samples and the MD5
-    // are cleared to 0 ("unknown"): they describe the whole stream, not the segment after
-    // the change.
+    // bits of byte 13 starting total_samples. The total sample count and MD5 are kept: they
+    // describe the whole stream, whatever its format changes.
     const uint32_t channels_code = channels - 1;
     const uint32_t bps_code = depth - 1;
     this->raw_[10] = static_cast<uint8_t>(rate >> 12);
     this->raw_[11] = static_cast<uint8_t>(rate >> 4);
     this->raw_[12] =
         static_cast<uint8_t>(((rate & 0x0F) << 4) | (channels_code << 1) | (bps_code >> 4));
-    if (keep_totals) {
-        this->raw_[13] = static_cast<uint8_t>(((bps_code & 0x0F) << 4) | (this->raw_[13] & 0x0F));
-    } else {
-        this->raw_[13] = static_cast<uint8_t>((bps_code & 0x0F) << 4);
-        std::memset(this->raw_ + 14, 0, RAW_SIZE - 14);
-    }
+    this->raw_[13] = static_cast<uint8_t>(((bps_code & 0x0F) << 4) | (this->raw_[13] & 0x0F));
 }
 // NOLINTEND(readability-magic-numbers)
 
@@ -191,7 +184,6 @@ void FLACDecoder::reset() {
 
     // Reset decoder flags
     this->out_of_data_ = false;
-    this->audio_started_ = false;
 
     // Reset all streaming decode state machines
     this->frame_ = FrameState{};
@@ -850,10 +842,8 @@ FLAC_HOT FLACDecoderResult FLACDecoder::decode_frame(const uint8_t* buffer, size
                 this->streaminfo_sample_rate_ = this->stream_info_.sample_rate();
                 this->streaminfo_bits_per_sample_ = this->stream_info_.bits_per_sample();
             }
-            // Before any audio, the change corrects a wrong STREAMINFO, whose total sample
-            // count and MD5 still cover the whole stream
             this->stream_info_.set_format(this->curr_frame_sample_rate_, this->curr_frame_channels_,
-                                          this->curr_frame_bits_per_sample_, !this->audio_started_);
+                                          this->curr_frame_bits_per_sample_);
             this->pending_output_offset_ = 0;
             this->pending_output_frames_ = this->curr_frame_block_size_;
             return FLAC_DECODER_STREAM_INFO_CHANGED;
@@ -872,7 +862,6 @@ FLAC_HOT FLACDecoderResult FLACDecoder::decode_frame(const uint8_t* buffer, size
 uint32_t FLACDecoder::output_block(uint8_t* output, size_t output_size, uint32_t first,
                                    uint32_t count, bool output_32bit) {
     // The caller has checked that output_size holds at least one interleaved frame
-    this->audio_started_ = true;
     uint32_t frames = count;
     const size_t frame_bytes = this->get_output_frame_bytes(output_32bit);
     if (static_cast<size_t>(count) * frame_bytes > output_size) {

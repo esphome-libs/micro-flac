@@ -108,7 +108,7 @@ Files with uncommon or exotic features of the FLAC format
 - Changes to streaming settings (sample rate, number of channels, bit depth) - passes, one WAV file per format (see below)
 - Files starting with frame header or unparseable data - fails (requires STREAMINFO)
 
-These files have no MD5, and ffmpeg's single WAV resamples and remixes the whole stream to its first format, so it can't serve as the reference. The test script runs `flac_to_wav --split-on-format-change`, cuts the FLAC file at the frames where the format changes (confirming each frame boundary by its CRC-16), and compares each WAV segment with ffmpeg's decode of the matching piece. It also checks that without the flag `flac_to_wav` stops and names it. The streaming and Ogg passes include these four files too (the Ogg versions are ffmpeg stream copies, one frame per packet).
+These files have no MD5, and ffmpeg's single WAV resamples and remixes the whole stream to its first format, so it can't serve as the reference. The test script runs `flac_to_wav --split-on-format-change`, cuts the FLAC file at the frames where the format changes (confirming each frame boundary by its CRC-16), and compares each WAV segment with ffmpeg's decode of the matching piece. These files carry no MD5, so the script also writes the MD5 RFC 9639 defines (computed from ffmpeg's decode of each piece) into a copy of each file, and checks that `flac_to_wav` verifies it straight through the changes and rejects it once altered. It also checks that without the flag `flac_to_wav` stops and names it. The streaming and Ogg passes include these four files too (the Ogg versions are ffmpeg stream copies, one frame per packet).
 
 ### 3. faulty (11 files)
 

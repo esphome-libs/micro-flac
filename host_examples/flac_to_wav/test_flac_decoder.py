@@ -319,6 +319,41 @@ def compare_segments_with_reference(segments, reference_wav):
     return True, f"PASS - {len(segments)} format segments match normal decode"
 
 
+def check_md5_across_changes(flac_file, work_dir):
+    """The uncommon format-change files carry no MD5. Stamp a copy with the MD5 RFC 9639
+    Section 8.2 defines, computed from ffmpeg's decode of each piece (every frame's samples
+    at that frame's own channel count and bit depth, signed little-endian, sign-extended to
+    whole bytes), and check that flac_to_wav verifies it straight through the changes, and
+    rejects it once altered. Expects compare_segments_with_ffmpeg() to have run first.
+    Returns an error message, or None when both checks behave."""
+    data = Path(flac_file).read_bytes()
+    if data[:4] != b'fLaC' or data[4] & 0x7F != 0:
+        return "STREAMINFO is not the first metadata block"
+    md5 = hashlib.md5()
+    for piece, (_, _, bps) in split_at_format_changes(flac_file, work_dir):
+        if bps not in (8, 16, 24, 32):
+            return f"no MD5 reference for {bps}-bit audio"
+        pcm = extract_pcm_from_wav(work_dir / f"{piece.stem}.ffmpeg.wav")
+        if pcm is None:
+            return f"missing ffmpeg decode of {piece.name}"
+        # 1-byte WAV samples are unsigned; the MD5 takes them signed
+        md5.update(bytes(b ^ 0x80 for b in pcm) if bps == 8 else pcm)
+    digest = md5.digest()
+
+    md5_offset = 8 + 18  # "fLaC", the block header, then the MD5 at STREAMINFO byte 18
+    for label, stamp, expected in (("correct", digest, "Result: PASS"),
+                                   ("altered", bytes([digest[0] ^ 1]) + digest[1:], "Result: FAIL")):
+        stamped = work_dir / f"{Path(flac_file).stem}.md5-{label}.flac"
+        stamped.write_bytes(data[:md5_offset] + stamp + data[md5_offset + 16:])
+        out = work_dir / f"{Path(flac_file).stem}.md5-{label}.wav"
+        remove_segment_files(out)
+        ok, stdout, stderr = run_command(
+            f'"{FLAC_TO_WAV}" --split-on-format-change "{stamped}" "{out}"')
+        if not ok or expected not in stdout:
+            return f"{label} MD5 across format changes: expected '{expected}'"
+    return None
+
+
 def check_format_change_needs_flag(flac_file, work_dir):
     """Without --split-on-format-change, flac_to_wav must stop and name the flag.
     Returns an error message, or None when it behaves."""
@@ -436,6 +471,13 @@ def test_single_file(flac_file, category):
         result.test_passed, result.comparison_result = compare_segments_with_ffmpeg(
             flac_file, segments, work_dir)
         result.pcm_match = result.test_passed
+        if result.test_passed:
+            md5_error = check_md5_across_changes(flac_file, work_dir)
+            if md5_error:
+                result.test_passed = False
+                result.comparison_result = f"FAIL - {md5_error}"
+            else:
+                result.comparison_result += " + MD5 verified across the changes"
         flag_error = check_format_change_needs_flag(flac_file, work_dir)
         if flag_error and result.test_passed:
             result.test_passed = False

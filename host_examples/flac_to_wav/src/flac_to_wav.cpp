@@ -322,16 +322,10 @@ static bool update_wav_header(const char* output_file, long header_end_pos,
     return close_checked(f) && written;
 }
 
-static void verify_md5(MD5& md5_ctx, const uint8_t (&md5_sig)[16], bool md5_all_zero,
-                       bool format_changed) {
+static void verify_md5(MD5& md5_ctx, const uint8_t (&md5_sig)[16], bool md5_all_zero) {
     std::printf("\n=== MD5 Verification ===\n");
     if (md5_all_zero) {
         std::printf("Status: SKIPPED (no MD5 signature in file)\n");
-        return;
-    }
-    if (format_changed) {
-        // STREAMINFO's MD5 can't describe a stream whose sample format changes
-        std::printf("Status: SKIPPED (stream format changed mid-stream)\n");
         return;
     }
 
@@ -412,7 +406,6 @@ int main(int argc, char* argv[]) {  // NOLINT(bugprone-exception-escape)
         uint64_t samples_per_channel{0};
     };
     std::vector<Segment> segments;
-    bool format_changed = false;
 
     // WAV size cap: never write PCM past the 32-bit RIFF size limit (~4 GiB).
     uint32_t wav_frame_bytes_out = 0;
@@ -441,7 +434,9 @@ int main(int argc, char* argv[]) {  // NOLINT(bugprone-exception-escape)
         sample_rate = stream_info.sample_rate();
         num_channels = stream_info.num_channels();
         bits_per_sample = stream_info.bits_per_sample();
-        total_samples = stream_info.total_samples_per_channel();
+        // STREAMINFO's total covers the whole stream, so it sizes only the first segment's header
+        // (close_segment() fixes it if a change cuts the segment short); later ones are unknown
+        total_samples = segments.empty() ? stream_info.total_samples_per_channel() : 0;
 
         size_t output_samples = decoder.get_output_buffer_size_samples();
         if (output_frames > 0) {
@@ -698,7 +693,6 @@ int main(int argc, char* argv[]) {  // NOLINT(bugprone-exception-escape)
                 if (!close_segment()) {
                     return Step::FAIL;
                 }
-                format_changed = true;
                 if (!open_segment()) {
                     return Step::FAIL;
                 }
@@ -809,7 +803,9 @@ int main(int argc, char* argv[]) {  // NOLINT(bugprone-exception-escape)
         std::printf("Output file: %s\n", output_file);
     }
 
-    verify_md5(md5_ctx, md5_sig, md5_all_zero, format_changed);
+    // The MD5 covers the whole stream: each frame's samples at that frame's own channel count
+    // and bit depth, so it is accumulated straight through any format changes
+    verify_md5(md5_ctx, md5_sig, md5_all_zero);
 
     return 0;
 }

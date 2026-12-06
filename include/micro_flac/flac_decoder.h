@@ -150,19 +150,18 @@ struct FLACMetadataBlock {
 ///   [18..33] MD5 signature   (128 bits)
 ///
 /// After a mid-stream format change (FLAC_DECODER_STREAM_INFO_CHANGED), sample_rate(),
-/// num_channels() and bits_per_sample() report the new format, and total_samples_per_channel()
-/// and md5_signature() read as unknown (0): the file's values cover the whole stream, not the
-/// segment that follows the change. A change reported for the first frame, before any audio,
-/// means STREAMINFO's format was wrong; total_samples_per_channel() and md5_signature() then
-/// keep the file's values, which still describe the whole stream.
+/// num_channels() and bits_per_sample() report the new format. total_samples_per_channel() and
+/// md5_signature() keep the file's values: they describe the whole stream (RFC 9639 Section
+/// 8.2), and the MD5 covers every frame's samples at that frame's own channel count and bit
+/// depth.
 class FLACStreamInfo {
     friend class FLACDecoder;
 
     static constexpr size_t RAW_SIZE = 34;  // Size of raw STREAMINFO block
     uint8_t raw_[RAW_SIZE]{};               // Raw STREAMINFO bytes
 
-    /// @brief Adopt a format change, clearing the total sample count and MD5 unless keep_totals
-    void set_format(uint32_t rate, uint32_t channels, uint32_t depth, bool keep_totals);
+    /// @brief Adopt a format change: the rate, channel count and depth; the rest is unchanged
+    void set_format(uint32_t rate, uint32_t channels, uint32_t depth);
 
 public:
     uint32_t min_block_size() const {
@@ -762,7 +761,6 @@ private:
     // Decoder flags
     bool out_of_data_{false};      // Flag indicating end of input data reached
     bool enable_crc_check_{true};  // Flag to enable/disable CRC validation
-    bool audio_started_{false};    // A frame has been output (a format change starts a segment)
 
     // Container detection state
     ContainerType container_type_{ContainerType::UNKNOWN};

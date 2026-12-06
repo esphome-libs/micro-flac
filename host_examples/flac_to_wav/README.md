@@ -73,14 +73,14 @@ Error: stream format changed after frame 40: 32000 Hz, 2 channels, 16-bit -> 240
   Pass --split-on-format-change to write each format to its own WAV file
 ```
 
-With `--split-on-format-change`, each change starts a new file: the first segment keeps the given name and later ones get `.1`, `.2`, ... before the extension (`song.wav`, `song.1.wav`, `song.2.wav`). A change back to an earlier format still starts a new file. The run ends with one line per file, and skips the MD5 check, since STREAMINFO's MD5 can't describe a stream whose format changes:
+With `--split-on-format-change`, each change starts a new file: the first segment keeps the given name and later ones get `.1`, `.2`, ... before the extension (`song.wav`, `song.1.wav`, `song.2.wav`). A change back to an earlier format still starts a new file. The run ends with one line per file. The MD5 check still covers the whole stream: STREAMINFO's MD5 spans every frame, each at its own channel count and bit depth, so `flac_to_wav` hashes straight through the changes:
 
 ```text
 Segment 0: 32000 Hz, 2 channels, 16-bit, 163840 samples per channel: song.wav
 Segment 1: 24000 Hz, 2 channels, 16-bit, 114688 samples per channel: song.1.wav
 ```
 
-A change at the very first frame, before any audio, isn't a mid-stream change: STREAMINFO stated the wrong format. `flac_to_wav` warns, writes the one WAV file in the frames' format with or without the flag, and still checks the MD5.
+A change at the very first frame, before any audio, isn't a mid-stream change: STREAMINFO stated the wrong format. `flac_to_wav` warns and writes the one WAV file in the frames' format, with or without the flag.
 
 ## Output Format
 

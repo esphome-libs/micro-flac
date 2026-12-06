@@ -22,7 +22,8 @@
 //
 //   1. Each change returns STREAM_INFO_CHANGED once, with no samples, bytes_consumed
 //      ending exactly at the end of the changed frame, and get_stream_info() reporting
-//      the new format with total samples and MD5 cleared.
+//      the new format, with STREAMINFO's total sample count and MD5 kept (they describe
+//      the whole stream).
 //   2. The whole new-format frame is then pending (get_pending_samples()), and the next
 //      calls output it without consuming input, across several calls when the output
 //      buffer is smaller than the frame. An old buffer that can't hold one interleaved
@@ -30,8 +31,7 @@
 //   3. A change in the stream's last frame is output by calls with no input left.
 //   4. A changed-format frame that fails its CRC changes nothing; the next frame in
 //      that format reports the change.
-//   5. A change at the first frame corrects a wrong STREAMINFO and keeps its total
-//      sample count and MD5.
+//   5. A change at the first frame (a wrong STREAMINFO) is reported like any other.
 //   6. reset() drops a held frame.
 //   7. With CRC checking off, a header whose format fields are corrupt (CRC-8 mismatch)
 //      is rejected instead of changing the format.
@@ -230,8 +230,7 @@ struct DecodeRun {
     std::vector<size_t> change_positions;  // Stream position after each STREAM_INFO_CHANGED
     std::vector<Format> change_formats;
     size_t too_small_returns = 0;
-    bool kept_totals_on_change = false;    // Some change kept STREAMINFO's total/MD5
-    bool cleared_totals_on_change = true;  // Every mid-stream change cleared total/MD5
+    bool kept_totals_on_change = true;  // Every change kept STREAMINFO's total and MD5
     bool invariant_violated = false;
 };
 
@@ -328,14 +327,10 @@ DecodeRun run_decoder(FLACDecoder& decoder, const SyntheticStream& stream, const
             }
             run.change_positions.push_back(pos);
             run.change_formats.push_back(format_of(info));
-            const bool cleared = info.total_samples_per_channel() == 0 && md5_is(info, 0);
-            const bool kept = info.total_samples_per_channel() == STREAMINFO_TOTAL_SAMPLES &&
-                              md5_is(info, STREAMINFO_MD5_BYTE);
-            if (run.frames.empty()) {
-                run.kept_totals_on_change = run.kept_totals_on_change || kept;
-            } else {
-                run.cleared_totals_on_change = run.cleared_totals_on_change && cleared;
-            }
+            run.kept_totals_on_change =
+                run.kept_totals_on_change &&
+                info.total_samples_per_channel() == STREAMINFO_TOTAL_SAMPLES &&
+                md5_is(info, STREAMINFO_MD5_BYTE);
             draining_change = true;
             retry_with_old_buffer = capacity != 0 && capacity < frame_units(info, cfg.output_32bit);
         } else if (result == micro_flac::FLAC_DECODER_ERROR_OUTPUT_TOO_SMALL) {
@@ -454,9 +449,9 @@ void test_format_changes(const RunConfig& cfg) {
                "change %zu reports the wrong format (chunk %zu, frames %u)", i, cfg.chunk_size,
                cfg.output_frames);
     }
-    EXPECT(run.cleared_totals_on_change,
-           "a mid-stream change kept total samples/MD5 (chunk %zu, frames %u)", cfg.chunk_size,
-           cfg.output_frames);
+    EXPECT(run.kept_totals_on_change,
+           "a change cleared STREAMINFO's total samples or MD5 (chunk %zu, frames %u)",
+           cfg.chunk_size, cfg.output_frames);
     EXPECT(run.too_small_returns == expected_too_small,
            "%zu OUTPUT_TOO_SMALL returns, expected %zu (chunk %zu, frames %u)",
            run.too_small_returns, expected_too_small, cfg.chunk_size, cfg.output_frames);
@@ -487,7 +482,7 @@ void test_corrupt_changed_frame(const RunConfig& cfg) {
 }
 
 // STREAMINFO says 24-bit stereo, but every frame is 16-bit mono: HEADER_READY reports
-// STREAMINFO's format, then STREAM_INFO_CHANGED corrects it before any audio
+// STREAMINFO's format, then STREAM_INFO_CHANGED reports the frames' before any audio
 void test_first_frame_correction(const RunConfig& cfg) {
     const std::vector<Format> formats = {MONO_16_44K, MONO_16_44K, MONO_16_44K};
     SyntheticStream stream = build_stream(STEREO_24_44K, formats);
@@ -501,8 +496,7 @@ void test_first_frame_correction(const RunConfig& cfg) {
            "expected one change at the first frame (chunk %zu, frames %u)", cfg.chunk_size,
            cfg.output_frames);
     EXPECT(run.kept_totals_on_change,
-           "a first-frame change must keep STREAMINFO's total samples and MD5 (chunk %zu, "
-           "frames %u)",
+           "a first-frame change cleared STREAMINFO's total samples or MD5 (chunk %zu, frames %u)",
            cfg.chunk_size, cfg.output_frames);
     expect_frames(run, stream, {0, 1, 2}, cfg);
 }

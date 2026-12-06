@@ -205,7 +205,7 @@ Available after `decode()` returns `FLAC_DECODER_HEADER_READY` via `decoder.get_
 | `md5_signature()` | Pointer to 16-byte MD5 signature of unencoded audio data |
 | `is_valid()` | Whether STREAMINFO has been parsed |
 
-After `FLAC_DECODER_STREAM_INFO_CHANGED`, `sample_rate()`, `num_channels()` and `bits_per_sample()` report the new format, and `total_samples_per_channel()` and `md5_signature()` read as unknown (0), since the file's values cover the whole stream rather than the segment after the change. A change reported for the very first frame means STREAMINFO's format was wrong; the total and MD5 then keep the file's values.
+After `FLAC_DECODER_STREAM_INFO_CHANGED`, `sample_rate()`, `num_channels()` and `bits_per_sample()` report the new format. `total_samples_per_channel()` and `md5_signature()` keep the file's values: both describe the whole stream (RFC 9639 Section 8.2), and the MD5 covers every frame's samples at that frame's own channel count and bit depth, so a caller can verify it by hashing straight through the changes. A change reported for the very first frame, before any audio, means STREAMINFO stated the wrong format.
 
 ### Decoder Result Codes
 
