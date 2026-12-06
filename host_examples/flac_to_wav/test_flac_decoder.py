@@ -1016,8 +1016,9 @@ def compare_32bit_with_native(native_wav, wav_32):
     return True, "PASS - Cross-check passed"
 
 
-def test_32bit_file(flac_file):
-    """Test a single FLAC file using --output-32bit and verify correctness"""
+def test_32bit_file(flac_file, category):
+    """Test a single FLAC file using --output-32bit and verify correctness. Only a faulty
+    file may fail to decode in both modes; any other category's file must decode."""
     base_name = Path(flac_file).stem
     output_32bit = RESULTS_DIR / "32bit" / f"{base_name}_32bit.wav"
     output_32bit.parent.mkdir(parents=True, exist_ok=True)
@@ -1034,6 +1035,8 @@ def test_32bit_file(flac_file):
         cmd_check = f'"{FLAC_TO_WAV}" --split-on-format-change "{flac_file}" "{normal_check}"'
         norm_success, _, _ = run_command(cmd_check, timeout=30)
         if not norm_success:
+            if category != "faulty":
+                return False, "FAIL - Both normal and 32-bit decode failed on a valid file"
             return None, "EXPECTED - Both normal and 32-bit decode failed"
         return False, f"Decode failed: {stderr.strip() if stderr else stdout.strip()}"
 
@@ -1091,7 +1094,7 @@ def test_32bit_output(category="subset", flac_files=None):
 
     for i, flac_file in enumerate(flac_files, 1):
         print(f"    [{i}/{len(flac_files)}] {flac_file.name}...", end="")
-        passed, msg = test_32bit_file(str(flac_file))
+        passed, msg = test_32bit_file(str(flac_file), category)
 
         if passed is True:
             print(" PASS")
