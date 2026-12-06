@@ -64,12 +64,14 @@ while (have_data) {
     input += bytes_consumed;
     input_len -= bytes_consumed;
 
-    if (result == FLAC_DECODER_HEADER_READY) {
-        // Stream info now available, allocate output buffer
+    if (result == FLAC_DECODER_HEADER_READY || result == FLAC_DECODER_STREAM_INFO_CHANGED) {
+        // Stream info now available (or changed mid-stream), (re)allocate output buffer
         const auto& info = decoder.get_stream_info();
+        delete[] output;
         output_size_bytes = info.max_block_size() * info.num_channels()
                           * info.bytes_per_sample();  // or use get_output_buffer_size_samples() for int32_t* path
         output = new uint8_t[output_size_bytes];
+        // After STREAM_INFO_CHANGED, the next decode() calls output the new-format frame
     } else if (result == FLAC_DECODER_SUCCESS) {
         // Process samples_decoded interleaved PCM samples in output
     } else if (result == FLAC_DECODER_NEED_MORE_DATA) {
@@ -196,9 +198,11 @@ Available after `decode()` returns `FLAC_DECODER_HEADER_READY` via `decoder.get_
 | `md5_signature()` | Pointer to 16-byte MD5 signature of unencoded audio data |
 | `is_valid()` | Whether STREAMINFO has been parsed |
 
+After `FLAC_DECODER_STREAM_INFO_CHANGED`, `sample_rate()`, `num_channels()` and `bits_per_sample()` report the new format, and `total_samples_per_channel()` and `md5_signature()` read as unknown (0), since the file's values cover the whole stream rather than the segment after the change. A change reported for the very first frame means STREAMINFO's format was wrong; the total and MD5 then keep the file's values.
+
 ### Decoder Result Codes
 
-`decode()` returns `FLACDecoderResult`: non-negative values indicate success/informational states, negative values indicate errors. See `flac_decoder.h` for the full enum.
+`decode()` returns `FLACDecoderResult`: non-negative values indicate success/informational states, negative values indicate errors, with one recoverable exception, `FLAC_DECODER_STREAM_INFO_CHANGED`, to handle before a generic `result < 0` check. See `flac_decoder.h` for the full enum.
 
 | Code | Value | Description |
 | ---- | ----- | ----------- |
@@ -207,6 +211,7 @@ Available after `decode()` returns `FLAC_DECODER_HEADER_READY` via `decoder.get_
 | `FLAC_DECODER_END_OF_STREAM` | 2 | No more frames to decode |
 | `FLAC_DECODER_NEED_MORE_DATA` | 3 | Not enough input data; feed more and call `decode()` again |
 | `FLAC_DECODER_ERROR_INVALID_ARGUMENT` | -21 | `input` is null with a nonzero `input_len`, or `output` is null after `HEADER_READY`. Fix the argument and retry; the decoder's state is unchanged. A null `input` with `input_len` 0 is valid: it supplies no new bytes |
+| `FLAC_DECODER_STREAM_INFO_CHANGED` | -22 | Recoverable: a frame's sample rate, channel count, or bit depth differs from the stream's. The frame is consumed and decoded but none of it is output yet, and `get_stream_info()` reports the new format. Reconfigure and keep calling `decode()` (even with no input left): the frame comes out like any pending output (`get_pending_samples()`), consuming no input. Negative so a caller that doesn't handle it stops rather than reading the new format as the old |
 
 ### Encoder Methods
 
@@ -398,7 +403,7 @@ while (input_len > 0 || decoder.get_pending_samples() > 0) {
 }
 ```
 
-With a full-frame buffer (`get_output_buffer_size_samples()`), nothing is ever pending, and loops written for earlier versions need no change.
+With a full-frame buffer (`get_output_buffer_size_samples()`), nothing is pending except the frame held after `FLAC_DECODER_STREAM_INFO_CHANGED`, and loops written for earlier versions need no change. After a format change, a small buffer needs resizing only if it can't hold one interleaved frame of the new format; its contents follow the new format from the next call.
 
 ### Metadata Extraction
 

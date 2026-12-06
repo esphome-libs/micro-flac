@@ -23,6 +23,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <vector>
 
 using namespace micro_flac;
@@ -221,6 +222,7 @@ struct Args {
     size_t streaming_chunk_size = 65536;
     size_t output_frames = 0;  // Output buffer size in interleaved frames; 0 = a whole block
     bool output_32bit = false;
+    bool split_on_format_change = false;
     const char* input_file = nullptr;
     const char* output_file = nullptr;
 };
@@ -256,6 +258,9 @@ static bool parse_args(int argc, const char* const argv[], Args& args) {
         } else if (std::strcmp(arg, "--output-32bit") == 0) {
             args.output_32bit = true;
             arg_idx += 1;
+        } else if (std::strcmp(arg, "--split-on-format-change") == 0) {
+            args.split_on_format_change = true;
+            arg_idx += 1;
         } else {
             break;
         }
@@ -264,7 +269,12 @@ static bool parse_args(int argc, const char* const argv[], Args& args) {
     if (argc - arg_idx != 2) {
         std::fprintf(stderr,
                      "Usage: %s [--streaming <chunk_size>] [--output-frames <n>] [--output-32bit] "
-                     "<input.flac|.ogg|.oga> <output.wav>\n",
+                     "[--split-on-format-change] <input.flac|.ogg|.oga> <output.wav>\n"
+                     "\n"
+                     "  --split-on-format-change  When the sample rate, channel count, or bit\n"
+                     "                            depth changes mid-stream, start a new WAV file\n"
+                     "                            (output.1.wav, output.2.wav, ...) instead of\n"
+                     "                            stopping with an error\n",
                      argv[0]);
         return false;
     }
@@ -272,6 +282,22 @@ static bool parse_args(int argc, const char* const argv[], Args& args) {
     args.input_file = argv[arg_idx];
     args.output_file = argv[arg_idx + 1];
     return true;
+}
+
+// Output path of WAV segment `index`: the given path for the first, then "out.1.wav",
+// "out.2.wav", ... (or "out.1" when the path has no extension)
+static std::string segment_path(const char* output_file, size_t index) {
+    std::string path(output_file);
+    if (index == 0) {
+        return path;
+    }
+    const std::string suffix = "." + std::to_string(index);
+    const size_t dot = path.find_last_of('.');
+    const size_t slash = path.find_last_of("/\\");
+    if (dot == std::string::npos || (slash != std::string::npos && dot < slash)) {
+        return path + suffix;
+    }
+    return path.insert(dot, suffix);
 }
 
 // Returns false if the file cannot be reopened or written
@@ -296,10 +322,16 @@ static bool update_wav_header(const char* output_file, long header_end_pos,
     return close_checked(f) && written;
 }
 
-static void verify_md5(MD5& md5_ctx, const uint8_t (&md5_sig)[16], bool md5_all_zero) {
+static void verify_md5(MD5& md5_ctx, const uint8_t (&md5_sig)[16], bool md5_all_zero,
+                       bool format_changed) {
     std::printf("\n=== MD5 Verification ===\n");
     if (md5_all_zero) {
         std::printf("Status: SKIPPED (no MD5 signature in file)\n");
+        return;
+    }
+    if (format_changed) {
+        // STREAMINFO's MD5 can't describe a stream whose sample format changes
+        std::printf("Status: SKIPPED (stream format changed mid-stream)\n");
         return;
     }
 
@@ -359,8 +391,10 @@ int main(int argc, char* argv[]) {  // NOLINT(bugprone-exception-escape)
     FLACDecoder decoder;
     decoder.set_crc_check_enabled(true);
 
-    // State for WAV output
+    // State for WAV output. A mid-stream format change (with --split-on-format-change)
+    // closes the current WAV file and opens the next segment's.
     FILE* wav_file = nullptr;
+    std::string wav_path;
     long header_end_pos = 0;
     uint32_t sample_rate = 0;
     uint32_t num_channels = 0;
@@ -368,6 +402,17 @@ int main(int argc, char* argv[]) {  // NOLINT(bugprone-exception-escape)
     uint64_t total_samples = 0;
     uint32_t bytes_per_sample_out = 0;
     uint8_t md5_sig[16]{};
+
+    // One entry per WAV file written
+    struct Segment {
+        std::string path;
+        uint32_t sample_rate{0};
+        uint32_t num_channels{0};
+        uint32_t bits_per_sample{0};
+        uint64_t samples_per_channel{0};
+    };
+    std::vector<Segment> segments;
+    bool format_changed = false;
 
     // WAV size cap: never write PCM past the 32-bit RIFF size limit (~4 GiB).
     uint32_t wav_frame_bytes_out = 0;
@@ -386,7 +431,89 @@ int main(int argc, char* argv[]) {  // NOLINT(bugprone-exception-escape)
 
     // Decode state
     uint32_t frames_decoded = 0;
-    uint64_t samples_per_channel_decoded = 0;
+    uint64_t samples_per_channel_decoded = 0;  // Current segment
+    uint64_t total_samples_per_channel_decoded = 0;
+
+    // Adopt the decoder's current format: size the output buffers and open the next
+    // segment's WAV file. Returns false (error already printed) on failure.
+    auto open_segment = [&]() -> bool {
+        const FLACStreamInfo& stream_info = decoder.get_stream_info();
+        sample_rate = stream_info.sample_rate();
+        num_channels = stream_info.num_channels();
+        bits_per_sample = stream_info.bits_per_sample();
+        total_samples = stream_info.total_samples_per_channel();
+
+        size_t output_samples = decoder.get_output_buffer_size_samples();
+        if (output_frames > 0) {
+            // A buffer smaller (or larger) than a block: decode() outputs whole
+            // interleaved frames and drains the rest on later calls
+            output_samples = output_frames * num_channels;
+        }
+        if (output_32bit) {
+            bytes_per_sample_out = 4;
+            output_buffer_32.resize(output_samples);
+            output_buffer_size = output_samples;
+            output_buffer.resize(output_samples * 4);  // Little-endian WAV bytes
+        } else {
+            bytes_per_sample_out = stream_info.bytes_per_sample();
+            output_buffer_size = output_samples * bytes_per_sample_out;
+            output_buffer.resize(output_buffer_size);
+        }
+
+        // Pre-allocate MD5 scratch buffer for reuse across frames
+        md5_scratch_buffer.resize(output_samples * bytes_per_sample_out);
+
+        wav_path = segment_path(output_file, segments.size());
+        if (is_same_file(wav_path.c_str(), input_file)) {
+            std::fprintf(stderr, "Error: The output file is the input file: %s\n",
+                         wav_path.c_str());
+            return false;
+        }
+        wav_file = std::fopen(wav_path.c_str(), "wb");
+        if (!wav_file) {
+            std::fprintf(stderr, "Error: Could not create output file: %s\n", wav_path.c_str());
+            return false;
+        }
+        uint16_t wav_bps = output_32bit ? BIT_DEPTH_32 : static_cast<uint16_t>(bits_per_sample);
+        if (!write_wav_header(wav_file, sample_rate, static_cast<uint16_t>(num_channels), wav_bps,
+                              total_samples)) {
+            std::fprintf(stderr, "Error: Could not write output file: %s\n", wav_path.c_str());
+            std::fclose(wav_file);
+            wav_file = nullptr;
+            return false;
+        }
+        header_end_pos = std::ftell(wav_file);
+        wav_frame_bytes_out = num_channels * bytes_per_sample_out;
+        wav_data_byte_limit = wav_max_data_bytes(num_channels, bytes_per_sample_out,
+                                                 static_cast<uint32_t>(header_end_pos) - 8);
+        wav_data_bytes_written = 0;
+        wav_size_capped = false;
+        samples_per_channel_decoded = 0;
+        segments.push_back({wav_path, sample_rate, num_channels, bits_per_sample, 0});
+        return true;
+    };
+
+    // Close the current WAV file, fixing its header if total_samples was unknown (0) or
+    // incorrect. Returns false (error already printed) on failure.
+    auto close_segment = [&]() -> bool {
+        if (!wav_file) {
+            return true;
+        }
+        bool wav_ok = close_checked(wav_file);
+        wav_file = nullptr;
+        if (wav_ok && samples_per_channel_decoded != total_samples &&
+            samples_per_channel_decoded > 0) {
+            wav_ok =
+                update_wav_header(wav_path.c_str(), header_end_pos, samples_per_channel_decoded,
+                                  num_channels, bytes_per_sample_out);
+        }
+        if (!wav_ok) {
+            std::fprintf(stderr, "Error: Could not write output file: %s\n", wav_path.c_str());
+            return false;
+        }
+        segments.back().samples_per_channel = samples_per_channel_decoded;
+        return true;
+    };
 
     // Helper lambda to process decoded samples (MD5 update + WAV write).
     // Returns false if the WAV write fails.
@@ -463,6 +590,7 @@ int main(int argc, char* argv[]) {  // NOLINT(bugprone-exception-escape)
 
         uint32_t samples_this_frame = (num_channels > 0) ? (num_samples_u32 / num_channels) : 0;
         samples_per_channel_decoded += samples_this_frame;
+        total_samples_per_channel_decoded += samples_this_frame;
         if (decoder.get_pending_samples() == 0) {
             frames_decoded++;  // A small output buffer takes a frame across several calls
         }
@@ -477,6 +605,133 @@ int main(int argc, char* argv[]) {  // NOLINT(bugprone-exception-escape)
                                                         PERCENTAGE_MULTIPLIER / total_samples));
         }
         return true;
+    };
+
+    // One decode() call into the output buffer for the current format
+    // Once the chunk is used up, input_len is 0 and input may be null: the call only drains
+    // output still pending from the last decoded frame.
+    auto decode_into_output = [&](const uint8_t* input, size_t input_len, size_t& consumed,
+                                  size_t& samples) {
+        if (output_32bit) {
+            return decoder.decode(input, input_len, output_buffer_32.data(), output_buffer_size,
+                                  consumed, samples);
+        }
+        return decoder.decode(input, input_len, output_buffer.data(), output_buffer_size, consumed,
+                              samples);
+    };
+
+    // What the decode loop does after handling one decode() result
+    enum class Step : uint8_t { CONTINUE, NEED_DATA, DONE, FAIL };
+
+    auto handle_result = [&](FLACDecoderResult result, size_t samples) -> Step {
+        switch (result) {
+            case FLAC_DECODER_HEADER_READY: {
+                // Header is complete: get stream info and set up output
+                const FLACStreamInfo& stream_info = decoder.get_stream_info();
+                std::printf("FLAC file info:\n");
+                std::printf("  Sample rate: %u Hz\n", stream_info.sample_rate());
+                std::printf("  Channels: %u\n", stream_info.num_channels());
+                std::printf("  Bits per sample: %u\n", stream_info.bits_per_sample());
+                std::printf(
+                    "  Total samples: %llu\n",
+                    static_cast<unsigned long long>(stream_info.total_samples_per_channel()));
+                std::printf("  Max block size: %u\n", stream_info.max_block_size());
+
+                std::memcpy(md5_sig, stream_info.md5_signature(), 16);
+                std::printf("  MD5 signature: ");
+                for (unsigned char i : md5_sig) {
+                    std::printf("%02x", i);
+                }
+                std::printf("\n");
+
+                const auto& metadata = decoder.get_metadata_blocks();
+                std::printf("  Metadata blocks: %zu\n", metadata.size());
+                for (const auto& block : metadata) {
+                    std::printf("    - Type %u, size: %u bytes\n", block.type, block.length);
+                }
+
+                md5_all_zero = true;
+                for (unsigned char i : md5_sig) {
+                    if (i != 0) {
+                        md5_all_zero = false;
+                        break;
+                    }
+                }
+
+                return open_segment() ? Step::CONTINUE : Step::FAIL;
+            }
+            case FLAC_DECODER_STREAM_INFO_CHANGED: {
+                // The decoder holds the new-format frame as pending output; the loop keeps
+                // calling while samples are pending, so the next calls write it out
+                const FLACStreamInfo& info = decoder.get_stream_info();
+                if (total_samples_per_channel_decoded == 0) {
+                    // Before any audio: STREAMINFO's format was wrong. Rewrite the one WAV
+                    // file in the frames' format; the MD5 still covers the whole stream.
+                    std::fprintf(stderr,
+                                 "Warning: STREAMINFO says %u Hz, %u channels, %u-bit, but the "
+                                 "frames are %u Hz, %u channels, %u-bit; using the frames' "
+                                 "format\n",
+                                 sample_rate, num_channels, bits_per_sample, info.sample_rate(),
+                                 info.num_channels(), info.bits_per_sample());
+                    if (!close_segment()) {
+                        return Step::FAIL;
+                    }
+                    segments.pop_back();
+                    return open_segment() ? Step::CONTINUE : Step::FAIL;
+                }
+                if (!args.split_on_format_change) {
+                    std::fprintf(stderr,
+                                 "Error: stream format changed after frame %u: "
+                                 "%u Hz, %u channels, %u-bit -> %u Hz, %u channels, %u-bit\n"
+                                 "  Pass --split-on-format-change to write each format to its "
+                                 "own WAV file\n",
+                                 frames_decoded, sample_rate, num_channels, bits_per_sample,
+                                 info.sample_rate(), info.num_channels(), info.bits_per_sample());
+                    return Step::FAIL;
+                }
+                if (!close_segment()) {
+                    return Step::FAIL;
+                }
+                format_changed = true;
+                if (!open_segment()) {
+                    return Step::FAIL;
+                }
+                std::printf(
+                    "Stream format changed after frame %u: %u Hz, %u channels, %u-bit -> %s\n",
+                    frames_decoded, sample_rate, num_channels, bits_per_sample, wav_path.c_str());
+                return Step::CONTINUE;
+            }
+            case FLAC_DECODER_SUCCESS:
+                if (!process_decoded_samples(samples)) {
+                    std::fprintf(stderr, "Error: Could not write output file: %s\n",
+                                 wav_path.c_str());
+                    return Step::FAIL;
+                }
+                return Step::CONTINUE;
+            case FLAC_DECODER_NEED_MORE_DATA:
+                return Step::NEED_DATA;
+            case FLAC_DECODER_END_OF_STREAM:
+                if (decoder.get_pending_samples() > 0) {
+                    // The decoder outputs every pending sample before reporting the end
+                    std::fprintf(stderr, "Error: END_OF_STREAM with %u samples pending\n",
+                                 decoder.get_pending_samples());
+                    return Step::FAIL;
+                }
+                return Step::DONE;
+            default:
+                std::fprintf(stderr, "Error: Failed to decode. Error code: %d\n",
+                             static_cast<int>(result));
+                std::fprintf(stderr, "  Frames decoded: %u\n", frames_decoded);
+                return Step::FAIL;
+        }
+    };
+
+    auto fail = [&]() {
+        if (wav_file) {
+            std::fclose(wav_file);
+        }
+        std::fclose(flac_file);
+        return 1;
     };
 
     // Main decode loop using unified decode() API
@@ -496,11 +751,7 @@ int main(int argc, char* argv[]) {  // NOLINT(bugprone-exception-escape)
         }
         if (std::ferror(flac_file)) {
             std::fprintf(stderr, "Error: Failed to read input file\n");
-            if (wav_file) {
-                std::fclose(wav_file);
-            }
-            std::fclose(flac_file);
-            return 1;
+            return fail();
         }
 
         // Keep calling while output is pending: a frame larger than the output buffer
@@ -510,138 +761,21 @@ int main(int argc, char* argv[]) {  // NOLINT(bugprone-exception-escape)
         while (offset < chunk_len || decoder.get_pending_samples() > 0) {
             size_t consumed = 0;
             size_t samples = 0;
-            FLACDecoderResult result = FLAC_DECODER_ERROR_INTERNAL;
             const uint8_t* input = (offset < chunk_len) ? chunk_buffer.data() + offset : nullptr;
-            if (output_32bit) {
-                result = decoder.decode(input, chunk_len - offset, output_buffer_32.data(),
-                                        output_buffer_size, consumed, samples);
-            } else {
-                result = decoder.decode(input, chunk_len - offset, output_buffer.data(),
-                                        output_buffer_size, consumed, samples);
-            }
+            FLACDecoderResult result =
+                decode_into_output(input, chunk_len - offset, consumed, samples);
             offset += consumed;
 
-            switch (result) {
-                case FLAC_DECODER_HEADER_READY: {
-                    // Header is complete: get stream info and set up output
-                    const FLACStreamInfo& stream_info = decoder.get_stream_info();
-                    sample_rate = stream_info.sample_rate();
-                    num_channels = stream_info.num_channels();
-                    bits_per_sample = stream_info.bits_per_sample();
-                    total_samples = stream_info.total_samples_per_channel();
-
-                    size_t output_samples = decoder.get_output_buffer_size_samples();
-                    if (output_frames > 0) {
-                        // A buffer smaller (or larger) than a block: decode() outputs
-                        // whole interleaved frames and drains the rest on later calls
-                        output_samples = output_frames * num_channels;
-                    }
-                    if (output_32bit) {
-                        bytes_per_sample_out = 4;
-                        output_buffer_32.resize(output_samples);
-                        output_buffer_size = output_samples;
-                        output_buffer.resize(output_samples * 4);  // Little-endian WAV bytes
-                    } else {
-                        bytes_per_sample_out = stream_info.bytes_per_sample();
-                        output_buffer_size = output_samples * bytes_per_sample_out;
-                        output_buffer.resize(output_buffer_size);
-                    }
-
-                    // Pre-allocate MD5 scratch buffer for reuse across frames
-                    md5_scratch_buffer.resize(output_samples * bytes_per_sample_out);
-
-                    std::printf("FLAC file info:\n");
-                    std::printf("  Sample rate: %u Hz\n", sample_rate);
-                    std::printf("  Channels: %u\n", num_channels);
-                    std::printf("  Bits per sample: %u\n", bits_per_sample);
-                    std::printf("  Total samples: %llu\n",
-                                static_cast<unsigned long long>(total_samples));
-                    std::printf("  Max block size: %u\n", stream_info.max_block_size());
-
-                    std::memcpy(md5_sig, stream_info.md5_signature(), 16);
-                    std::printf("  MD5 signature: ");
-                    for (unsigned char i : md5_sig) {
-                        std::printf("%02x", i);
-                    }
-                    std::printf("\n");
-
-                    const auto& metadata = decoder.get_metadata_blocks();
-                    std::printf("  Metadata blocks: %zu\n", metadata.size());
-                    for (const auto& block : metadata) {
-                        std::printf("    - Type %u, size: %u bytes\n", block.type, block.length);
-                    }
-
-                    md5_all_zero = true;
-                    for (unsigned char i : md5_sig) {
-                        if (i != 0) {
-                            md5_all_zero = false;
-                            break;
-                        }
-                    }
-
-                    // Open WAV file and write header
-                    wav_file = std::fopen(output_file, "wb");
-                    if (!wav_file) {
-                        std::fprintf(stderr, "Error: Could not create output file: %s\n",
-                                     output_file);
-                        std::fclose(flac_file);
-                        return 1;
-                    }
-                    {
-                        uint16_t wav_bps =
-                            output_32bit ? BIT_DEPTH_32 : static_cast<uint16_t>(bits_per_sample);
-                        if (!write_wav_header(wav_file, sample_rate,
-                                              static_cast<uint16_t>(num_channels), wav_bps,
-                                              total_samples)) {
-                            std::fprintf(stderr, "Error: Could not write output file: %s\n",
-                                         output_file);
-                            std::fclose(wav_file);
-                            std::fclose(flac_file);
-                            return 1;
-                        }
-                    }
-                    header_end_pos = std::ftell(wav_file);
-                    wav_frame_bytes_out = num_channels * bytes_per_sample_out;
-                    wav_data_byte_limit =
-                        wav_max_data_bytes(num_channels, bytes_per_sample_out,
-                                           static_cast<uint32_t>(header_end_pos) - 8);
-                    break;
-                }
-                case FLAC_DECODER_SUCCESS:
-                    if (!process_decoded_samples(samples)) {
-                        std::fprintf(stderr, "Error: Could not write output file: %s\n",
-                                     output_file);
-                        std::fclose(wav_file);
-                        std::fclose(flac_file);
-                        return 1;
-                    }
-                    break;
-                case FLAC_DECODER_NEED_MORE_DATA:
-                    // Force inner loop exit: need fresh data from file
-                    offset = chunk_len;
-                    break;
-                case FLAC_DECODER_END_OF_STREAM:
-                    if (decoder.get_pending_samples() > 0) {
-                        // The decoder outputs every pending sample before reporting the end
-                        std::fprintf(stderr, "Error: END_OF_STREAM with %u samples pending\n",
-                                     decoder.get_pending_samples());
-                        if (wav_file) {
-                            std::fclose(wav_file);
-                        }
-                        std::fclose(flac_file);
-                        return 1;
-                    }
-                    done = true;
-                    break;
-                default:
-                    std::fprintf(stderr, "Error: Failed to decode. Error code: %d\n",
-                                 static_cast<int>(result));
-                    std::fprintf(stderr, "  Frames decoded: %u\n", frames_decoded);
-                    if (wav_file) {
-                        std::fclose(wav_file);
-                    }
-                    std::fclose(flac_file);
-                    return 1;
+            Step step = handle_result(result, samples);
+            if (step == Step::FAIL) {
+                return fail();
+            }
+            if (step == Step::DONE) {
+                done = true;
+                break;
+            }
+            if (step == Step::NEED_DATA) {
+                break;  // The decoder consumed the rest of the chunk
             }
         }
     }
@@ -650,28 +784,28 @@ int main(int argc, char* argv[]) {  // NOLINT(bugprone-exception-escape)
 
     std::fclose(flac_file);
 
-    // If total_samples was unknown (0) or incorrect, update the WAV header with actual sample count
-    if (wav_file) {
-        bool wav_ok = close_checked(wav_file);
-        if (wav_ok && samples_per_channel_decoded != total_samples &&
-            samples_per_channel_decoded > 0) {
-            uint32_t bytes_per_sample = output_32bit ? 4 : (bits_per_sample + 7) / 8;
-            wav_ok = update_wav_header(output_file, header_end_pos, samples_per_channel_decoded,
-                                       num_channels, bytes_per_sample);
-        }
-        if (!wav_ok) {
-            std::fprintf(stderr, "Error: Could not write output file: %s\n", output_file);
-            return 1;
-        }
+    if (!close_segment()) {
+        return 1;
     }
 
     std::printf("Successfully converted to WAV!\n");
     std::printf("Frames decoded: %u\n", frames_decoded);
     std::printf("Samples per channel decoded: %llu\n",
-                static_cast<unsigned long long>(samples_per_channel_decoded));
-    std::printf("Output file: %s\n", output_file);
+                static_cast<unsigned long long>(total_samples_per_channel_decoded));
+    if (segments.size() > 1) {
+        // One line per WAV file, for scripts
+        std::printf("Output files: %zu (the stream format changed mid-stream)\n", segments.size());
+        for (size_t i = 0; i < segments.size(); i++) {
+            const Segment& seg = segments[i];
+            std::printf("Segment %zu: %u Hz, %u channels, %u-bit, %llu samples per channel: %s\n",
+                        i, seg.sample_rate, seg.num_channels, seg.bits_per_sample,
+                        static_cast<unsigned long long>(seg.samples_per_channel), seg.path.c_str());
+        }
+    } else {
+        std::printf("Output file: %s\n", output_file);
+    }
 
-    verify_md5(md5_ctx, md5_sig, md5_all_zero);
+    verify_md5(md5_ctx, md5_sig, md5_all_zero, format_changed);
 
     return 0;
 }

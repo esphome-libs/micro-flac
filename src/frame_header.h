@@ -35,7 +35,9 @@ namespace micro_flac {
 struct FrameHeaderInfo {
     uint32_t block_size{0};
     uint32_t channel_assignment{0};
+    uint32_t num_channels{0};  // From channel_assignment: 1-8 independent, or 2 for joint stereo
     uint32_t bits_per_sample{0};
+    uint32_t sample_rate{0};
 };
 
 /// @brief Compute the exact frame header length from the first 5 accumulated bytes
@@ -50,14 +52,15 @@ uint8_t compute_frame_header_length(const uint8_t* header);
 
 /// @brief Parse a complete, pre-buffered FLAC frame header
 ///
-/// Parses the frame header bytes, validates CRC8 (if enabled), and checks that
-/// the frame parameters match the STREAMINFO metadata. The caller must ensure the
-/// header buffer contains exactly the number of bytes returned by
-/// compute_frame_header_length().
+/// Parses the frame header bytes and validates CRC8 (if enabled). A sample rate or bit
+/// depth coded as "see STREAMINFO" resolves to stream_info's value. The frame's format
+/// may differ from stream_info's (a mid-stream change); comparing them is the caller's
+/// job. The caller must ensure the header buffer contains exactly the number of bytes
+/// returned by compute_frame_header_length().
 ///
 /// @param header Pointer to complete frame header bytes
 /// @param header_len Length of the header buffer in bytes
-/// @param stream_info Reference to STREAMINFO for validation
+/// @param stream_info The stream's current format, for fields coded as "see STREAMINFO"
 /// @param crc_check Whether to validate the CRC8 checksum
 /// @param info [out] Parsed frame header fields
 /// @return FLAC_DECODER_SUCCESS on success, negative error code on failure

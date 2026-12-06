@@ -101,9 +101,11 @@ IDLE ──→ FRAME_HEADER ──→ SUBFRAME ──→ FRAME_FOOTER ──→ 
 
 Each stage is resumable. The decoder saves its position and returns `NEED_MORE_DATA` if the input is exhausted mid-stage.
 
-- **FRAME_HEADER**: Accumulates header bytes, then delegates to `parse_frame_header()` (in `frame_header.cpp`) for parsing and validation
+- **FRAME_HEADER**: Accumulates header bytes, then delegates to `parse_frame_header()` (in `frame_header.cpp`) for parsing and validation. It sizes `block_samples_` for the frame's channel count and flags a frame whose sample rate, channel count, or bit depth differs from `stream_info_`
 - **SUBFRAME**: Decodes all channels' subframes (constant, verbatim, fixed, LPC + residuals)
 - **FRAME_FOOTER**: Reads CRC-16 and validates frame integrity
+
+**Mid-stream format changes.** A flagged frame decodes like any other, so its format is adopted only after it passes its CRC. In place of writing output, `decode_frame()` then updates `stream_info_` (`FLACStreamInfo::set_format()`), marks the whole frame as pending output (`pending_output_offset_` 0, `pending_output_frames_` the block size), and returns `STREAM_INFO_CHANGED`. From there it is ordinary pending output: `decode_impl()` checks the caller's buffer against the new format's interleaved frame size at the API boundary and drains the frame before touching the container path, consuming no input, across several calls when the buffer is smaller than the frame. Holding a fully decoded frame, rather than stopping at its header, keeps the Ogg path's rule that every packet is consumed whole. A change before any frame has been output corrects a wrong STREAMINFO, so it keeps the file's total sample count and MD5; a later one clears both.
 
 ### Subframe Decode Stages (`SubframeDecodeStage`)
 

@@ -162,7 +162,8 @@ python3 test_flac_encoder.py --skip-lpc --skip-partitions  # Skip the LPC and Ri
 - **Metadata before decode**: Call `set_max_metadata_size()` BEFORE first `decode()` call
 - **Buffer allocation**: Allocate output buffer after receiving `FLAC_DECODER_HEADER_READY`, using stream info to compute size
 - **bytes_consumed tracking**: Always advance your input pointer by `bytes_consumed` after each `decode()` call
-- **Error codes**: Negative return values are errors, positive are informational (SUCCESS=0, HEADER_READY=1, END_OF_STREAM=2, NEED_MORE_DATA=3)
+- **Error codes**: Negative return values are errors, positive are informational (SUCCESS=0, HEADER_READY=1, END_OF_STREAM=2, NEED_MORE_DATA=3). Exception: `FLAC_DECODER_STREAM_INFO_CHANGED` (-22) is recoverable: the format changed mid-stream, `get_stream_info()` has the new one, and the whole frame is pending output (`get_pending_samples()`): the next `decode()` calls output it without consuming input
+- **Mid-stream format changes**: `tests/regression/test_format_change` pins the `STREAM_INFO_CHANGED` contract (byte positions, pending frame with whole-block and 1/5-frame buffers, too-small buffer, CRC failure, first-frame correction); `test_flac_decoder.py` checks the uncommon 01-04 files per segment against ffmpeg's decode of each piece, since ffmpeg resamples the whole file to its first format
 - **32-bit output mode**: Use the `int32_t*` overload of `decode()` for 32-bit left-justified output
 - **Xtensa assembly**: Only available on ESP32/ESP32-S3 (LX6/LX7), not RISC-V chips
 - **LPC assembly scheduling**: the ESP32 (LX6) has a longer load-use latency than the S3. Keep every load at least 3 instructions before its first use and every `mull`/`mulsh` result at least 2, or the ESP32 stalls even when the S3 doesn't (see `src/README.md`). The loops have no other correctness check on device, so replay real decoder LPC vectors (`MICRO_FLAC_DUMP_LPC_VECTORS`) through the assembly after changing it

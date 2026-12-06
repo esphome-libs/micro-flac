@@ -69,6 +69,32 @@ FLACMetadataBlock& FLACMetadataBlock::operator=(FLACMetadataBlock&& other) noexc
 }
 
 // ============================================================================
+// FLACStreamInfo
+// ============================================================================
+
+// NOLINTBEGIN(readability-magic-numbers) -- byte offsets per FLAC STREAMINFO spec
+void FLACStreamInfo::set_format(uint32_t rate, uint32_t channels, uint32_t depth,
+                                bool keep_totals) {
+    // Bytes 10-13: sample_rate(20) | channels-1(3) | bps-1(5) | total_samples(36), the low 4
+    // bits of byte 13 starting total_samples. Unless keep_totals, total samples and the MD5
+    // are cleared to 0 ("unknown"): they describe the whole stream, not the segment after
+    // the change.
+    const uint32_t channels_code = channels - 1;
+    const uint32_t bps_code = depth - 1;
+    this->raw_[10] = static_cast<uint8_t>(rate >> 12);
+    this->raw_[11] = static_cast<uint8_t>(rate >> 4);
+    this->raw_[12] =
+        static_cast<uint8_t>(((rate & 0x0F) << 4) | (channels_code << 1) | (bps_code >> 4));
+    if (keep_totals) {
+        this->raw_[13] = static_cast<uint8_t>(((bps_code & 0x0F) << 4) | (this->raw_[13] & 0x0F));
+    } else {
+        this->raw_[13] = static_cast<uint8_t>((bps_code & 0x0F) << 4);
+        std::memset(this->raw_ + 14, 0, RAW_SIZE - 14);
+    }
+}
+// NOLINTEND(readability-magic-numbers)
+
+// ============================================================================
 // HeaderParseState Lifecycle
 // ============================================================================
 
@@ -149,6 +175,8 @@ void FLACDecoder::reset() {
     this->curr_frame_bits_per_sample_ = 0;
     this->pending_output_offset_ = 0;
     this->pending_output_frames_ = 0;
+    this->curr_frame_sample_rate_ = 0;
+    this->curr_frame_channels_ = 0;
 
     // Reset input buffer state (stale pointers from the previous stream are not valid)
     this->buffer_ = nullptr;
@@ -161,6 +189,7 @@ void FLACDecoder::reset() {
 
     // Reset decoder flags
     this->out_of_data_ = false;
+    this->audio_started_ = false;
 
     // Reset all streaming decode state machines
     this->frame_ = FrameState{};
@@ -739,13 +768,6 @@ FLAC_HOT FLACDecoderResult FLACDecoder::decode_frame(const uint8_t* buffer, size
                                                      uint32_t* num_samples, bool output_32bit) {
     *num_samples = 0;
 
-    // Allocate block_samples_ if this stream needs more than it holds
-    if (!reserve_buffer(&this->block_samples_, &this->block_samples_capacity_,
-                        static_cast<size_t>(this->stream_info_.max_block_size()) *
-                            this->stream_info_.num_channels())) {
-        return FLAC_DECODER_ERROR_MEMORY_ALLOCATION;
-    }
-
     // If idle, start a new frame
     if (this->frame_.stage == FrameDecodeStage::IDLE) {
         this->frame_.stage = FrameDecodeStage::FRAME_HEADER;
@@ -816,6 +838,19 @@ FLAC_HOT FLACDecoderResult FLACDecoder::decode_frame(const uint8_t* buffer, size
 
     // Output phase: output what fits; decode_impl() drains the rest on later calls
     if (this->frame_.stage == FrameDecodeStage::IDLE) {
+        // A frame in a new format is adopted only once it has decoded and passed its CRC, so a
+        // corrupt header can't change the stream's format. The whole frame is left pending:
+        // decode_impl() outputs it once the caller has reconfigured and calls again.
+        if (FLAC_UNLIKELY(this->frame_.format_changed)) {
+            this->frame_.format_changed = false;
+            // Before any audio, the change corrects a wrong STREAMINFO, whose total sample
+            // count and MD5 still cover the whole stream
+            this->stream_info_.set_format(this->curr_frame_sample_rate_, this->curr_frame_channels_,
+                                          this->curr_frame_bits_per_sample_, !this->audio_started_);
+            this->pending_output_offset_ = 0;
+            this->pending_output_frames_ = this->curr_frame_block_size_;
+            return FLAC_DECODER_STREAM_INFO_CHANGED;
+        }
         const uint32_t frames = this->output_block(output_buffer, output_size, 0,
                                                    this->curr_frame_block_size_, output_32bit);
         *num_samples = frames * this->stream_info_.num_channels();
@@ -830,6 +865,7 @@ FLAC_HOT FLACDecoderResult FLACDecoder::decode_frame(const uint8_t* buffer, size
 uint32_t FLACDecoder::output_block(uint8_t* output, size_t output_size, uint32_t first,
                                    uint32_t count, bool output_32bit) {
     // The caller has checked that output_size holds at least one interleaved frame
+    this->audio_started_ = true;
     uint32_t frames = count;
     const size_t frame_bytes = this->get_output_frame_bytes(output_32bit);
     if (static_cast<size_t>(count) * frame_bytes > output_size) {
@@ -918,11 +954,40 @@ FLAC_HOT FLACDecoderResult FLACDecoder::decode_frame_header_phase(const uint8_t*
     this->curr_frame_block_size_ = header_info.block_size;
     this->curr_frame_channel_assign_ = header_info.channel_assignment;
     this->curr_frame_bits_per_sample_ = header_info.bits_per_sample;
+    this->curr_frame_sample_rate_ = header_info.sample_rate;
+    this->curr_frame_channels_ = header_info.num_channels;
 
     if (this->curr_frame_block_size_ > this->stream_info_.max_block_size()) {
         this->buffer_index_ = buf_offset;  // this call's consumed count
         this->reset_frame_state();
         return FLAC_DECODER_ERROR_BAD_BLOCK_SIZE;
+    }
+
+    // A format change is reported once the frame has decoded (see decode_frame's output phase)
+    this->frame_.format_changed =
+        header_info.sample_rate != this->stream_info_.sample_rate() ||
+        header_info.num_channels != this->stream_info_.num_channels() ||
+        header_info.bits_per_sample != this->stream_info_.bits_per_sample();
+
+    // With CRC checking off, still require the header's CRC-8 for a change: it covers the
+    // format fields, so a corrupt header can't reconfigure the caller's pipeline
+    if (FLAC_UNLIKELY(this->frame_.format_changed) && !this->enable_crc_check_) {
+        const uint8_t crc_len = static_cast<uint8_t>(this->frame_.header_buffer_len - 1);
+        if (calculate_crc8(this->frame_.header_buffer, crc_len) !=
+            this->frame_.header_buffer[crc_len]) {
+            this->buffer_index_ = buf_offset;  // this call's consumed count
+            this->reset_frame_state();
+            return FLAC_DECODER_ERROR_CRC_MISMATCH;
+        }
+    }
+
+    // Size block_samples_ for this frame's channels, which exceed the stream's after a change
+    if (!reserve_buffer(&this->block_samples_, &this->block_samples_capacity_,
+                        static_cast<size_t>(this->stream_info_.max_block_size()) *
+                            this->curr_frame_channels_)) {
+        this->buffer_index_ = buf_offset;  // this call's consumed count
+        this->reset_frame_state();
+        return FLAC_DECODER_ERROR_MEMORY_ALLOCATION;
     }
 
     // CRC the frame header bytes

@@ -257,6 +257,26 @@ jobs:
       - name: Run round-trip tests
         run: python3 host_examples/wav_to_flac/test_flac_encoder.py
 
+  # Synthetic-stream tests of the decoder's streaming contract: error recovery and
+  # mid-stream format changes, at several chunk sizes, under ASan/UBSan.
+  decoder-regression:
+    name: Decoder regression tests
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: false
+
+      - name: Initialize library submodules
+        run: git submodule update --init --depth 1 lib/micro-ogg-demuxer
+
+      - name: Build and run regression tests
+        run: |
+          cmake -B build-regression -DENABLE_WERROR=ON tests/regression
+          cmake --build build-regression -j"$(nproc)"
+          ctest --test-dir build-regression --output-on-failure
+
   # The encoder's compile-time switches, each with its unit tests (which adapt to
   # what a build leaves out).
   encoder-switches:
@@ -380,6 +400,7 @@ jobs:
       - test
       - encoder-test
       - encoder-switches
+      - decoder-regression
       - fuzz
       - esp-idf
     runs-on: ubuntu-26.04

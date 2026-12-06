@@ -21,3 +21,8 @@ target_include_directories(test_error_recovery PRIVATE ${CMAKE_CURRENT_SOURCE_DI
 
 enable_testing()
 add_test(NAME error_recovery COMMAND test_error_recovery)
+
+add_executable(test_format_change test_format_change.cpp)
+target_link_libraries(test_format_change PRIVATE micro_flac)
+target_include_directories(test_format_change PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../src)
+add_test(NAME format_change COMMAND test_format_change)

@@ -204,28 +204,20 @@ FLACDecoderResult parse_frame_header(const uint8_t* header, uint8_t header_len,
         }
     }
 
-    uint32_t frame_channels = 0;
     if (info.channel_assignment <= 7) {
-        frame_channels = info.channel_assignment + 1;
+        info.num_channels = info.channel_assignment + 1;
     } else if (info.channel_assignment <= CHANNEL_MID_SIDE) {
-        frame_channels = 2;  // Stereo decorrelation modes
+        info.num_channels = 2;  // Stereo decorrelation modes
     } else {
         // Channel assignments 11-15 are reserved per RFC 9639
         return FLAC_DECODER_ERROR_RESERVED_CHANNEL_ASSIGNMENT;
     }
 
-    if (frame_channels != stream_info.num_channels()) {
-        return FLAC_DECODER_ERROR_FRAME_MISMATCH;
+    // A rate coded in the extra field can be 0 (e.g. 0 kHz), which no stream has
+    if (frame_sample_rate == 0) {
+        return FLAC_DECODER_ERROR_BAD_SAMPLE_RATE;
     }
-
-    // Validate that frame bit depth matches STREAMINFO (when frame specifies bit depth)
-    if (bits_per_sample_code != 0 && info.bits_per_sample != stream_info.bits_per_sample()) {
-        return FLAC_DECODER_ERROR_FRAME_MISMATCH;
-    }
-
-    if (frame_sample_rate != stream_info.sample_rate()) {
-        return FLAC_DECODER_ERROR_FRAME_MISMATCH;
-    }
+    info.sample_rate = frame_sample_rate;
 
     return FLAC_DECODER_SUCCESS;
 }

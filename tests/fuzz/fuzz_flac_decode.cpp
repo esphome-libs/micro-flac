@@ -223,7 +223,15 @@ static void run_decode_pass(FLACDecoder& decoder, const std::vector<uint8_t>& pa
             break;
         }
 
-        if (result < 0) {
+        // A mid-stream format change (or a first frame correcting STREAMINFO) is
+        // recoverable: resize for the new format like HEADER_READY; the next calls
+        // drain the frame, now pending output, without consuming input.
+        const bool format_changed = result == micro_flac::FLAC_DECODER_STREAM_INFO_CHANGED;
+        if (format_changed && samples != 0) {
+            std::abort();
+        }
+
+        if (result < 0 && !format_changed) {
             // Before HEADER_READY a negative result is fatal and latched (container
             // detection / STREAMINFO parse failure): stop. After HEADER_READY the
             // decoder resets frame state and the next call parses a fresh frame from
@@ -236,7 +244,7 @@ static void run_decode_pass(FLACDecoder& decoder, const std::vector<uint8_t>& pa
             continue;
         }
 
-        if (result == micro_flac::FLAC_DECODER_HEADER_READY) {
+        if (result == micro_flac::FLAC_DECODER_HEADER_READY || format_changed) {
             // Size the output buffer for one full frame now that STREAMINFO is known.
             // get_output_buffer_size_samples() == max_block_size * num_channels.
             size_t out_samples = decoder.get_output_buffer_size_samples();
@@ -257,8 +265,10 @@ static void run_decode_pass(FLACDecoder& decoder, const std::vector<uint8_t>& pa
         offset += consumed;
 
         // Forward-progress guarantee: if nothing was consumed and nothing produced,
-        // bail out instead of spinning.
-        if (consumed == 0 && samples == 0) {
+        // bail out instead of spinning. A format change can arrive with nothing consumed
+        // this call (the frame's last bytes came in an earlier one); its pending frame is
+        // the progress.
+        if (consumed == 0 && samples == 0 && !format_changed) {
             break;
         }
     }
