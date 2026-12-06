@@ -297,7 +297,7 @@ def compare_segments_with_ffmpeg(flac_file, segments, work_dir):
         codec = get_ffmpeg_codec_for_bit_depth(fmt[2])
         ok, _, err = run_command(f'ffmpeg -v error -i "{piece}" {codec} -f wav -y "{ref}"')
         if not ok:
-            return None, f"UNKNOWN - ffmpeg could not decode segment {i}: {err.strip()[:80]}"
+            return False, f"FAIL - ffmpeg could not decode segment {i}: {err.strip()[:80]}"
         ours, theirs = extract_pcm_from_wav(seg_path), extract_pcm_from_wav(ref)
         if ours is None or theirs is None or ours != theirs:
             return False, (f"FAIL - segment {i} differs from ffmpeg "
@@ -318,7 +318,10 @@ def compare_segments_with_reference(segments, reference_wav):
         return False, (f"FAIL - {len(segments)} format segments, normal decode has "
                        f"{len(references)}")
     for i, ((_, seg_path), ref) in enumerate(zip(segments, references)):
-        if extract_pcm_from_wav(seg_path) != extract_pcm_from_wav(ref):
+        ours, theirs = extract_pcm_from_wav(seg_path), extract_pcm_from_wav(ref)
+        if ours is None or theirs is None:
+            return False, f"FAIL - segment {i} or its normal decode is not a readable WAV"
+        if ours != theirs:
             return False, f"FAIL - segment {i} differs from normal decode"
     return True, f"PASS - {len(segments)} format segments match normal decode"
 
@@ -602,10 +605,11 @@ def test_streaming(chunk_sizes=None):
     # Subset files, plus uncommon files whose format changes mid-stream (the decoder holds
     # a frame across calls at each change, which chunked input must not disturb)
     flac_files = [(f, "subset", False) for f in sorted((TEST_FILES_DIR / "subset").glob("*.flac"))]
-    flac_files += [(f, "uncommon", True) for f in format_change_files()]
+    change_files = format_change_files()
+    flac_files += [(f, "uncommon", True) for f in change_files]
 
     streaming_results = []
-    all_passed = True
+    all_passed = bool(change_files)
 
     for chunk_size in chunk_sizes:
         print(f"\n  Streaming test with chunk_size={chunk_size} ({len(flac_files)} files)...")
@@ -679,24 +683,36 @@ def read_output_files(stdout, output):
 
 
 def format_change_files():
-    """The uncommon files whose format changes mid-stream (native FLAC)"""
+    """The uncommon files whose format changes mid-stream (native FLAC). Prints a failure
+    when there are none: every caller then fails, as the files are part of every run."""
     work_dir = RESULTS_DIR / "uncommon" / "segments"
-    return [f for f in sorted((TEST_FILES_DIR / "uncommon").glob("*.flac"))
-            if len(split_at_format_changes(f, work_dir)) > 1]
+    files = [f for f in sorted((TEST_FILES_DIR / "uncommon").glob("*.flac"))
+             if len(split_at_format_changes(f, work_dir)) > 1]
+    if not files:
+        print(f"\n  FAIL - no format-change files in {TEST_FILES_DIR / 'uncommon'}")
+    return files
 
 
 def format_change_ogg_files():
-    """Ogg FLAC versions of format_change_files(), one frame per packet (ffmpeg stream copy)"""
+    """Ogg FLAC versions of format_change_files(), one frame per packet (ffmpeg stream copy).
+    Returns (pairs, passed): passed is False when a conversion failed or there were no
+    files, and each failure is printed."""
     ogg_dir = OGG_FLAC_DIR / "uncommon"
     ogg_dir.mkdir(parents=True, exist_ok=True)
+    flac_files = format_change_files()
     pairs = []
-    for flac_file in format_change_files():
+    passed = bool(flac_files)
+    for flac_file in flac_files:
         ogg_file = ogg_dir / (flac_file.stem + ".oga")
         if not ogg_file.exists():
-            run_command(f'ffmpeg -v error -i "{flac_file}" -c:a copy -y "{ogg_file}"')
-        if ogg_file.exists():
-            pairs.append((flac_file, ogg_file))
-    return pairs
+            ok, _, err = run_command(f'ffmpeg -v error -i "{flac_file}" -c:a copy -y "{ogg_file}"')
+            if not ok:
+                ogg_file.unlink(missing_ok=True)  # Don't reuse a partial file next run
+                print(f"\n  FAIL - could not convert {flac_file.name} to Ogg: {err.strip()[:80]}")
+                passed = False
+                continue
+        pairs.append((flac_file, ogg_file))
+    return pairs, passed
 
 
 def test_partial_output_file(input_file, out_dir, output_frames_list):
@@ -1096,12 +1112,10 @@ def test_ogg_format_changes(chunk_sizes):
     stream copy) whole and in each chunk size, and compare every segment with the native
     decode's. A format change must not lose the rest of an Ogg packet."""
     work_dir = RESULTS_DIR / "uncommon" / "segments"
-    pairs = format_change_ogg_files()
+    pairs, all_passed = format_change_ogg_files()
     print(f"\n  Ogg FLAC format-change files ({len(pairs)} files)...")
     out_dir = RESULTS_DIR / "ogg_flac"
     out_dir.mkdir(parents=True, exist_ok=True)
-
-    all_passed = True
     for flac_file, ogg_file in pairs:
         reference = RESULTS_DIR / "uncommon" / "our_decoder" / f"{flac_file.stem}.wav"
         for chunk_size in [None] + list(chunk_sizes):
@@ -1484,9 +1498,10 @@ def main():
         if "uncommon" not in categories:
             # The format-change files hold a frame across calls at each change, which a
             # small output buffer must drain like any other pending output
-            if not test_partial_output([str(f) for f in format_change_files()],
-                                       RESULTS_DIR / "partial" / "uncommon",
-                                       "Native FLAC format-change", output_frames_list):
+            change_files = format_change_files()
+            if not change_files or not test_partial_output(
+                    [str(f) for f in change_files], RESULTS_DIR / "partial" / "uncommon",
+                    "Native FLAC format-change", output_frames_list):
                 partial_passed = False
         if not partial_passed:
             any_failed = True
@@ -1509,9 +1524,11 @@ def main():
         for name in gen_failed:
             print(f"    SKIP - Could not convert: {name}")
         ogg_inputs = [ogg for _, ogg in ogg_files]
-        ogg_inputs += [str(ogg) for _, ogg in format_change_ogg_files()]
+        change_pairs, change_passed = format_change_ogg_files()
+        ogg_inputs += [str(ogg) for _, ogg in change_pairs]
         if not test_partial_output(ogg_inputs, RESULTS_DIR / "partial" / "ogg",
-                                   "Ogg FLAC subset + format-change", output_frames_list):
+                                   "Ogg FLAC subset + format-change",
+                                   output_frames_list) or not change_passed:
             any_failed = True
             print("\nOgg FLAC partial output tests: SOME FAILURES")
         else:
