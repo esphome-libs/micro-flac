@@ -19,6 +19,12 @@ TEST_FILES_DIR = SCRIPT_DIR / ".." / ".." / "test" / "flac-test-files"
 RESULTS_DIR = SCRIPT_DIR / "test_results"
 OGG_FLAC_DIR = RESULTS_DIR / "ogg_flac_files"
 DEFAULT_CHUNK_SIZES = [1, 37, 256, 1024]
+# Output buffer sizes (interleaved frames) for the partial output tests; "max-1"
+# is one frame short of the stream's max block size
+DEFAULT_OUTPUT_FRAMES = ["1", "7", "100", "max-1"]
+# Input chunk size combined with a small output buffer in the partial output tests
+PARTIAL_COMBO_CHUNK_SIZE = 37
+PARTIAL_COMBO_OUTPUT_FRAMES = 7
 
 # Test categories
 TEST_CATEGORIES = ["subset", "uncommon", "faulty"]
@@ -351,6 +357,141 @@ def test_streaming(chunk_sizes=None):
         print(f"  chunk_size={chunk_size}: {chunk_passed} passed, {chunk_failed} failed")
 
     return streaming_results, all_passed
+
+
+def extract_max_block_size_from_output(stdout):
+    """Extract the max block size from decoder output, or None"""
+    for line in stdout.splitlines():
+        if "Max block size:" in line:
+            try:
+                return int(line.split("Max block size:")[1].strip())
+            except ValueError:
+                return None
+    return None
+
+
+def read_file_bytes(path):
+    try:
+        return Path(path).read_bytes()
+    except OSError:
+        return None
+
+
+SANITIZER_MARKERS = ("Sanitizer", "runtime error:")
+
+
+def is_clean_decode_rejection(stdout, stderr):
+    """True when flac_to_wav failed because the decoder rejected the stream: it printed
+    its decode error and exited normally. A crash, sanitizer report, timeout or missing
+    binary is not a rejection and must not be mistaken for one."""
+    output = f"{stdout}\n{stderr}"
+    if any(marker in output for marker in SANITIZER_MARKERS):
+        return False
+    return "Error: Failed to decode." in stderr
+
+
+def test_partial_output_file(input_file, out_dir, output_frames_list):
+    """Decode a file with output buffers smaller than a block and check that every
+    output is byte-identical to the full-size decode, for the uint8_t* and int32_t*
+    overloads, and once combined with small input chunks.
+    Returns a list of (label, passed, message), or None when the decoder cleanly rejects
+    the stream at full size (it has no reference to match). Any other reference failure
+    (crash, sanitizer report, timeout) is returned as a failed result."""
+    base_name = Path(input_file).stem
+    out_dir.mkdir(parents=True, exist_ok=True)
+    results = []
+
+    references = {}
+    max_block_size = None
+    for flag in ("", "--output-32bit"):
+        ref_output = out_dir / f"{base_name}_ref{'_32' if flag else ''}.wav"
+        cmd = f'"{FLAC_TO_WAV}" {flag} "{input_file}" "{ref_output}"'
+        success, stdout, stderr = run_command(cmd, timeout=120)
+        if not success:
+            # Only the native reference may reject the stream: once it has decoded, a
+            # rejected 32-bit reference is a 32-bit regression, not an invalid stream
+            if flag == "" and is_clean_decode_rejection(stdout, stderr):
+                return None
+            detail = stderr.strip() if stderr else stdout.strip()
+            return [(f"reference{' 32bit' if flag else ''}", False,
+                     f"Full-size reference decode failed unexpectedly: {detail[-500:]}")]
+        references[flag] = read_file_bytes(ref_output)
+        max_block_size = extract_max_block_size_from_output(stdout)
+
+    frame_counts = []
+    for spec in output_frames_list:
+        if spec == "max-1":
+            if max_block_size is None or max_block_size < 2:
+                continue
+            n = max_block_size - 1
+        else:
+            n = int(spec)
+        if n > 0 and n not in frame_counts:
+            frame_counts.append(n)
+
+    runs = []
+    for n in frame_counts:
+        for flag in ("", "--output-32bit"):
+            runs.append((n, flag, None))
+    runs.append((PARTIAL_COMBO_OUTPUT_FRAMES, "", PARTIAL_COMBO_CHUNK_SIZE))
+    runs.append((PARTIAL_COMBO_OUTPUT_FRAMES, "--output-32bit", PARTIAL_COMBO_CHUNK_SIZE))
+
+    for n, flag, chunk in runs:
+        label = f"frames={n}{' 32bit' if flag else ''}{f' chunk={chunk}' if chunk else ''}"
+        out = out_dir / f"{base_name}_f{n}{'_32' if flag else ''}{f'_c{chunk}' if chunk else ''}.wav"
+        streaming = f"--streaming {chunk}" if chunk else ""
+        cmd = f'"{FLAC_TO_WAV}" {streaming} --output-frames {n} {flag} "{input_file}" "{out}"'
+        success, stdout, stderr = run_command(cmd, timeout=300)
+        if not success:
+            results.append((label, False,
+                            f"Decode failed: {stderr.strip() if stderr else stdout.strip()}"))
+            continue
+        data = read_file_bytes(out)
+        if data is not None and data == references[flag]:
+            results.append((label, True, "PASS"))
+        else:
+            ref_len = len(references[flag]) if references[flag] is not None else None
+            out_len = len(data) if data is not None else None
+            results.append((label, False,
+                            f"FAIL - output differs from full-size decode ({out_len} vs {ref_len} bytes)"))
+        out.unlink(missing_ok=True)
+
+    return results
+
+
+def test_partial_output(input_files, out_dir, title, output_frames_list=None):
+    """Run the partial output tests on a list of files; returns True if all passed"""
+    if output_frames_list is None:
+        output_frames_list = DEFAULT_OUTPUT_FRAMES
+
+    print(f"\n  {title} partial output ({len(input_files)} files, frames={','.join(output_frames_list)})...")
+    passed_count = 0
+    failed_count = 0
+    skipped_count = 0
+    for i, input_file in enumerate(input_files, 1):
+        print(f"    [{i}/{len(input_files)}] {Path(input_file).name}...", end="")
+        results = test_partial_output_file(input_file, out_dir, output_frames_list)
+        if results is None:
+            print(" SKIP - full-size decode fails")
+            skipped_count += 1
+            continue
+        failures = [(label, msg) for label, passed, msg in results if not passed]
+        passed_count += sum(1 for _, passed, _ in results if passed)
+        failed_count += len(failures)
+        if failures:
+            print(" FAIL")
+            for label, msg in failures:
+                print(f"      {label}: {msg}")
+        else:
+            print(f" PASS ({len(results)} runs)")
+
+    print(f"  {title} partial output: {passed_count} runs passed, {failed_count} failed, "
+          f"{skipped_count} files skipped")
+    if passed_count == 0 and failed_count == 0:
+        # No files, or every file skipped: nothing was compared, so never report a pass
+        print(f"  {title} partial output: FAIL - no comparisons ran")
+        return False
+    return failed_count == 0
 
 
 def convert_flac_to_ogg(flac_file, ogg_output):
@@ -781,9 +922,17 @@ def main():
     )
     parser.add_argument(
         "--mode",
-        choices=["all", "normal", "streaming", "32bit"],
+        choices=["all", "normal", "streaming", "32bit", "partial"],
         default="normal",
-        help="Which test modes to run: normal (full-frame decode, default), streaming (chunked), 32bit (32-bit output), all",
+        help="Which test modes to run: normal (full-frame decode, default), streaming (chunked), "
+        "32bit (32-bit output), partial (output buffers smaller than a block), all",
+    )
+    parser.add_argument(
+        "--output-frames",
+        type=str,
+        default=None,
+        help="Comma-separated output buffer sizes in interleaved frames for partial output "
+        "tests; 'max-1' is one less than the stream's max block size (default: 1,7,100,max-1)",
     )
     parser.add_argument(
         "--chunk-sizes",
@@ -821,6 +970,11 @@ def main():
     run_normal = args.mode in ("all", "normal")
     run_streaming = args.mode in ("all", "streaming")
     run_32bit = args.mode in ("all", "32bit")
+    run_partial = args.mode in ("all", "partial")
+    if args.output_frames:
+        output_frames_list = [s.strip() for s in args.output_frames.split(",")]
+    else:
+        output_frames_list = DEFAULT_OUTPUT_FRAMES
 
     if args.chunk_sizes:
         chunk_sizes = [int(s.strip()) for s in args.chunk_sizes.split(",")]
@@ -921,7 +1075,25 @@ def main():
         else:
             print("\n32-bit output tests: ALL PASSED")
 
-    if run_ogg:
+    if run_flac and run_partial:
+        print("\n" + "=" * 40)
+        print("PARTIAL OUTPUT TESTS")
+        print("=" * 40)
+        partial_passed = True
+        for category in categories:
+            if category == "faulty":
+                continue  # Only valid streams have a full-size decode to match
+            flac_files = [str(f) for f in sorted((TEST_FILES_DIR / category).glob("*.flac"))]
+            if not test_partial_output(flac_files, RESULTS_DIR / "partial" / category,
+                                       f"Native FLAC {category}", output_frames_list):
+                partial_passed = False
+        if not partial_passed:
+            any_failed = True
+            print("\nPartial output tests: SOME FAILURES")
+        else:
+            print("\nPartial output tests: ALL PASSED")
+
+    if run_ogg and (run_normal or run_streaming):
         # Run Ogg FLAC tests (respects mode filter)
         ogg_all_passed = test_ogg_flac(run_normal=run_normal, run_streaming=run_streaming, chunk_sizes=chunk_sizes)
 
@@ -930,6 +1102,17 @@ def main():
             print("\nOgg FLAC tests: SOME FAILURES")
         else:
             print("\nOgg FLAC tests: ALL PASSED")
+
+    if run_ogg and run_partial:
+        ogg_files, gen_failed = generate_ogg_flac_files("subset")
+        for name in gen_failed:
+            print(f"    SKIP - Could not convert: {name}")
+        if not test_partial_output([ogg for _, ogg in ogg_files], RESULTS_DIR / "partial" / "ogg",
+                                   "Ogg FLAC subset", output_frames_list):
+            any_failed = True
+            print("\nOgg FLAC partial output tests: SOME FAILURES")
+        else:
+            print("\nOgg FLAC partial output tests: ALL PASSED")
 
     # Return non-zero if any tests failed
     return 0 if not any_failed else 1

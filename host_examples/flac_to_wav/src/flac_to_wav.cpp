@@ -17,6 +17,7 @@
 #include "md5.h"
 #include "micro_flac/flac_decoder.h"
 
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -41,7 +42,29 @@ constexpr uint32_t WAV_FMT_PCM_SIZE = 16;
 constexpr uint32_t WAV_FMT_EXTENSIBLE_SIZE = 40;
 // "RIFF"+size(8), then the fixed overhead and the largest fmt chunk body
 constexpr size_t WAV_MAX_HEADER_BYTES = 8 + WAV_RIFF_FIXED_OVERHEAD + WAV_FMT_EXTENSIBLE_SIZE;
+// Largest --output-frames: FLAC's maximum block size, so a bigger buffer never helps. It also
+// bounds the output buffer's allocation (65535 frames * 8 channels * 4 bytes is about 2 MB).
+constexpr size_t MAX_OUTPUT_FRAMES = 65535;
+// Largest --streaming chunk size (1 GiB)
+constexpr size_t MAX_STREAMING_CHUNK_SIZE = size_t{1} << 30;
+constexpr int DECIMAL_BASE = 10;
 }  // namespace
+
+// Parses a decimal count in [1, max_value]. Rejects a sign, leading whitespace, trailing
+// characters and overflow: strtoull() would otherwise turn "-1" into its maximum value.
+static bool parse_count(const char* text, size_t max_value, size_t& value) {
+    if (text[0] < '0' || text[0] > '9') {
+        return false;
+    }
+    errno = 0;
+    char* end = nullptr;
+    const unsigned long long parsed = std::strtoull(text, &end, DECIMAL_BASE);
+    if (errno == ERANGE || *end != '\0' || parsed == 0 || parsed > max_value) {
+        return false;
+    }
+    value = static_cast<size_t>(parsed);
+    return true;
+}
 
 // Pack samples for MD5 computation according to FLAC spec
 // Samples should be sign-extended to the next whole byte in little-endian order
@@ -196,6 +219,7 @@ static bool write_wav_header(FILE* file, uint32_t sample_rate, uint16_t num_chan
 
 struct Args {
     size_t streaming_chunk_size = 65536;
+    size_t output_frames = 0;  // Output buffer size in interleaved frames; 0 = a whole block
     bool output_32bit = false;
     const char* input_file = nullptr;
     const char* output_file = nullptr;
@@ -211,15 +235,21 @@ static bool parse_args(int argc, const char* const argv[], Args& args) {
                 std::fprintf(stderr, "Error: --streaming requires a chunk_size argument\n");
                 return false;
             }
-            char* end = nullptr;
-            args.streaming_chunk_size =
-                std::strtoul(argv[arg_idx + 1], &end, 10);  // NOLINT(readability-magic-numbers)
-            if (end == argv[arg_idx + 1] || *end != '\0') {
-                std::fprintf(stderr, "Error: invalid chunk_size '%s'\n", argv[arg_idx + 1]);
+            if (!parse_count(argv[arg_idx + 1], MAX_STREAMING_CHUNK_SIZE,
+                             args.streaming_chunk_size)) {
+                std::fprintf(stderr, "Error: invalid chunk_size '%s' (must be 1 to %zu)\n",
+                             argv[arg_idx + 1], MAX_STREAMING_CHUNK_SIZE);
                 return false;
             }
-            if (args.streaming_chunk_size == 0) {
-                std::fprintf(stderr, "Error: chunk_size must be > 0\n");
+            arg_idx += 2;
+        } else if (std::strcmp(arg, "--output-frames") == 0) {
+            if (arg_idx + 1 >= argc) {
+                std::fprintf(stderr, "Error: --output-frames requires a frame count argument\n");
+                return false;
+            }
+            if (!parse_count(argv[arg_idx + 1], MAX_OUTPUT_FRAMES, args.output_frames)) {
+                std::fprintf(stderr, "Error: invalid frame count '%s' (must be 1 to %zu)\n",
+                             argv[arg_idx + 1], MAX_OUTPUT_FRAMES);
                 return false;
             }
             arg_idx += 2;
@@ -233,7 +263,7 @@ static bool parse_args(int argc, const char* const argv[], Args& args) {
 
     if (argc - arg_idx != 2) {
         std::fprintf(stderr,
-                     "Usage: %s [--streaming <chunk_size>] [--output-32bit] "
+                     "Usage: %s [--streaming <chunk_size>] [--output-frames <n>] [--output-32bit] "
                      "<input.flac|.ogg|.oga> <output.wav>\n",
                      argv[0]);
         return false;
@@ -311,6 +341,7 @@ int main(int argc, char* argv[]) {  // NOLINT(bugprone-exception-escape)
     const char* input_file = args.input_file;
     const char* output_file = args.output_file;
     size_t streaming_chunk_size = args.streaming_chunk_size;
+    size_t output_frames = args.output_frames;
     bool output_32bit = args.output_32bit;
 
     // Open input file
@@ -432,7 +463,9 @@ int main(int argc, char* argv[]) {  // NOLINT(bugprone-exception-escape)
 
         uint32_t samples_this_frame = (num_channels > 0) ? (num_samples_u32 / num_channels) : 0;
         samples_per_channel_decoded += samples_this_frame;
-        frames_decoded++;
+        if (decoder.get_pending_samples() == 0) {
+            frames_decoded++;  // A small output buffer takes a frame across several calls
+        }
 
         const uint64_t progress_interval =
             static_cast<uint64_t>(sample_rate) * PROGRESS_UPDATE_INTERVAL_SECONDS;
@@ -452,6 +485,9 @@ int main(int argc, char* argv[]) {  // NOLINT(bugprone-exception-escape)
 
     std::printf("Decoding...\n");
     std::printf("  Chunk size: %zu bytes\n", streaming_chunk_size);
+    if (output_frames > 0) {
+        std::printf("  Output buffer: %zu frames\n", output_frames);
+    }
 
     while (!done && !std::feof(flac_file)) {
         size_t chunk_len = std::fread(chunk_buffer.data(), 1, streaming_chunk_size, flac_file);
@@ -467,19 +503,21 @@ int main(int argc, char* argv[]) {  // NOLINT(bugprone-exception-escape)
             return 1;
         }
 
+        // Keep calling while output is pending: a frame larger than the output buffer
+        // is output across calls that consume no input, even after the last chunk.
+        // Once the chunk is used up, those calls pass a null input (valid with length 0).
         size_t offset = 0;
-        while (offset < chunk_len) {
+        while (offset < chunk_len || decoder.get_pending_samples() > 0) {
             size_t consumed = 0;
             size_t samples = 0;
             FLACDecoderResult result = FLAC_DECODER_ERROR_INTERNAL;
+            const uint8_t* input = (offset < chunk_len) ? chunk_buffer.data() + offset : nullptr;
             if (output_32bit) {
-                result =
-                    decoder.decode(chunk_buffer.data() + offset, chunk_len - offset,
-                                   output_buffer_32.data(), output_buffer_size, consumed, samples);
+                result = decoder.decode(input, chunk_len - offset, output_buffer_32.data(),
+                                        output_buffer_size, consumed, samples);
             } else {
-                result =
-                    decoder.decode(chunk_buffer.data() + offset, chunk_len - offset,
-                                   output_buffer.data(), output_buffer_size, consumed, samples);
+                result = decoder.decode(input, chunk_len - offset, output_buffer.data(),
+                                        output_buffer_size, consumed, samples);
             }
             offset += consumed;
 
@@ -493,6 +531,11 @@ int main(int argc, char* argv[]) {  // NOLINT(bugprone-exception-escape)
                     total_samples = stream_info.total_samples_per_channel();
 
                     size_t output_samples = decoder.get_output_buffer_size_samples();
+                    if (output_frames > 0) {
+                        // A buffer smaller (or larger) than a block: decode() outputs
+                        // whole interleaved frames and drains the rest on later calls
+                        output_samples = output_frames * num_channels;
+                    }
                     if (output_32bit) {
                         bytes_per_sample_out = 4;
                         output_buffer_32.resize(output_samples);
@@ -578,6 +621,16 @@ int main(int argc, char* argv[]) {  // NOLINT(bugprone-exception-escape)
                     offset = chunk_len;
                     break;
                 case FLAC_DECODER_END_OF_STREAM:
+                    if (decoder.get_pending_samples() > 0) {
+                        // The decoder outputs every pending sample before reporting the end
+                        std::fprintf(stderr, "Error: END_OF_STREAM with %u samples pending\n",
+                                     decoder.get_pending_samples());
+                        if (wav_file) {
+                            std::fclose(wav_file);
+                        }
+                        std::fclose(flac_file);
+                        return 1;
+                    }
                     done = true;
                     break;
                 default:

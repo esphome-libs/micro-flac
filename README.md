@@ -168,10 +168,11 @@ cmake -B build && cmake --build build
 
 | Method | Description |
 | ------ | ----------- |
-| `decode(input, len, uint8_t* output, output_size_bytes, bytes_consumed, samples_decoded)` | Decode with native byte packing (e.g., 2 bytes for 16-bit, 3 for 24-bit), little-endian on every host. `output_size_bytes` in bytes (`max_block_size * channels * bytes_per_sample`). |
-| `decode(input, len, int32_t* output, output_size_samples, bytes_consumed, samples_decoded)` | Decode with 32-bit left-justified output (all bit depths → 4 bytes), as `int32_t` in the host's byte order. `output_size_samples` in samples (`max_block_size * channels` or `get_output_buffer_size_samples()`). |
+| `decode(input, len, uint8_t* output, output_size_bytes, bytes_consumed, samples_decoded)` | Decode with native byte packing (e.g., 2 bytes for 16-bit, 3 for 24-bit), little-endian on every host. `output_size_bytes` in bytes: at least one interleaved frame (`channels * bytes_per_sample`), recommended `max_block_size * channels * bytes_per_sample`. See [Small Output Buffers](#small-output-buffers). |
+| `decode(input, len, int32_t* output, output_size_samples, bytes_consumed, samples_decoded)` | Decode with 32-bit left-justified output (all bit depths → 4 bytes), as `int32_t` in the host's byte order. `output_size_samples` in samples: at least `channels`, recommended `get_output_buffer_size_samples()`. |
 | `get_stream_info()` | Get stream info struct (sample rate, channels, bit depth, etc.) after HEADER_READY. Use `get_stream_info().is_valid()` to check if parsed. |
-| `get_output_buffer_size_samples()` | Get required output buffer size in samples (max_block_size * num_channels) |
+| `get_output_buffer_size_samples()` | Get the recommended output buffer size in samples (max_block_size * num_channels), which takes a whole frame per call |
+| `get_pending_samples()` | Get the decoded interleaved samples not yet output (nonzero only with a buffer smaller than a frame) |
 | `reset()` | Reset decoder state for decoding a new stream (preserves configuration) |
 | `set_crc_check_enabled(bool)` | Enable/disable CRC validation |
 | `set_max_metadata_size(type, size)` | Set max stored size for a metadata type (call before first `decode()`) |
@@ -205,7 +206,7 @@ Available after `decode()` returns `FLAC_DECODER_HEADER_READY` via `decoder.get_
 | `FLAC_DECODER_HEADER_READY` | 1 | Header parsed, stream info available (allocate output buffer now) |
 | `FLAC_DECODER_END_OF_STREAM` | 2 | No more frames to decode |
 | `FLAC_DECODER_NEED_MORE_DATA` | 3 | Not enough input data; feed more and call `decode()` again |
-| `FLAC_DECODER_ERROR_INVALID_ARGUMENT` | -21 | `input` is null (even with `input_len` 0), or `output` is null after `HEADER_READY`. Fix the argument and retry; the decoder's state is unchanged |
+| `FLAC_DECODER_ERROR_INVALID_ARGUMENT` | -21 | `input` is null with a nonzero `input_len`, or `output` is null after `HEADER_READY`. Fix the argument and retry; the decoder's state is unchanged. A null `input` with `input_len` 0 is valid: it supplies no new bytes |
 
 ### Encoder Methods
 
@@ -369,6 +370,35 @@ int32_t* output = new int32_t[output_size_samples];
 auto result = decoder.decode(input, input_len, output, output_size_samples,
                              bytes_consumed, samples_decoded);
 ```
+
+### Small Output Buffers
+
+The output buffer may be smaller than a frame, down to one interleaved frame (`channels * bytes_per_sample` bytes, or `channels` samples for the `int32_t*` overload). `decode()` then outputs as many whole interleaved frames as fit and returns `FLAC_DECODER_SUCCESS`. The following calls output the rest of that frame, consuming no input (`bytes_consumed` is 0), until `get_pending_samples()` is 0; then decoding continues with the next frame. Each frame is decoded once, so later calls only copy samples out. `FLAC_DECODER_END_OF_STREAM` is returned only once every sample has been output.
+
+**Drain after the last input.** The last frame's input is consumed by the call that decodes it, so a loop that stops as soon as its input runs out loses whatever part of that frame did not fit. Keep calling with no new input (`input_len` 0; `input` may be null) until `decode()` returns `FLAC_DECODER_NEED_MORE_DATA` or `FLAC_DECODER_END_OF_STREAM`, neither of which is ever returned while samples are pending:
+
+```cpp
+// A 256-frame stereo 16-bit buffer, whatever the stream's block size
+uint8_t output[256 * 2 * 2];
+
+// Feed the input; each call returns at most 256 frames (512 samples)
+while (input_len > 0 || decoder.get_pending_samples() > 0) {
+    size_t bytes_consumed = 0, samples_decoded = 0;
+    auto result = decoder.decode(input, input_len, output, sizeof(output),
+                                 bytes_consumed, samples_decoded);
+    input += bytes_consumed;
+    input_len -= bytes_consumed;
+    if (result < 0) {
+        break;  // handle the error; a fatal one consumes no input and drops pending samples
+    }
+    write_pcm(output, samples_decoded);
+    if (result == FLAC_DECODER_NEED_MORE_DATA || result == FLAC_DECODER_END_OF_STREAM) {
+        break;  // nothing pending; refill the input here when streaming
+    }
+}
+```
+
+With a full-frame buffer (`get_output_buffer_size_samples()`), nothing is ever pending, and loops written for earlier versions need no change.
 
 ### Metadata Extraction
 
