@@ -24,12 +24,8 @@ if(FUZZ_USE_LIBFUZZER AND CMAKE_CXX_COMPILER_ID STREQUAL "AppleClang")
         "-DFUZZ_USE_LIBFUZZER=OFF for the standalone harness.")
 endif()
 
-# ASan + UBSan, all checks on. The FLAC decoder is written to be UBSan-clean
-# on any input: channel decorrelation, PCM packing and LPC/fixed restoration
-# route every intentional wrap through unsigned arithmetic
-# (src/wrapping_arithmetic.h), so no check is suppressed.
-# -fno-sanitize-recover makes every finding fatal so the fuzzer stops on the
-# first one.
+# ASan + UBSan, all checks on. -fno-sanitize-recover makes every finding fatal
+# so the fuzzer stops on the first one.
 set(FUZZ_FLAGS "-g -fno-omit-frame-pointer -fsanitize=address,undefined")
 set(FUZZ_FLAGS "${FUZZ_FLAGS} -fno-sanitize-recover=all")
 

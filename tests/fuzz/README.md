@@ -146,11 +146,7 @@ Useful flags: `-max_total_time=60`, `-jobs=4`, `-workers=4`,
 ## UBSan
 
 The build keeps ASan and all of UBSan on (`-fsanitize=address,undefined -fno-sanitize-recover=all`),
-including the `shift` and bounds checks that catch real bitstream bugs. No check is suppressed: the
-FLAC decoder is written to be UBSan-clean on any input. Channel decorrelation, PCM packing and
-LPC/fixed prediction restoration route every intentional wrap through unsigned arithmetic
-(`src/wrapping_arithmetic.h`), so a corrupt frame whose prediction overflows wraps instead of
-tripping `signed-integer-overflow`.
+including the `shift` and bounds checks that catch real bitstream bugs.
 
 ## Corpus coverage
 
