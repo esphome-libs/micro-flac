@@ -93,7 +93,7 @@ enum FLACDecoderResult : int8_t {
     FLAC_DECODER_ERROR_FRAME_MISMATCH = -18,
     FLAC_DECODER_ERROR_INTERNAL = -19,
     FLAC_DECODER_ERROR_BAD_RICE_PARTITION = -20,
-    FLAC_DECODER_ERROR_INVALID_ARGUMENT = -21,  // Caller passed a null/invalid pointer argument
+    FLAC_DECODER_ERROR_INVALID_ARGUMENT = -21,  // Null input with bytes, or null output
 };
 
 /// @brief FLAC metadata block types as defined in the FLAC specification
@@ -286,7 +286,12 @@ public:
     /// FLAC_DECODER_SUCCESS with bytes_consumed == 0 until get_pending_samples() is 0. The
     /// frame is decoded only once; those calls only copy out the next part of it.
     ///
-    /// @param input Pointer to input data buffer (must not be null, even when input_len is 0)
+    /// After the last input, keep calling with no new input (input_len 0, input may be null)
+    /// until decode() returns FLAC_DECODER_NEED_MORE_DATA or FLAC_DECODER_END_OF_STREAM, or
+    /// until get_pending_samples() is 0: neither result is returned while samples are pending,
+    /// so a loop that stops as soon as its input runs out loses the end of the last frame.
+    ///
+    /// @param input Pointer to input data buffer (may be null only when input_len is 0)
     /// @param input_len Number of bytes available in input buffer
     /// @param output Pointer to output buffer for PCM samples (may be nullptr before HEADER_READY)
     /// @param output_size_bytes Size of the output buffer in bytes (at least one interleaved frame)
@@ -321,7 +326,7 @@ public:
     /// downstream processing on embedded devices by providing a uniform sample format.
     /// The samples are int32_t values, so they are in the host's byte order.
     ///
-    /// @param input Pointer to input data buffer (must not be null, even when input_len is 0)
+    /// @param input Pointer to input data buffer (may be null only when input_len is 0)
     /// @param input_len Number of bytes available in input buffer
     /// @param output Pointer to int32_t output buffer (may be nullptr before HEADER_READY)
     /// @param output_size_samples Size of the output buffer in samples (number of int32_t elements,

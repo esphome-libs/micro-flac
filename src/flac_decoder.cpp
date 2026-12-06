@@ -199,8 +199,15 @@ FLACDecoderResult FLACDecoder::decode_impl(const uint8_t* input, size_t input_le
     bytes_consumed = 0;
     samples_decoded = 0;
 
+    // A null input with zero length means "no new bytes": typically a call after the last
+    // input that drains a frame's pending output. Point it at an empty buffer so the parsing
+    // below never sees null; a null input with bytes is still a caller error.
+    static const uint8_t NO_INPUT = 0;
     if (input == nullptr) {
-        return FLAC_DECODER_ERROR_INVALID_ARGUMENT;
+        if (input_len != 0) {
+            return FLAC_DECODER_ERROR_INVALID_ARGUMENT;
+        }
+        input = &NO_INPUT;
     }
 
     if (this->decode_phase_ == DecodePhase::DONE) {

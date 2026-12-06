@@ -206,7 +206,7 @@ Available after `decode()` returns `FLAC_DECODER_HEADER_READY` via `decoder.get_
 | `FLAC_DECODER_HEADER_READY` | 1 | Header parsed, stream info available (allocate output buffer now) |
 | `FLAC_DECODER_END_OF_STREAM` | 2 | No more frames to decode |
 | `FLAC_DECODER_NEED_MORE_DATA` | 3 | Not enough input data; feed more and call `decode()` again |
-| `FLAC_DECODER_ERROR_INVALID_ARGUMENT` | -21 | `input` is null (even with `input_len` 0), or `output` is null after `HEADER_READY`. Fix the argument and retry; the decoder's state is unchanged |
+| `FLAC_DECODER_ERROR_INVALID_ARGUMENT` | -21 | `input` is null with a nonzero `input_len`, or `output` is null after `HEADER_READY`. Fix the argument and retry; the decoder's state is unchanged. A null `input` with `input_len` 0 is valid: it supplies no new bytes |
 
 ### Encoder Methods
 
@@ -375,13 +375,27 @@ auto result = decoder.decode(input, input_len, output, output_size_samples,
 
 The output buffer may be smaller than a frame, down to one interleaved frame (`channels * bytes_per_sample` bytes, or `channels` samples for the `int32_t*` overload). `decode()` then outputs as many whole interleaved frames as fit and returns `FLAC_DECODER_SUCCESS`. The following calls output the rest of that frame, consuming no input (`bytes_consumed` is 0), until `get_pending_samples()` is 0; then decoding continues with the next frame. Each frame is decoded once, so later calls only copy samples out. `FLAC_DECODER_END_OF_STREAM` is returned only once every sample has been output.
 
+**Drain after the last input.** The last frame's input is consumed by the call that decodes it, so a loop that stops as soon as its input runs out loses whatever part of that frame did not fit. Keep calling with no new input (`input_len` 0; `input` may be null) until `decode()` returns `FLAC_DECODER_NEED_MORE_DATA` or `FLAC_DECODER_END_OF_STREAM`, neither of which is ever returned while samples are pending:
+
 ```cpp
 // A 256-frame stereo 16-bit buffer, whatever the stream's block size
 uint8_t output[256 * 2 * 2];
-auto result = decoder.decode(input, input_len, output, sizeof(output),
-                             bytes_consumed, samples_decoded);
-// samples_decoded <= 512; decoder.get_pending_samples() says how many are still waiting
+
+// Feed the input; each call returns at most 256 frames (512 samples)
+while (input_len > 0 || decoder.get_pending_samples() > 0) {
+    size_t bytes_consumed = 0, samples_decoded = 0;
+    auto result = decoder.decode(input, input_len, output, sizeof(output),
+                                 bytes_consumed, samples_decoded);
+    input += bytes_consumed;
+    input_len -= bytes_consumed;
+    write_pcm(output, samples_decoded);
+    if (result == FLAC_DECODER_NEED_MORE_DATA || result == FLAC_DECODER_END_OF_STREAM) {
+        break;  // nothing pending; refill the input here when streaming
+    }
+}
 ```
+
+With a full-frame buffer (`get_output_buffer_size_samples()`), nothing is ever pending, and loops written for earlier versions need no change.
 
 ### Metadata Extraction
 

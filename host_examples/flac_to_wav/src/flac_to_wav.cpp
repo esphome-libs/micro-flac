@@ -489,20 +489,20 @@ int main(int argc, char* argv[]) {  // NOLINT(bugprone-exception-escape)
         }
 
         // Keep calling while output is pending: a frame larger than the output buffer
-        // is output across calls that consume no input, even after the last chunk
+        // is output across calls that consume no input, even after the last chunk.
+        // Once the chunk is used up, those calls pass a null input (valid with length 0).
         size_t offset = 0;
         while (offset < chunk_len || decoder.get_pending_samples() > 0) {
             size_t consumed = 0;
             size_t samples = 0;
             FLACDecoderResult result = FLAC_DECODER_ERROR_INTERNAL;
+            const uint8_t* input = (offset < chunk_len) ? chunk_buffer.data() + offset : nullptr;
             if (output_32bit) {
-                result =
-                    decoder.decode(chunk_buffer.data() + offset, chunk_len - offset,
-                                   output_buffer_32.data(), output_buffer_size, consumed, samples);
+                result = decoder.decode(input, chunk_len - offset, output_buffer_32.data(),
+                                        output_buffer_size, consumed, samples);
             } else {
-                result =
-                    decoder.decode(chunk_buffer.data() + offset, chunk_len - offset,
-                                   output_buffer.data(), output_buffer_size, consumed, samples);
+                result = decoder.decode(input, chunk_len - offset, output_buffer.data(),
+                                        output_buffer_size, consumed, samples);
             }
             offset += consumed;
 
