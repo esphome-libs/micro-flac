@@ -377,12 +377,26 @@ def read_file_bytes(path):
         return None
 
 
+SANITIZER_MARKERS = ("Sanitizer", "runtime error:")
+
+
+def is_clean_decode_rejection(stdout, stderr):
+    """True when flac_to_wav failed because the decoder rejected the stream: it printed
+    its decode error and exited normally. A crash, sanitizer report, timeout or missing
+    binary is not a rejection and must not be mistaken for one."""
+    output = f"{stdout}\n{stderr}"
+    if any(marker in output for marker in SANITIZER_MARKERS):
+        return False
+    return "Error: Failed to decode." in stderr
+
+
 def test_partial_output_file(input_file, out_dir, output_frames_list):
     """Decode a file with output buffers smaller than a block and check that every
     output is byte-identical to the full-size decode, for the uint8_t* and int32_t*
     overloads, and once combined with small input chunks.
-    Returns a list of (label, passed, message), or None when the full-size decode
-    itself fails (a stream the decoder rejects has no reference to match)."""
+    Returns a list of (label, passed, message), or None when the decoder cleanly rejects
+    the stream at full size (it has no reference to match). Any other reference failure
+    (crash, sanitizer report, timeout) is returned as a failed result."""
     base_name = Path(input_file).stem
     out_dir.mkdir(parents=True, exist_ok=True)
     results = []
@@ -394,7 +408,11 @@ def test_partial_output_file(input_file, out_dir, output_frames_list):
         cmd = f'"{FLAC_TO_WAV}" {flag} "{input_file}" "{ref_output}"'
         success, stdout, stderr = run_command(cmd, timeout=120)
         if not success:
-            return None
+            if is_clean_decode_rejection(stdout, stderr):
+                return None
+            detail = stderr.strip() if stderr else stdout.strip()
+            return [(f"reference{' 32bit' if flag else ''}", False,
+                     f"Full-size reference decode failed unexpectedly: {detail[-500:]}")]
         references[flag] = read_file_bytes(ref_output)
         max_block_size = extract_max_block_size_from_output(stdout)
 
@@ -467,6 +485,10 @@ def test_partial_output(input_files, out_dir, title, output_frames_list=None):
 
     print(f"  {title} partial output: {passed_count} runs passed, {failed_count} failed, "
           f"{skipped_count} files skipped")
+    if input_files and passed_count == 0 and failed_count == 0:
+        # Every file was skipped, so nothing was compared: never report that as a pass
+        print(f"  {title} partial output: FAIL - no comparisons ran")
+        return False
     return failed_count == 0
 
 
