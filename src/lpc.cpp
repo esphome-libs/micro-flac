@@ -94,7 +94,7 @@ static void restore_lpc_32bit_order(int32_t* sub_frame_buffer, size_t num_of_sam
     for (size_t i = 0; i < outer_loop_bound; ++i) {
         uint32_t sum = 0;
         for (uint32_t j = 0; j < ORDER; ++j) {
-            sum += u32(sub_frame_buffer[i + j]) * u32(coefs[j]);
+            sum += u32(sub_frame_buffer[i + j]) * static_cast<uint32_t>(coefs[j]);
         }
         sub_frame_buffer[i + ORDER] =
             wadd32(sub_frame_buffer[i + ORDER], static_cast<int32_t>(sum) >> shift);
@@ -129,7 +129,7 @@ static void restore_lpc_32bit(int32_t* sub_frame_buffer, size_t num_of_samples,
             for (size_t i = 0; i < outer_loop_bound; ++i) {
                 uint32_t sum = 0;
                 for (size_t j = 0; j < order; ++j) {
-                    sum += u32(sub_frame_buffer[i + j]) * u32(coefs[j]);
+                    sum += u32(sub_frame_buffer[i + j]) * static_cast<uint32_t>(coefs[j]);
                 }
                 sub_frame_buffer[i + order] =
                     wadd32(sub_frame_buffer[i + order], static_cast<int32_t>(sum) >> shift);
