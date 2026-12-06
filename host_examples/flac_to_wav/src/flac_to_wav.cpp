@@ -122,8 +122,15 @@ static uint32_t wav_max_data_bytes(uint32_t num_channels, uint32_t bytes_per_sam
     if (frame_bytes == 0) {
         return 0;
     }
-    const uint64_t max_data = UINT32_MAX - non_data_bytes;
+    // One byte is reserved for the pad an odd-length data chunk needs (see riff_pad())
+    const uint64_t max_data = UINT32_MAX - non_data_bytes - 1;
     return static_cast<uint32_t>((max_data / frame_bytes) * frame_bytes);  // whole frames only
+}
+
+// RIFF pads every chunk to an even length. The pad byte follows the data but is
+// not counted in the data chunk's size; the RIFF size covers it.
+static uint32_t riff_pad(uint64_t data_size) {
+    return static_cast<uint32_t>(data_size & 1U);
 }
 
 // Clamp a WAV data-chunk size to what the 32-bit size fields can hold. Silent:
@@ -172,7 +179,7 @@ static bool write_wav_header(FILE* file, uint32_t sample_rate, uint16_t num_chan
 
     // RIFF chunk: its size covers "WAVE" and every chunk after it
     put_id("RIFF");
-    put_u32(non_data_bytes + data_size);
+    put_u32(non_data_bytes + data_size + riff_pad(data_size));
     put_id("WAVE");
 
     // fmt chunk
@@ -313,7 +320,7 @@ static bool update_wav_header(const char* output_file, long header_end_pos,
                                              bytes_per_sample, non_data_bytes);
     uint8_t file_size_le[4];
     uint8_t data_size_le[4];
-    store_le32(file_size_le, non_data_bytes + data_size);
+    store_le32(file_size_le, non_data_bytes + data_size + riff_pad(data_size));
     store_le32(data_size_le, data_size);
 
     const bool written = std::fseek(f, 4, SEEK_SET) == 0 && write_all(f, file_size_le, 4) &&
@@ -494,7 +501,11 @@ int main(int argc, char* argv[]) {  // NOLINT(bugprone-exception-escape)
         if (!wav_file) {
             return true;
         }
-        bool wav_ok = close_checked(wav_file);
+        // An odd-length data chunk ends with a pad byte, which the header's RIFF size counts
+        static const uint8_t PAD_BYTE = 0;
+        const bool pad_ok =
+            riff_pad(wav_data_bytes_written) == 0 || write_all(wav_file, &PAD_BYTE, 1);
+        bool wav_ok = close_checked(wav_file) && pad_ok;
         wav_file = nullptr;
         if (wav_ok && samples_per_channel_decoded != total_samples &&
             samples_per_channel_decoded > 0) {
