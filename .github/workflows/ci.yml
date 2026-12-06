@@ -163,6 +163,10 @@ jobs:
             args: --mode streaming --format ogg --chunk-sizes 37
           - name: 32-bit output
             args: --mode 32bit --format flac
+          - name: FLAC partial output
+            args: --mode partial --format flac
+          - name: Ogg FLAC partial output
+            args: --mode partial --format ogg
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
