@@ -24,19 +24,14 @@ if(FUZZ_USE_LIBFUZZER AND CMAKE_CXX_COMPILER_ID STREQUAL "AppleClang")
         "-DFUZZ_USE_LIBFUZZER=OFF for the standalone harness.")
 endif()
 
-# ASan + UBSan, all checks on. The FLAC decoder is built to be UBSan-clean under
-# fuzzing: channel decorrelation and PCM packing route every wrap through the
-# uint32_t helpers in src/wrapping_arithmetic.h, and the LPC/fixed restore
-# functions carry __attribute__((no_sanitize("signed-integer-overflow"))) for
-# their intentional modular-int32 prediction arithmetic (UB per the C standard).
-# That attribute only engages when FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION is
-# defined (see src/compiler.h, FLAC_NO_SANITIZE_OVERFLOW); defining it below
-# leaves the rest of UBSan active, including the shift and bounds checks that
-# catch real bitstream bugs. -fno-sanitize-recover makes every finding fatal so
-# the fuzzer stops on the first one.
+# ASan + UBSan, all checks on. The FLAC decoder is written to be UBSan-clean
+# on any input: channel decorrelation, PCM packing and LPC/fixed restoration
+# route every intentional wrap through unsigned arithmetic
+# (src/wrapping_arithmetic.h), so no check is suppressed.
+# -fno-sanitize-recover makes every finding fatal so the fuzzer stops on the
+# first one.
 set(FUZZ_FLAGS "-g -fno-omit-frame-pointer -fsanitize=address,undefined")
 set(FUZZ_FLAGS "${FUZZ_FLAGS} -fno-sanitize-recover=all")
-set(FUZZ_FLAGS "${FUZZ_FLAGS} -DFUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION=1")
 
 if(FUZZ_USE_LIBFUZZER)
     set(FUZZ_FLAGS "${FUZZ_FLAGS} -fsanitize=fuzzer-no-link")

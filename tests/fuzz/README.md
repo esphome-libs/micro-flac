@@ -146,19 +146,11 @@ Useful flags: `-max_total_time=60`, `-jobs=4`, `-workers=4`,
 ## UBSan
 
 The build keeps ASan and all of UBSan on (`-fsanitize=address,undefined -fno-sanitize-recover=all`),
-including the `shift` and bounds checks that catch real bitstream bugs. The FLAC decoder is written
-to be UBSan-clean under fuzzing:
-
-- Channel decorrelation and PCM packing route every wrap through `uint32_t`
-  helpers (`src/wrapping_arithmetic.h`), so they never trip
-  `signed-integer-overflow`.
-- The LPC/fixed prediction restore functions, whose intentional modular-int32
-  arithmetic the C standard calls UB (the same pattern as upstream
-  `FLAC__lpc_restore_signal`), carry
-  `__attribute__((no_sanitize("signed-integer-overflow")))`. That attribute only
-  engages when `FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION` is defined, which the
-  fuzzer `CMakeLists.txt` does. No other UBSan check is disabled, so no blanket
-  suppression can hide a finding.
+including the `shift` and bounds checks that catch real bitstream bugs. No check is suppressed: the
+FLAC decoder is written to be UBSan-clean on any input. Channel decorrelation, PCM packing and
+LPC/fixed prediction restoration route every intentional wrap through unsigned arithmetic
+(`src/wrapping_arithmetic.h`), so a corrupt frame whose prediction overflows wraps instead of
+tripping `signed-integer-overflow`.
 
 ## Corpus coverage
 

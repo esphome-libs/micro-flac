@@ -126,16 +126,6 @@
 #define FLAC_FAST_UNALIGNED_LOADS 1
 #endif
 
-// Silence UBSan signed-integer-overflow in LPC restore functions.
-// FLAC LPC prediction intentionally uses wrapping int32_t arithmetic;
-// overflows in this path are audio-only and not a security concern.
-// Same approach as libFLAC (FLAC__lpc_restore_signal).
-#if defined(FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION) && (defined(__GNUC__) || defined(__clang__))
-#define FLAC_NO_SANITIZE_OVERFLOW __attribute__((no_sanitize("signed-integer-overflow")))
-#else
-#define FLAC_NO_SANITIZE_OVERFLOW
-#endif
-
 #include <cstdint>
 
 namespace micro_flac {

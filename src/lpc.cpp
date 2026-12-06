@@ -15,6 +15,7 @@
 #include "lpc.h"
 
 #include "compiler.h"
+#include "wrapping_arithmetic.h"
 #include "xtensa/lpc_xtensa.h"  // IWYU pragma: keep (contents only visible on Xtensa builds)
 
 #include <cstdint>
@@ -86,23 +87,22 @@ static bool can_use_lpc_32bit(uint32_t bits_per_sample, const int16_t* coefs, ui
 }
 
 template <uint32_t ORDER>
-FLAC_NO_SANITIZE_OVERFLOW static void restore_lpc_32bit_order(int32_t* sub_frame_buffer,
-                                                              size_t num_of_samples,
-                                                              const int16_t* coefs, int32_t shift) {
+static void restore_lpc_32bit_order(int32_t* sub_frame_buffer, size_t num_of_samples,
+                                    const int16_t* coefs, int32_t shift) {
     const size_t outer_loop_bound = num_of_samples - ORDER;
 
     for (size_t i = 0; i < outer_loop_bound; ++i) {
-        int32_t sum = 0;
+        uint32_t sum = 0;
         for (uint32_t j = 0; j < ORDER; ++j) {
-            sum += (sub_frame_buffer[i + j] * coefs[j]);
+            sum += u32(sub_frame_buffer[i + j]) * u32(coefs[j]);
         }
-        sub_frame_buffer[i + ORDER] += (sum >> shift);
+        sub_frame_buffer[i + ORDER] =
+            wadd32(sub_frame_buffer[i + ORDER], static_cast<int32_t>(sum) >> shift);
     }
 }
 
-FLAC_NO_SANITIZE_OVERFLOW static void restore_lpc_32bit(int32_t* sub_frame_buffer,
-                                                        size_t num_of_samples, const int16_t* coefs,
-                                                        uint32_t order, int32_t shift) {
+static void restore_lpc_32bit(int32_t* sub_frame_buffer, size_t num_of_samples,
+                              const int16_t* coefs, uint32_t order, int32_t shift) {
 #if (FLAC_LPC_XTENSA_ENABLED == 1)
     // Use optimized assembly version for Xtensa
     restore_lpc_32bit_asm(sub_frame_buffer, num_of_samples, coefs, order, shift);
@@ -127,11 +127,12 @@ FLAC_NO_SANITIZE_OVERFLOW static void restore_lpc_32bit(int32_t* sub_frame_buffe
         default:
             const size_t outer_loop_bound = num_of_samples - order;
             for (size_t i = 0; i < outer_loop_bound; ++i) {
-                int32_t sum = 0;
+                uint32_t sum = 0;
                 for (size_t j = 0; j < order; ++j) {
-                    sum += (sub_frame_buffer[i + j] * coefs[j]);
+                    sum += u32(sub_frame_buffer[i + j]) * u32(coefs[j]);
                 }
-                sub_frame_buffer[i + order] += (sum >> shift);
+                sub_frame_buffer[i + order] =
+                    wadd32(sub_frame_buffer[i + order], static_cast<int32_t>(sum) >> shift);
             }
             break;
     }
@@ -139,23 +140,22 @@ FLAC_NO_SANITIZE_OVERFLOW static void restore_lpc_32bit(int32_t* sub_frame_buffe
 }
 
 template <uint32_t ORDER>
-FLAC_NO_SANITIZE_OVERFLOW static void restore_lpc_64bit_order(int32_t* sub_frame_buffer,
-                                                              size_t num_of_samples,
-                                                              const int16_t* coefs, int32_t shift) {
+static void restore_lpc_64bit_order(int32_t* sub_frame_buffer, size_t num_of_samples,
+                                    const int16_t* coefs, int32_t shift) {
     const size_t outer_loop_bound = num_of_samples - ORDER;
 
+    // |sample| < 2^31 and |coef| < 2^15, so 32 products sum exactly; only the final add can wrap
     for (size_t i = 0; i < outer_loop_bound; ++i) {
         int64_t sum = 0;
         for (uint32_t j = 0; j < ORDER; ++j) {
             sum += static_cast<int64_t>(sub_frame_buffer[i + j]) * static_cast<int64_t>(coefs[j]);
         }
-        sub_frame_buffer[i + ORDER] += static_cast<int32_t>(sum >> shift);
+        sub_frame_buffer[i + ORDER] = wadd32(sum >> shift, sub_frame_buffer[i + ORDER]);
     }
 }
 
-FLAC_NO_SANITIZE_OVERFLOW static void restore_lpc_64bit(int32_t* sub_frame_buffer,
-                                                        size_t num_of_samples, const int16_t* coefs,
-                                                        uint32_t order, int32_t shift) {
+static void restore_lpc_64bit(int32_t* sub_frame_buffer, size_t num_of_samples,
+                              const int16_t* coefs, uint32_t order, int32_t shift) {
 #if (FLAC_LPC_XTENSA_ENABLED == 1)
     // Use optimized 64-bit assembly version for Xtensa
     restore_lpc_64bit_asm(sub_frame_buffer, num_of_samples, coefs, order, shift);
@@ -185,16 +185,15 @@ FLAC_NO_SANITIZE_OVERFLOW static void restore_lpc_64bit(int32_t* sub_frame_buffe
                     sum += static_cast<int64_t>(sub_frame_buffer[i + j]) *
                            static_cast<int64_t>(coefs[j]);
                 }
-                sub_frame_buffer[i + order] += static_cast<int32_t>(sum >> shift);
+                sub_frame_buffer[i + order] = wadd32(sum >> shift, sub_frame_buffer[i + order]);
             }
             break;
     }
 #endif
 }
 
-FLAC_NO_SANITIZE_OVERFLOW void restore_lpc(int32_t* sub_frame_buffer, size_t num_of_samples,
-                                           uint32_t bits_per_sample, const int16_t* coefs,
-                                           uint32_t order, int32_t shift) {
+void restore_lpc(int32_t* sub_frame_buffer, size_t num_of_samples, uint32_t bits_per_sample,
+                 const int16_t* coefs, uint32_t order, int32_t shift) {
 #ifdef MICRO_FLAC_DUMP_LPC_VECTORS
     const uint32_t max_dump = 256;
     uint32_t save_count = (static_cast<uint32_t>(num_of_samples) < max_dump)
@@ -218,17 +217,19 @@ FLAC_NO_SANITIZE_OVERFLOW void restore_lpc(int32_t* sub_frame_buffer, size_t num
 #endif
 }
 
-FLAC_NO_SANITIZE_OVERFLOW void restore_lpc(int64_t* sub_frame_buffer, size_t num_of_samples,
-                                           uint32_t /*bits_per_sample*/, const int16_t* coefs,
-                                           uint32_t order, int32_t shift) {
+void restore_lpc(int64_t* sub_frame_buffer, size_t num_of_samples, uint32_t /*bits_per_sample*/,
+                 const int16_t* coefs, uint32_t order, int32_t shift) {
     const size_t outer_loop_bound = num_of_samples - order;
 
     for (size_t i = 0; i < outer_loop_bound; ++i) {
-        int64_t sum = 0;
+        uint64_t sum = 0;
         for (size_t j = 0; j < order; ++j) {
-            sum += sub_frame_buffer[i + j] * static_cast<int64_t>(coefs[j]);
+            sum += static_cast<uint64_t>(sub_frame_buffer[i + j]) *
+                   static_cast<uint64_t>(static_cast<int64_t>(coefs[j]));
         }
-        sub_frame_buffer[i + order] += (sum >> shift);
+        sub_frame_buffer[i + order] =
+            static_cast<int64_t>(static_cast<uint64_t>(sub_frame_buffer[i + order]) +
+                                 static_cast<uint64_t>(static_cast<int64_t>(sum) >> shift));
     }
 }
 
