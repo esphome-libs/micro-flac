@@ -687,8 +687,14 @@ int main(int argc, char* argv[]) {  // NOLINT(bugprone-exception-escape)
                                  "own WAV file\n",
                                  frames_decoded, sample_rate, num_channels, bits_per_sample,
                                  info.sample_rate(), info.num_channels(), info.bits_per_sample());
+                    // Leave a valid WAV file of the audio before the change
+                    close_segment();
                     return Step::FAIL;
                 }
+                std::printf("Stream format changed after frame %u: "
+                            "%u Hz, %u channels, %u-bit -> %u Hz, %u channels, %u-bit\n",
+                            frames_decoded, sample_rate, num_channels, bits_per_sample,
+                            info.sample_rate(), info.num_channels(), info.bits_per_sample());
                 if (!close_segment()) {
                     return Step::FAIL;
                 }
@@ -696,9 +702,7 @@ int main(int argc, char* argv[]) {  // NOLINT(bugprone-exception-escape)
                 if (!open_segment()) {
                     return Step::FAIL;
                 }
-                std::printf(
-                    "Stream format changed after frame %u: %u Hz, %u channels, %u-bit -> %s\n",
-                    frames_decoded, sample_rate, num_channels, bits_per_sample, wav_path.c_str());
+                std::printf("  Writing %s\n", wav_path.c_str());
                 return Step::CONTINUE;
             }
             case FLAC_DECODER_SUCCESS:

@@ -177,6 +177,8 @@ void FLACDecoder::reset() {
     this->pending_output_frames_ = 0;
     this->curr_frame_sample_rate_ = 0;
     this->curr_frame_channels_ = 0;
+    this->streaminfo_sample_rate_ = 0;
+    this->streaminfo_bits_per_sample_ = 0;
 
     // Reset input buffer state (stale pointers from the previous stream are not valid)
     this->buffer_ = nullptr;
@@ -843,6 +845,11 @@ FLAC_HOT FLACDecoderResult FLACDecoder::decode_frame(const uint8_t* buffer, size
         // decode_impl() outputs it once the caller has reconfigured and calls again.
         if (FLAC_UNLIKELY(this->frame_.format_changed)) {
             this->frame_.format_changed = false;
+            if (this->streaminfo_sample_rate_ == 0) {
+                // Keep the STREAMINFO block's rate and depth for header fields that refer to it
+                this->streaminfo_sample_rate_ = this->stream_info_.sample_rate();
+                this->streaminfo_bits_per_sample_ = this->stream_info_.bits_per_sample();
+            }
             // Before any audio, the change corrects a wrong STREAMINFO, whose total sample
             // count and MD5 still cover the whole stream
             this->stream_info_.set_format(this->curr_frame_sample_rate_, this->curr_frame_channels_,
@@ -940,10 +947,15 @@ FLAC_HOT FLACDecoderResult FLACDecoder::decode_frame_header_phase(const uint8_t*
         return FLAC_DECODER_NEED_MORE_DATA;
     }
 
+    // Fields coded as "see STREAMINFO" mean the STREAMINFO block's values, which stream_info_
+    // keeps only until the first format change (see decode_frame's output phase)
+    const bool changed_before = this->streaminfo_sample_rate_ != 0;
     FrameHeaderInfo header_info{};
-    FLACDecoderResult ret =
-        parse_frame_header(this->frame_.header_buffer, this->frame_.header_buffer_len,
-                           this->stream_info_, this->enable_crc_check_, header_info);
+    FLACDecoderResult ret = parse_frame_header(
+        this->frame_.header_buffer, this->frame_.header_buffer_len,
+        changed_before ? this->streaminfo_sample_rate_ : this->stream_info_.sample_rate(),
+        changed_before ? this->streaminfo_bits_per_sample_ : this->stream_info_.bits_per_sample(),
+        this->enable_crc_check_, header_info);
 
     if (ret != FLAC_DECODER_SUCCESS) {
         this->buffer_index_ = buf_offset;  // this call's consumed count

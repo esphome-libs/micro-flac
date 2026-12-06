@@ -5,6 +5,7 @@ Tests the microFLAC decoder against ffmpeg for bit-perfect output
 """
 
 import argparse
+import glob
 import sys
 import subprocess
 import hashlib
@@ -160,9 +161,10 @@ def _make_crc16_table():
 CRC16_TABLE = _make_crc16_table()
 
 
-def _parse_frame_format(data, pos, current):
+def _parse_frame_format(data, pos, streaminfo):
     """Format (sample_rate, channels, bits_per_sample) of a frame header at pos, or None if
-    pos is not a valid frame header. current resolves fields coded as "see STREAMINFO"."""
+    pos is not a valid frame header. Fields coded as "see STREAMINFO" take the STREAMINFO
+    block's values (streaminfo), whatever format earlier frames changed to."""
     if pos + 6 > len(data) or data[pos] != 0xFF or (data[pos + 1] & 0xFE) != 0xF8:
         return None
     bs_code, sr_code = data[pos + 2] >> 4, data[pos + 2] & 0x0F
@@ -184,7 +186,7 @@ def _parse_frame_format(data, pos, current):
     if end >= len(data) or _crc8(data[pos:end]) != data[end]:
         return None
     if sr_code == 0:
-        rate = current[0]
+        rate = streaminfo[0]
     elif sr_code < 12:
         rate = FRAME_SAMPLE_RATES[sr_code]
     elif sr_code == 12:
@@ -194,7 +196,7 @@ def _parse_frame_format(data, pos, current):
     else:
         rate = ((data[extra] << 8) | data[extra + 1]) * 10
     channels = ch_code + 1 if ch_code < 8 else 2
-    bps = current[2] if bps_code == 0 else FRAME_BIT_DEPTHS[bps_code]
+    bps = streaminfo[2] if bps_code == 0 else FRAME_BIT_DEPTHS[bps_code]
     return (rate, channels, bps)
 
 
@@ -206,13 +208,13 @@ def split_at_format_changes(flac_file, out_dir):
         return []
     # Metadata blocks: STREAMINFO is first; the frames start after the last block
     pos = 4
-    current = None
+    streaminfo = None
     while True:
         header = data[pos:pos + 4]
         length = int.from_bytes(header[1:4], 'big')
         if header[0] & 0x7F == 0:
             si = data[pos + 4:pos + 4 + 34]
-            current = ((si[10] << 12) | (si[11] << 4) | (si[12] >> 4),
+            streaminfo = ((si[10] << 12) | (si[11] << 4) | (si[12] >> 4),
                        ((si[12] >> 1) & 0x07) + 1,
                        (((si[12] & 0x01) << 4) | (si[13] >> 4)) + 1)
         pos += 4 + length
@@ -224,11 +226,10 @@ def split_at_format_changes(flac_file, out_dir):
     candidates = [i for i in range(pos, len(data) - 1)
                   if data[i] == 0xFF and (data[i + 1] & 0xFE) == 0xF8]
     cuts = [0]
-    fmt = _parse_frame_format(data, pos, current)
+    fmt = _parse_frame_format(data, pos, streaminfo)
     formats = [fmt]
     start, crc, crc_pos, ci = pos, 0, pos, 0
     while fmt is not None:
-        current = fmt
         nxt = None
         while ci < len(candidates):
             cand = candidates[ci]
@@ -239,7 +240,7 @@ def split_at_format_changes(flac_file, out_dir):
                 crc = ((crc << 8) & 0xFFFF) ^ CRC16_TABLE[(crc >> 8) ^ byte]
             crc_pos = cand
             if crc == 0:
-                nxt_fmt = _parse_frame_format(data, cand, current)
+                nxt_fmt = _parse_frame_format(data, cand, streaminfo)
                 if nxt_fmt is not None:
                     nxt = cand
                     break
@@ -258,6 +259,15 @@ def split_at_format_changes(flac_file, out_dir):
         piece.write_bytes(data[cuts[i]:cuts[i + 1]])
         pieces.append((piece, fmt))
     return pieces
+
+
+def remove_segment_files(output):
+    """Delete an earlier run's extra format segments of output (name.1.wav, name.2.wav, ...),
+    so a stale one can't pass for this run's"""
+    output = Path(output)
+    for path in output.parent.glob(f"{glob.escape(output.stem)}.*.wav"):
+        if path.stem[len(output.stem) + 1:].isdigit():
+            path.unlink(missing_ok=True)
 
 
 def parse_segment_lines(stdout):
@@ -360,6 +370,7 @@ def test_streaming_file(flac_file, chunk_size, category="subset"):
     streaming_output = RESULTS_DIR / "streaming" / f"{base_name}_chunk{chunk_size}.wav"
     streaming_output.parent.mkdir(parents=True, exist_ok=True)
 
+    remove_segment_files(streaming_output)
     cmd = (f'"{FLAC_TO_WAV}" --streaming {chunk_size} --split-on-format-change '
            f'"{flac_file}" "{streaming_output}"')
     success, stdout, stderr = run_command(cmd, timeout=120)
@@ -412,6 +423,7 @@ def test_single_file(flac_file, category):
     ffmpeg_output.parent.mkdir(parents=True, exist_ok=True)
 
     # Test our decoder
+    remove_segment_files(our_output)
     cmd = f'"{FLAC_TO_WAV}" --split-on-format-change "{flac_file}" "{our_output}"'
     success, stdout, stderr = run_command(cmd)
     result.our_decode_status = "success" if success else "failed"
@@ -654,6 +666,7 @@ def test_partial_output_file(input_file, out_dir, output_frames_list):
     max_block_size = None
     for flag in ("", "--output-32bit"):
         ref_output = out_dir / f"{base_name}_ref{'_32' if flag else ''}.wav"
+        remove_segment_files(ref_output)
         cmd = f'"{FLAC_TO_WAV}" {flag} --split-on-format-change "{input_file}" "{ref_output}"'
         success, stdout, stderr = run_command(cmd, timeout=120)
         if not success:
@@ -946,6 +959,7 @@ def test_32bit_file(flac_file):
     output_32bit = RESULTS_DIR / "32bit" / f"{base_name}_32bit.wav"
     output_32bit.parent.mkdir(parents=True, exist_ok=True)
 
+    remove_segment_files(output_32bit)
     cmd = f'"{FLAC_TO_WAV}" --output-32bit --split-on-format-change "{flac_file}" "{output_32bit}"'
     success, stdout, stderr = run_command(cmd, timeout=120)
 
@@ -965,6 +979,7 @@ def test_32bit_file(flac_file):
 
     # Cross-compare: decode normally, then verify 32-bit output matches native left-shifted
     normal_output = RESULTS_DIR / "32bit" / f"{base_name}_normal.wav"
+    remove_segment_files(normal_output)
     cmd_normal = f'"{FLAC_TO_WAV}" --split-on-format-change "{flac_file}" "{normal_output}"'
     norm_success, norm_stdout, _ = run_command(cmd_normal, timeout=120)
 
@@ -1043,6 +1058,7 @@ def test_ogg_format_changes(chunk_sizes):
             streaming = f"--streaming {chunk_size} " if chunk_size else ""
             label = f"chunk={chunk_size}" if chunk_size else "whole"
             output = out_dir / f"{flac_file.stem}_{label}.wav"
+            remove_segment_files(output)
             print(f"    {ogg_file.name} ({label})...", end="")
             ok, stdout, stderr = run_command(
                 f'"{FLAC_TO_WAV}" {streaming}--split-on-format-change "{ogg_file}" "{output}"',

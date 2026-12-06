@@ -17,7 +17,8 @@
 // Builds synthetic native FLAC streams of constant-subframe frames whose sample rate,
 // channel count, and bit depth change between frames, so every byte offset and sample
 // value is known exactly, then checks the decoder's contract at each input chunk size,
-// with a whole-block output buffer and with buffers of 1 and 5 interleaved frames:
+// with a whole-block output buffer and with buffers of 1 and 5 interleaved frames, through
+// both the uint8_t* and int32_t* overloads:
 //
 //   1. Each change returns STREAM_INFO_CHANGED once, with no samples, bytes_consumed
 //      ending exactly at the end of the changed frame, and get_stream_info() reporting
@@ -34,6 +35,8 @@
 //   6. reset() drops a held frame.
 //   7. With CRC checking off, a header whose format fields are corrupt (CRC-8 mismatch)
 //      is rejected instead of changing the format.
+//   8. Header fields coded as "see STREAMINFO" keep meaning the STREAMINFO block's rate
+//      and depth after a change, so returning to them through code 0 is a change too.
 //
 // Exits 0 on success; prints each failure and exits 1 otherwise.
 
@@ -135,14 +138,22 @@ struct SyntheticStream {
     std::vector<size_t> frame_payload;  // Offset of each frame's first subframe value byte
 };
 
-void append_frame(SyntheticStream& stream, const Format& format) {
+// Header fields a frame codes as "see STREAMINFO" (code 0) instead of explicitly
+constexpr uint8_t RATE_FROM_STREAMINFO = 1;
+constexpr uint8_t DEPTH_FROM_STREAMINFO = 2;
+
+// `format` is the frame's effective format; with code-0 fields it must be STREAMINFO's
+void append_frame(SyntheticStream& stream, const Format& format, uint8_t code0_fields = 0) {
     const size_t index = stream.formats.size();
+    const uint8_t rate_code =
+        (code0_fields & RATE_FROM_STREAMINFO) ? 0 : sample_rate_code(format.sample_rate);
+    const uint8_t depth_code =
+        (code0_fields & DEPTH_FROM_STREAMINFO) ? 0 : bits_per_sample_code(format.bits_per_sample);
     std::vector<uint8_t> frame;
     frame.push_back(0xFF);
     frame.push_back(0xF8);  // sync + fixed block size strategy
-    frame.push_back(static_cast<uint8_t>((1 << 4) | sample_rate_code(format.sample_rate)));
-    frame.push_back(static_cast<uint8_t>(((format.channels - 1) << 4) |
-                                         (bits_per_sample_code(format.bits_per_sample) << 1)));
+    frame.push_back(static_cast<uint8_t>((1 << 4) | rate_code));
+    frame.push_back(static_cast<uint8_t>(((format.channels - 1) << 4) | (depth_code << 1)));
     frame.push_back(static_cast<uint8_t>(index));  // frame number (< 0x80)
     frame.push_back(calculate_crc8(frame.data(), frame.size()));
 
@@ -160,7 +171,8 @@ void append_frame(SyntheticStream& stream, const Format& format) {
     stream.frame_payload.push_back(payload);
 }
 
-SyntheticStream build_stream(const Format& streaminfo_format, const std::vector<Format>& frames) {
+SyntheticStream build_stream(const Format& streaminfo_format, const std::vector<Format>& frames,
+                             const std::vector<uint8_t>& code0_fields = {}) {
     SyntheticStream stream;
     std::vector<uint8_t>& out = stream.bytes;
     out.insert(out.end(), {'f', 'L', 'a', 'C'});
@@ -179,7 +191,8 @@ SyntheticStream build_stream(const Format& streaminfo_format, const std::vector<
         out.push_back(STREAMINFO_MD5_BYTE);
     }
     for (const Format& format : frames) {
-        append_frame(stream, format);
+        const size_t i = stream.formats.size();
+        append_frame(stream, format, i < code0_fields.size() ? code0_fields[i] : 0);
     }
     return stream;
 }
@@ -208,6 +221,7 @@ struct DecodedFrame {
 struct RunConfig {
     size_t chunk_size;
     uint32_t output_frames;
+    bool output_32bit;  // The int32_t* decode() overload (left-justified samples)
 };
 
 struct DecodeRun {
@@ -231,17 +245,20 @@ int32_t read_sample(const std::vector<uint8_t>& output, size_t index, uint32_t b
     return static_cast<int32_t>(raw << shift) >> shift;  // sign-extend
 }
 
-size_t frame_bytes(const FLACStreamInfo& info) {
-    return static_cast<size_t>(info.num_channels()) * info.bytes_per_sample();
+// One interleaved frame of the current format, in the overload's buffer units: bytes for
+// uint8_t*, samples for int32_t*
+size_t frame_units(const FLACStreamInfo& info, bool output_32bit) {
+    return output_32bit ? info.num_channels()
+                        : static_cast<size_t>(info.num_channels()) * info.bytes_per_sample();
 }
 
-size_t buffer_bytes(const FLACDecoder& decoder, uint32_t output_frames) {
+size_t buffer_units(const FLACDecoder& decoder, const RunConfig& cfg) {
     const FLACStreamInfo& info = decoder.get_stream_info();
-    if (output_frames == 0) {
-        return static_cast<size_t>(decoder.get_output_buffer_size_samples()) *
-               info.bytes_per_sample();
+    if (cfg.output_frames == 0) {
+        const size_t samples = decoder.get_output_buffer_size_samples();
+        return cfg.output_32bit ? samples : samples * info.bytes_per_sample();
     }
-    return output_frames * frame_bytes(info);
+    return cfg.output_frames * frame_units(info, cfg.output_32bit);
 }
 
 // Feed the stream in fixed-size chunks following the documented contract, and keep calling
@@ -251,7 +268,9 @@ size_t buffer_bytes(const FLACDecoder& decoder, uint32_t output_frames) {
 // resized to the new format.
 DecodeRun run_decoder(FLACDecoder& decoder, const SyntheticStream& stream, const RunConfig& cfg) {
     DecodeRun run;
-    std::vector<uint8_t> output;
+    std::vector<uint8_t> output;     // uint8_t* overload
+    std::vector<int32_t> output_32;  // int32_t* overload
+    size_t capacity = 0;             // Buffer size in the overload's units
     bool retry_with_old_buffer = false;
     bool draining_change = false;  // Outputting the frame held at a STREAM_INFO_CHANGED
     DecodedFrame current;          // The frame being output, possibly across calls
@@ -264,9 +283,14 @@ DecodeRun run_decoder(FLACDecoder& decoder, const SyntheticStream& stream, const
         }
         const size_t len = std::min(cfg.chunk_size, stream.bytes.size() - pos);
         if (!retry_with_old_buffer && decoder.get_stream_info().is_valid()) {
-            const size_t wanted = buffer_bytes(decoder, cfg.output_frames);
-            if (cfg.output_frames != 0 || output.size() < wanted) {
-                output.resize(wanted);
+            const size_t wanted = buffer_units(decoder, cfg);
+            if (cfg.output_frames != 0 || capacity < wanted) {
+                capacity = wanted;
+                if (cfg.output_32bit) {
+                    output_32.resize(capacity);
+                } else {
+                    output.resize(capacity);
+                }
             }
         }
         retry_with_old_buffer = false;
@@ -274,8 +298,11 @@ DecodeRun run_decoder(FLACDecoder& decoder, const SyntheticStream& stream, const
         size_t samples_decoded = 0;
         const uint8_t* input = (len > 0) ? stream.bytes.data() + pos : nullptr;
         FLACDecoderResult result =
-            decoder.decode(input, len, output.empty() ? nullptr : output.data(), output.size(),
-                           bytes_consumed, samples_decoded);
+            cfg.output_32bit
+                ? decoder.decode(input, len, capacity == 0 ? nullptr : output_32.data(), capacity,
+                                 bytes_consumed, samples_decoded)
+                : decoder.decode(input, len, capacity == 0 ? nullptr : output.data(), capacity,
+                                 bytes_consumed, samples_decoded);
 
         if (bytes_consumed > len) {
             std::printf("FAIL: bytes_consumed %zu exceeds input length %zu (result %d)\n",
@@ -310,7 +337,7 @@ DecodeRun run_decoder(FLACDecoder& decoder, const SyntheticStream& stream, const
                 run.cleared_totals_on_change = run.cleared_totals_on_change && cleared;
             }
             draining_change = true;
-            retry_with_old_buffer = !output.empty() && output.size() < frame_bytes(info);
+            retry_with_old_buffer = capacity != 0 && capacity < frame_units(info, cfg.output_32bit);
         } else if (result == micro_flac::FLAC_DECODER_ERROR_OUTPUT_TOO_SMALL) {
             ++run.too_small_returns;
             if (bytes_consumed != 0 || decoder.get_pending_samples() == 0) {
@@ -329,8 +356,10 @@ DecodeRun run_decoder(FLACDecoder& decoder, const SyntheticStream& stream, const
             const size_t frames = samples_decoded / format.channels;
             for (size_t i = 0; i < frames; ++i) {
                 for (uint32_t ch = 0; ch < format.channels; ++ch) {
+                    const size_t index = i * format.channels + ch;
                     current.channels[ch].push_back(
-                        read_sample(output, i * format.channels + ch, format.bits_per_sample));
+                        cfg.output_32bit ? output_32[index] >> (32 - format.bits_per_sample)
+                                         : read_sample(output, index, format.bits_per_sample));
                 }
             }
             if (decoder.get_pending_samples() == 0) {
@@ -379,8 +408,9 @@ void expect_frames(const DecodeRun& run, const SyntheticStream& stream,
     }
 }
 
-size_t format_frame_bytes(const Format& format) {
-    return static_cast<size_t>(format.channels) * ((format.bits_per_sample + 7) / 8);
+size_t format_frame_units(const Format& format, bool output_32bit) {
+    return output_32bit ? format.channels
+                        : static_cast<size_t>(format.channels) * ((format.bits_per_sample + 7) / 8);
 }
 
 // Changes in rate, channels (up and down), and depth (down and up), the last in the
@@ -404,8 +434,9 @@ void test_format_changes(const RunConfig& cfg) {
             change_frames.push_back(i);
             // A buffer of output_frames old-format frames that can't hold one new-format
             // frame; a whole-block buffer always can
-            if (cfg.output_frames != 0 && cfg.output_frames * format_frame_bytes(formats[i - 1]) <
-                                              format_frame_bytes(formats[i])) {
+            if (cfg.output_frames != 0 &&
+                cfg.output_frames * format_frame_units(formats[i - 1], cfg.output_32bit) <
+                    format_frame_units(formats[i], cfg.output_32bit)) {
                 ++expected_too_small;
             }
         }
@@ -494,6 +525,39 @@ void test_corrupt_header_crc_off(const RunConfig& cfg) {
     expect_frames(run, stream, {0, 2, 3}, cfg);
 }
 
+// Header fields coded as "see STREAMINFO" mean the STREAMINFO block's values even after the
+// stream changed format (RFC 9639 Sections 9.1.2 and 9.1.4): coming back to STREAMINFO's
+// depth or rate through code 0 is itself a change
+void test_streaminfo_coded_fields(const RunConfig& cfg) {
+    // 16-bit, an explicit 8-bit frame, then 16-bit again through bit depth code 0
+    const std::vector<Format> depth = {MONO_16_44K, MONO_16_44K, MONO_8_48K, MONO_16_44K};
+    SyntheticStream by_depth =
+        build_stream(MONO_16_44K, depth, {DEPTH_FROM_STREAMINFO, 0, 0, DEPTH_FROM_STREAMINFO});
+    // 44.1 kHz, an explicit 32 kHz frame, then 44.1 kHz again through sample rate code 0
+    const std::vector<Format> rate = {MONO_16_44K, Format{32000, 1, 16}, MONO_16_44K};
+    SyntheticStream by_rate =
+        build_stream(MONO_16_44K, rate, {RATE_FROM_STREAMINFO, 0, RATE_FROM_STREAMINFO});
+
+    for (const SyntheticStream* stream : {&by_depth, &by_rate}) {
+        DecodeRun run = run_decoder(*stream, cfg);
+        EXPECT(!run.invariant_violated, "decode contract violated (chunk %zu, frames %u)",
+               cfg.chunk_size, cfg.output_frames);
+        EXPECT(run.errors.empty(), "%zu unexpected errors, first %d (chunk %zu, frames %u)",
+               run.errors.size(), run.errors.empty() ? 0 : static_cast<int>(run.errors[0]),
+               cfg.chunk_size, cfg.output_frames);
+        EXPECT(run.change_positions.size() == 2 && !run.change_formats.empty() &&
+                   run.change_formats.back() == MONO_16_44K,
+               "expected a change back to STREAMINFO's format, got %zu changes (chunk %zu, "
+               "frames %u)",
+               run.change_positions.size(), cfg.chunk_size, cfg.output_frames);
+        std::vector<size_t> all;
+        for (size_t i = 0; i < stream->formats.size(); ++i) {
+            all.push_back(i);
+        }
+        expect_frames(run, *stream, all, cfg);
+    }
+}
+
 // reset() while a frame is held must not hand it out for the next stream
 void test_reset_drops_held_frame() {
     SyntheticStream first = build_stream(MONO_16_44K, {MONO_16_44K, STEREO_16_44K});
@@ -515,7 +579,7 @@ void test_reset_drops_held_frame() {
 
     decoder.reset();
     EXPECT(decoder.get_pending_samples() == 0, "reset() kept the held frame pending");
-    const RunConfig cfg{second.bytes.size(), 0};
+    const RunConfig cfg{second.bytes.size(), 0, false};
     DecodeRun run = run_decoder(decoder, second, cfg);
     EXPECT(run.errors.empty() && run.change_positions.empty(), "second stream had errors/changes");
     expect_frames(run, second, {0}, cfg);
@@ -525,13 +589,16 @@ void test_reset_drops_held_frame() {
 
 int main() {
     for (size_t chunk_size : {SIZE_MAX, size_t{7}, size_t{1}}) {
-        // A whole-block buffer, and buffers of 1 and 5 interleaved frames
+        // A whole-block buffer, and buffers of 1 and 5 interleaved frames, for both overloads
         for (uint32_t output_frames : {0U, 1U, 5U}) {
-            const RunConfig cfg{chunk_size, output_frames};
-            test_format_changes(cfg);
-            test_corrupt_changed_frame(cfg);
-            test_first_frame_correction(cfg);
-            test_corrupt_header_crc_off(cfg);
+            for (bool output_32bit : {false, true}) {
+                const RunConfig cfg{chunk_size, output_frames, output_32bit};
+                test_format_changes(cfg);
+                test_corrupt_changed_frame(cfg);
+                test_first_frame_correction(cfg);
+                test_corrupt_header_crc_off(cfg);
+                test_streaminfo_coded_fields(cfg);
+            }
         }
     }
     test_reset_drops_held_frame();

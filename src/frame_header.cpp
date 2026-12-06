@@ -101,7 +101,8 @@ uint8_t compute_frame_header_length(const uint8_t* header) {
 }
 
 FLACDecoderResult parse_frame_header(const uint8_t* header, uint8_t header_len,
-                                     const FLACStreamInfo& stream_info, bool crc_check,
+                                     uint32_t streaminfo_sample_rate,
+                                     uint32_t streaminfo_bits_per_sample, bool crc_check,
                                      FrameHeaderInfo& info) {
     // Bytes 0-1: sync code + reserved bit (already validated by
     // decode_frame_header_phase via the 0xFE mask, which forces header[1] bit 1 = 0)
@@ -135,7 +136,7 @@ FLACDecoderResult parse_frame_header(const uint8_t* header, uint8_t header_len,
     // 9.1.4 Bit depth bits
     uint8_t bits_per_sample_code = (header[3] & 0x0E) >> 1;  // NOLINT(readability-magic-numbers)
     if (bits_per_sample_code == 0) {
-        info.bits_per_sample = stream_info.bits_per_sample();
+        info.bits_per_sample = streaminfo_bits_per_sample;
     } else if (BPS_TABLE[bits_per_sample_code] == 0) {
         return FLAC_DECODER_ERROR_BAD_SAMPLE_DEPTH;
     } else {
@@ -180,7 +181,7 @@ FLACDecoderResult parse_frame_header(const uint8_t* header, uint8_t header_len,
     if (sample_rate_code >= 1 && sample_rate_code <= SAMPLE_RATE_TABLE_MAX) {
         frame_sample_rate = SAMPLE_RATE_TABLE[sample_rate_code - 1];
     } else if (sample_rate_code == 0) {
-        frame_sample_rate = stream_info.sample_rate();
+        frame_sample_rate = streaminfo_sample_rate;
     } else if (sample_rate_code == SAMPLE_RATE_CODE_KHZ_1BYTE) {
         // NOLINTNEXTLINE(readability-magic-numbers)
         frame_sample_rate = header[extra_idx] * 1000;

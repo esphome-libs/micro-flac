@@ -335,15 +335,22 @@ public:
     ///       can't hold one interleaved frame of the new format returns
     ///       FLAC_DECODER_ERROR_OUTPUT_TOO_SMALL and the frame stays pending. The change is
     ///       adopted only after the frame passes its CRC, so a corrupt header can't change
-    ///       the format. A change at the first frame (FLAC_DECODER_HEADER_READY, then
-    ///       FLAC_DECODER_STREAM_INFO_CHANGED before any audio) means STREAMINFO's format
-    ///       was wrong.
+    ///       the format. When the channel count grows, the decoder's own sample buffer grows
+    ///       to max_block_size * num_channels 32-bit samples (at most 2 MB for 65535-sample
+    ///       blocks and 8 channels); if that allocation fails, each frame in the new format
+    ///       returns FLAC_DECODER_ERROR_MEMORY_ALLOCATION. A change at the first frame
+    ///       (FLAC_DECODER_HEADER_READY, then FLAC_DECODER_STREAM_INFO_CHANGED before any
+    ///       audio) means STREAMINFO's format was wrong.
     ///
     /// @note Error recovery: After a negative error code during audio decoding (after
     ///       HEADER_READY), the decoder resets its internal frame state so that the next
     ///       call begins parsing a new frame header from the current input position.
     ///       The caller is responsible for advancing the input pointer past corrupted
-    ///       data before retrying. However, errors during container
+    ///       data before retrying. Two negative codes are not errors in the stream and
+    ///       keep a frame pending instead: FLAC_DECODER_STREAM_INFO_CHANGED (reconfigure
+    ///       for the new format) and FLAC_DECODER_ERROR_OUTPUT_TOO_SMALL (enlarge the
+    ///       buffer). After them, advance by bytes_consumed as always but skip no further
+    ///       input, or the start of the next frame is lost. However, errors during container
     ///       detection or header parsing (before HEADER_READY) are fatal. The decoder
     ///       enters an error state and will return the same error code on every subsequent
     ///       call until reset() is called. To decode a different stream, always call
@@ -734,8 +741,12 @@ private:
     uint32_t curr_frame_bits_per_sample_{0};  // Bits per sample of current frame
     uint32_t curr_frame_sample_rate_{0};      // Sample rate of current frame
     uint32_t curr_frame_channels_{0};         // Channel count of current frame
-    uint32_t pending_output_offset_{0};       // Next frame of block_samples_ to output
-    uint32_t pending_output_frames_{0};       // Decoded frames not yet output
+    // The STREAMINFO block's rate and depth, kept from the first format change on (0 before
+    // it): header fields coded as "see STREAMINFO" refer to these, not to stream_info_
+    uint32_t streaminfo_sample_rate_{0};
+    uint32_t streaminfo_bits_per_sample_{0};
+    uint32_t pending_output_offset_{0};  // Next frame of block_samples_ to output
+    uint32_t pending_output_frames_{0};  // Decoded frames not yet output
 
     // Decode buffers
     int32_t* block_samples_{nullptr};   // Working buffer for decoded samples (all channels)

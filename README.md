@@ -57,7 +57,9 @@ decoder.set_max_metadata_size(FLAC_METADATA_TYPE_VORBIS_COMMENT, 4096);
 uint8_t* output = nullptr;
 size_t output_size_bytes = 0;
 
-while (have_data) {
+// Keep calling while samples are pending, even once the input has run out: a frame can
+// still be waiting to be output (see Small Output Buffers and STREAM_INFO_CHANGED below)
+while (have_data || decoder.get_pending_samples() > 0) {
     size_t bytes_consumed = 0, samples_decoded = 0;
     auto result = decoder.decode(input, input_len, output, output_size_bytes,
                                  bytes_consumed, samples_decoded);
@@ -65,12 +67,17 @@ while (have_data) {
     input_len -= bytes_consumed;
 
     if (result == FLAC_DECODER_HEADER_READY || result == FLAC_DECODER_STREAM_INFO_CHANGED) {
-        // Stream info now available (or changed mid-stream), (re)allocate output buffer
+        // Stream info now available, or the format changed mid-stream: (re)configure the
+        // audio sink, and grow the output buffer if the new format needs more room
         const auto& info = decoder.get_stream_info();
-        delete[] output;
-        output_size_bytes = info.max_block_size() * info.num_channels()
-                          * info.bytes_per_sample();  // or use get_output_buffer_size_samples() for int32_t* path
-        output = new uint8_t[output_size_bytes];
+        const size_t needed = info.max_block_size() * info.num_channels()
+                            * info.bytes_per_sample();  // or get_output_buffer_size_samples() for int32_t*
+        if (needed > output_size_bytes) {
+            delete[] output;
+            output = new uint8_t[needed];
+            output_size_bytes = needed;
+        }
+        configure_sink(info.sample_rate(), info.num_channels(), info.bits_per_sample());
         // After STREAM_INFO_CHANGED, the next decode() calls output the new-format frame
     } else if (result == FLAC_DECODER_SUCCESS) {
         // Process samples_decoded interleaved PCM samples in output

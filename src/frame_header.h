@@ -53,19 +53,22 @@ uint8_t compute_frame_header_length(const uint8_t* header);
 /// @brief Parse a complete, pre-buffered FLAC frame header
 ///
 /// Parses the frame header bytes and validates CRC8 (if enabled). A sample rate or bit
-/// depth coded as "see STREAMINFO" resolves to stream_info's value. The frame's format
-/// may differ from stream_info's (a mid-stream change); comparing them is the caller's
-/// job. The caller must ensure the header buffer contains exactly the number of bytes
+/// depth coded as "see STREAMINFO" resolves to the STREAMINFO block's value, never to a
+/// format adopted by a later mid-stream change (RFC 9639 Sections 9.1.2 and 9.1.4). The
+/// frame's format may differ from the stream's current one; comparing them is the
+/// caller's job. The caller must ensure the header buffer contains exactly the number of bytes
 /// returned by compute_frame_header_length().
 ///
 /// @param header Pointer to complete frame header bytes
 /// @param header_len Length of the header buffer in bytes
-/// @param stream_info The stream's current format, for fields coded as "see STREAMINFO"
+/// @param streaminfo_sample_rate The STREAMINFO block's sample rate, for code 0
+/// @param streaminfo_bits_per_sample The STREAMINFO block's bit depth, for code 0
 /// @param crc_check Whether to validate the CRC8 checksum
 /// @param info [out] Parsed frame header fields
 /// @return FLAC_DECODER_SUCCESS on success, negative error code on failure
 FLACDecoderResult parse_frame_header(const uint8_t* header, uint8_t header_len,
-                                     const FLACStreamInfo& stream_info, bool crc_check,
+                                     uint32_t streaminfo_sample_rate,
+                                     uint32_t streaminfo_bits_per_sample, bool crc_check,
                                      FrameHeaderInfo& info);
 
 // ============================================================================
