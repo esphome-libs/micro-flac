@@ -1012,9 +1012,11 @@ def test_32bit_file(flac_file):
     success, stdout, stderr = run_command(cmd, timeout=120)
 
     if not success:
-        # Check if normal decode also fails (expected failure for faulty files)
+        # Check if normal decode also fails (expected failure for faulty files). Same split
+        # flag as the 32-bit run, so a format-changing stream isn't rejected for lacking it
         normal_check = RESULTS_DIR / "32bit" / f"{base_name}_normal_check.wav"
-        cmd_check = f'"{FLAC_TO_WAV}" "{flac_file}" "{normal_check}"'
+        remove_segment_files(normal_check)
+        cmd_check = f'"{FLAC_TO_WAV}" --split-on-format-change "{flac_file}" "{normal_check}"'
         norm_success, _, _ = run_command(cmd_check, timeout=30)
         if not norm_success:
             return None, "EXPECTED - Both normal and 32-bit decode failed"
