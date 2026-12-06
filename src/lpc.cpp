@@ -14,7 +14,6 @@
 
 #include "lpc.h"
 
-#include "compiler.h"
 #include "wrapping_arithmetic.h"
 #include "xtensa/lpc_xtensa.h"  // IWYU pragma: keep (contents only visible on Xtensa builds)
 
