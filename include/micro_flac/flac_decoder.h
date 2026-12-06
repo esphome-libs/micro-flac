@@ -374,6 +374,7 @@ public:
     ///
     /// Nonzero only after decode() was given an output buffer smaller than the frame it
     /// decoded. The next decode() calls output these samples first, consuming no input.
+    /// A fatal error drops them: it is 0 once decode() has latched an error.
     ///
     /// @return Pending interleaved samples (frames * num_channels), 0 when nothing is pending
     // Public API accessor; no in-tree library caller needs it, but consumers do.
@@ -659,9 +660,15 @@ private:
     void free_stream_buffers();
 
     /// @brief Transition to unrecoverable error state, latching the error code
+    ///
+    /// Drops any pending output: the error state returns the latched error before the
+    /// drain in decode_impl() runs, so pending samples could never be delivered and
+    /// get_pending_samples() must not report them.
     FLACDecoderResult set_fatal_error(FLACDecoderResult error) {
         this->decode_phase_ = DecodePhase::ERROR;
         this->latched_error_ = error;
+        this->pending_output_offset_ = 0;
+        this->pending_output_frames_ = 0;
         return error;
     }
 

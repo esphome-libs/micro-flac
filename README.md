@@ -388,6 +388,9 @@ while (input_len > 0 || decoder.get_pending_samples() > 0) {
                                  bytes_consumed, samples_decoded);
     input += bytes_consumed;
     input_len -= bytes_consumed;
+    if (result < 0) {
+        break;  // handle the error; a fatal one consumes no input and drops pending samples
+    }
     write_pcm(output, samples_decoded);
     if (result == FLAC_DECODER_NEED_MORE_DATA || result == FLAC_DECODER_END_OF_STREAM) {
         break;  // nothing pending; refill the input here when streaming
