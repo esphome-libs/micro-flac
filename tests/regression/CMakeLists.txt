@@ -8,7 +8,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 # regressions, and ASan/UBSan turn subtle bookkeeping mistakes into hard failures.
 option(ENABLE_SANITIZERS "Build with AddressSanitizer and UBSan" ON)
 if(ENABLE_SANITIZERS)
-    add_compile_options(-g -fno-omit-frame-pointer -fsanitize=address,undefined)
+    add_compile_options(-g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=undefined)
     add_link_options(-fsanitize=address,undefined)
 endif()
 
