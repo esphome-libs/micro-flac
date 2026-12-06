@@ -408,7 +408,9 @@ def test_partial_output_file(input_file, out_dir, output_frames_list):
         cmd = f'"{FLAC_TO_WAV}" {flag} "{input_file}" "{ref_output}"'
         success, stdout, stderr = run_command(cmd, timeout=120)
         if not success:
-            if is_clean_decode_rejection(stdout, stderr):
+            # Only the native reference may reject the stream: once it has decoded, a
+            # rejected 32-bit reference is a 32-bit regression, not an invalid stream
+            if flag == "" and is_clean_decode_rejection(stdout, stderr):
                 return None
             detail = stderr.strip() if stderr else stdout.strip()
             return [(f"reference{' 32bit' if flag else ''}", False,
@@ -485,8 +487,8 @@ def test_partial_output(input_files, out_dir, title, output_frames_list=None):
 
     print(f"  {title} partial output: {passed_count} runs passed, {failed_count} failed, "
           f"{skipped_count} files skipped")
-    if input_files and passed_count == 0 and failed_count == 0:
-        # Every file was skipped, so nothing was compared: never report that as a pass
+    if passed_count == 0 and failed_count == 0:
+        # No files, or every file skipped: nothing was compared, so never report a pass
         print(f"  {title} partial output: FAIL - no comparisons ran")
         return False
     return failed_count == 0
