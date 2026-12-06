@@ -42,8 +42,12 @@ cmake --build build
 ## Usage
 
 ```bash
-./build/flac_to_wav <input.flac> <output.wav>
+./build/flac_to_wav [--streaming <chunk_size>] [--output-32bit] [--split-on-format-change] <input.flac|.ogg|.oga> <output.wav>
 ```
+
+- `--streaming <chunk_size>`: feed the decoder this many bytes at a time (default 65536)
+- `--output-32bit`: write 32-bit left-justified samples from the `int32_t*` `decode()` overload
+- `--split-on-format-change`: see [Mid-stream format changes](#mid-stream-format-changes)
 
 ### Example
 
@@ -59,6 +63,24 @@ Expected MD5: ac3c581ce17991866b0dcdea3b9dfd43
 Computed MD5: ac3c581ce17991866b0dcdea3b9dfd43
 Result: PASS - MD5 signatures match!
 ```
+
+### Mid-stream format changes
+
+A FLAC stream may change its sample rate, channel count, or bit depth between frames. A WAV file holds one format, so by default `flac_to_wav` stops at the first change and names the flag:
+
+```text
+Error: stream format changed after frame 40: 32000 Hz, 2 channels, 16-bit -> 24000 Hz, 2 channels, 16-bit
+  Pass --split-on-format-change to write each format to its own WAV file
+```
+
+With `--split-on-format-change`, each change starts a new file: the first segment keeps the given name and later ones get `.1`, `.2`, ... before the extension (`song.wav`, `song.1.wav`, `song.2.wav`). A change back to an earlier format still starts a new file. The run ends with one line per file. The MD5 check still covers the whole stream: STREAMINFO's MD5 spans every frame, each at its own channel count and bit depth, so `flac_to_wav` hashes straight through the changes:
+
+```text
+Segment 0: 32000 Hz, 2 channels, 16-bit, 163840 samples per channel: song.wav
+Segment 1: 24000 Hz, 2 channels, 16-bit, 114688 samples per channel: song.1.wav
+```
+
+A change at the very first frame, before any audio, isn't a mid-stream change: STREAMINFO stated the wrong format. `flac_to_wav` warns and writes the one WAV file in the frames' format, with or without the flag.
 
 ## Output Format
 

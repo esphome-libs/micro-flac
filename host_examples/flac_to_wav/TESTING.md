@@ -105,8 +105,10 @@ Files with uncommon or exotic features of the FLAC format
 - Uncommon bit depths (15 or 32 bits) - passes
 - Uncommon sample rate (768kHz) - passes
 - Uncommon block size (65535) or rice partition orders (15) - passes
-- Changes to streaming settings (sample rate, number of channels, bit depth) - fails (not supported)
+- Changes to streaming settings (sample rate, number of channels, bit depth) - passes, one WAV file per format (see below)
 - Files starting with frame header or unparseable data - fails (requires STREAMINFO)
+
+These files have no MD5, and ffmpeg's single WAV resamples and remixes the whole stream to its first format, so it can't serve as the reference. The test script runs `flac_to_wav --split-on-format-change`, cuts the FLAC file at the frames where the format changes (confirming each frame boundary by its CRC-16), and compares each WAV segment with ffmpeg's decode of the matching piece. These files carry no MD5, so the script also writes the MD5 RFC 9639 defines (computed from ffmpeg's decode of each piece) into a copy of each file, and checks that `flac_to_wav` verifies it straight through the changes and rejects it once altered. It also checks that without the flag `flac_to_wav` stops and names it. The streaming and Ogg passes include these four files too (the Ogg versions are ffmpeg stream copies, one frame per packet).
 
 ### 3. faulty (11 files)
 
@@ -114,6 +116,7 @@ Files with invalid data or corruption
 
 - Expected to fail gracefully if unable to decode
 - Some files may be accepted if the error is in metadata we don't validate
+- Files 03 and 04 state the wrong bit depth or channel count in STREAMINFO. The decoder reports the frames' format at the first frame and decodes them; both pass MD5 verification
 
 ## Interpreting Test Results
 
@@ -215,11 +218,11 @@ sudo apt-get install flac
 
 As of the latest run, the decoder achieves:
 
-- **73/86 tests passing (84%)**
+- **79/86 tests passing (92%)**
 - **All 64 subset files pass** (100%) - all with MD5 verification
+- **9/11 uncommon files pass**, including the four with mid-stream format changes
 - Known limitations:
-  - Files with changing stream parameters (sample rate, channels, bit depth) mid-stream
-  - Files without STREAMINFO metadata block
+  - Files without STREAMINFO metadata block (uncommon 10 and 11)
 
 ## Ogg FLAC Test File Generation
 

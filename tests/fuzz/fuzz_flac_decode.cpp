@@ -130,13 +130,18 @@ static void run_decode_pass(FLACDecoder& decoder, const std::vector<uint8_t>& pa
     // loop is finite.
     const size_t max_iterations = payload.size() * 2 + 4096;
 
-    while (offset < payload.size() && iterations < max_iterations) {
+    // Once the payload is used up, keep calling with no input while samples are pending: a
+    // format change in the last frame leaves that whole frame pending after its bytes.
+    while ((offset < payload.size() || decoder.get_pending_samples() > 0) &&
+           iterations < max_iterations) {
         ++iterations;
 
         size_t chunk_size = ctrl_to_chunk(ctrl[ctrl_idx++ % ctrl.size()]);
         if (chunk_size > payload.size() - offset) {
             chunk_size = payload.size() - offset;
         }
+        // A null input with length 0 is valid: it only drains pending output
+        const uint8_t* input = (chunk_size > 0) ? payload.data() + offset : nullptr;
 
         // Output buffer: nullptr/0 until HEADER_READY (the decoder writes no audio
         // while detecting the container and parsing metadata), then the exact frame
@@ -157,11 +162,10 @@ static void run_decode_pass(FLACDecoder& decoder, const std::vector<uint8_t>& pa
 
         size_t consumed = 0;
         size_t samples = 0;
-        FLACDecoderResult result = output_32bit
-                                       ? decoder.decode(payload.data() + offset, chunk_size,
-                                                        out_ptr32, out_capacity, consumed, samples)
-                                       : decoder.decode(payload.data() + offset, chunk_size,
-                                                        out_ptr8, out_capacity, consumed, samples);
+        FLACDecoderResult result =
+            output_32bit
+                ? decoder.decode(input, chunk_size, out_ptr32, out_capacity, consumed, samples)
+                : decoder.decode(input, chunk_size, out_ptr8, out_capacity, consumed, samples);
 
         // ---- Tier 1 oracle: structural invariants on a single decode -----------
         // The decoder must never report consuming more than it was handed.
@@ -219,11 +223,26 @@ static void run_decode_pass(FLACDecoder& decoder, const std::vector<uint8_t>& pa
             std::abort();
         }
 
+        // Neither "done" result is returned while decoded samples still wait to be output
+        if ((result == micro_flac::FLAC_DECODER_END_OF_STREAM ||
+             result == micro_flac::FLAC_DECODER_NEED_MORE_DATA) &&
+            decoder.get_pending_samples() > 0) {
+            std::abort();
+        }
+
         if (result == micro_flac::FLAC_DECODER_END_OF_STREAM) {
             break;
         }
 
-        if (result < 0) {
+        // A mid-stream format change (or a first frame correcting STREAMINFO) is
+        // recoverable: resize for the new format like HEADER_READY; the next calls
+        // drain the frame, now pending output, without consuming input.
+        const bool format_changed = result == micro_flac::FLAC_DECODER_STREAM_INFO_CHANGED;
+        if (format_changed && samples != 0) {
+            std::abort();
+        }
+
+        if (result < 0 && !format_changed) {
             // Before HEADER_READY a negative result is fatal and latched (container
             // detection / STREAMINFO parse failure): stop. After HEADER_READY the
             // decoder resets frame state and the next call parses a fresh frame from
@@ -232,11 +251,12 @@ static void run_decode_pass(FLACDecoder& decoder, const std::vector<uint8_t>& pa
             if (!header_ready) {
                 break;
             }
-            offset += consumed > 0 ? consumed : 1;
+            // Clamped: an error while draining after the payload has no bytes to skip
+            offset = std::min(offset + (consumed > 0 ? consumed : 1), payload.size());
             continue;
         }
 
-        if (result == micro_flac::FLAC_DECODER_HEADER_READY) {
+        if (result == micro_flac::FLAC_DECODER_HEADER_READY || format_changed) {
             // Size the output buffer for one full frame now that STREAMINFO is known.
             // get_output_buffer_size_samples() == max_block_size * num_channels.
             size_t out_samples = decoder.get_output_buffer_size_samples();
@@ -257,8 +277,10 @@ static void run_decode_pass(FLACDecoder& decoder, const std::vector<uint8_t>& pa
         offset += consumed;
 
         // Forward-progress guarantee: if nothing was consumed and nothing produced,
-        // bail out instead of spinning.
-        if (consumed == 0 && samples == 0) {
+        // bail out instead of spinning. A format change can arrive with nothing consumed
+        // this call (the frame's last bytes came in an earlier one); its pending frame is
+        // the progress.
+        if (consumed == 0 && samples == 0 && !format_changed) {
             break;
         }
     }

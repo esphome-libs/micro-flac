@@ -5,6 +5,7 @@ Tests the microFLAC decoder against ffmpeg for bit-perfect output
 """
 
 import argparse
+import glob
 import sys
 import subprocess
 import hashlib
@@ -125,6 +126,253 @@ def get_ffmpeg_codec_for_bit_depth(bit_depth):
     else:
         return ""  # Let ffmpeg decide
 
+# ============================================================================
+# Mid-stream format changes
+# ============================================================================
+# A WAV file holds one format, so flac_to_wav --split-on-format-change writes one file per
+# format. ffmpeg resamples/remixes such a stream to its first format, so the reference is
+# built per segment instead: the FLAC file is cut at the frames where the format changes
+# and ffmpeg decodes each piece on its own (pieces after the first are headerless frames).
+
+FRAME_SAMPLE_RATES = [0, 88200, 176400, 192000, 8000, 16000, 22050, 24000, 32000, 44100,
+                      48000, 96000]  # codes 1-11; 0 = STREAMINFO, 12-14 = extra bytes
+FRAME_BIT_DEPTHS = [0, 8, 12, None, 16, 20, 24, 32]  # code 0 = STREAMINFO, 3 = reserved
+
+
+def _crc8(data):
+    crc = 0
+    for byte in data:
+        crc ^= byte
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0x07) & 0xFF if crc & 0x80 else (crc << 1) & 0xFF
+    return crc
+
+
+def _make_crc16_table():
+    table = []
+    for i in range(256):
+        crc = i << 8
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0x8005) & 0xFFFF if crc & 0x8000 else (crc << 1) & 0xFFFF
+        table.append(crc)
+    return table
+
+
+CRC16_TABLE = _make_crc16_table()
+
+
+def _parse_frame_format(data, pos, streaminfo):
+    """Format (sample_rate, channels, bits_per_sample) of a frame header at pos, or None if
+    pos is not a valid frame header. Fields coded as "see STREAMINFO" take the STREAMINFO
+    block's values (streaminfo), whatever format earlier frames changed to."""
+    if pos + 6 > len(data) or data[pos] != 0xFF or (data[pos + 1] & 0xFE) != 0xF8:
+        return None
+    bs_code, sr_code = data[pos + 2] >> 4, data[pos + 2] & 0x0F
+    ch_code, bps_code = data[pos + 3] >> 4, (data[pos + 3] >> 1) & 0x07
+    if bs_code == 0 or sr_code == 15 or ch_code > 10 or bps_code == 3:
+        return None
+    first = data[pos + 4]
+    if 0x80 <= first < 0xC0 or first == 0xFF:
+        return None
+    utf8_len = 1
+    if first >= 0xC0:
+        utf8_len = 0
+        while first & (0x80 >> utf8_len):
+            utf8_len += 1
+    end = pos + 4 + utf8_len
+    end += {6: 1, 7: 2}.get(bs_code, 0)
+    extra = end
+    end += {12: 1, 13: 2, 14: 2}.get(sr_code, 0)
+    if end >= len(data) or _crc8(data[pos:end]) != data[end]:
+        return None
+    if sr_code == 0:
+        rate = streaminfo[0]
+    elif sr_code < 12:
+        rate = FRAME_SAMPLE_RATES[sr_code]
+    elif sr_code == 12:
+        rate = data[extra] * 1000
+    elif sr_code == 13:
+        rate = (data[extra] << 8) | data[extra + 1]
+    else:
+        rate = ((data[extra] << 8) | data[extra + 1]) * 10
+    channels = ch_code + 1 if ch_code < 8 else 2
+    bps = streaminfo[2] if bps_code == 0 else FRAME_BIT_DEPTHS[bps_code]
+    return (rate, channels, bps)
+
+
+def split_at_format_changes(flac_file, out_dir):
+    """Cut a native FLAC file where the frame format changes. Writes one piece per format
+    run to out_dir and returns [(piece_path, (rate, channels, bps)), ...]."""
+    data = Path(flac_file).read_bytes()
+    if data[:4] != b'fLaC':
+        return []
+    # Metadata blocks: STREAMINFO is first; the frames start after the last block
+    pos = 4
+    streaminfo = None
+    while True:
+        header = data[pos:pos + 4]
+        length = int.from_bytes(header[1:4], 'big')
+        if header[0] & 0x7F == 0:
+            si = data[pos + 4:pos + 4 + 34]
+            streaminfo = ((si[10] << 12) | (si[11] << 4) | (si[12] >> 4),
+                       ((si[12] >> 1) & 0x07) + 1,
+                       (((si[12] & 0x01) << 4) | (si[13] >> 4)) + 1)
+        pos += 4 + length
+        if header[0] & 0x80:
+            break
+
+    # Walk frame by frame: the next frame starts at the first valid header after this one
+    # where the CRC-16 over this frame's bytes (including its stored CRC) comes out 0
+    candidates = [i for i in range(pos, len(data) - 1)
+                  if data[i] == 0xFF and (data[i + 1] & 0xFE) == 0xF8]
+    cuts = [0]
+    fmt = _parse_frame_format(data, pos, streaminfo)
+    formats = [fmt]
+    start, crc, crc_pos, ci = pos, 0, pos, 0
+    while fmt is not None:
+        nxt = None
+        while ci < len(candidates):
+            cand = candidates[ci]
+            ci += 1
+            if cand <= start:
+                continue
+            for byte in data[crc_pos:cand]:
+                crc = ((crc << 8) & 0xFFFF) ^ CRC16_TABLE[(crc >> 8) ^ byte]
+            crc_pos = cand
+            if crc == 0:
+                nxt_fmt = _parse_frame_format(data, cand, streaminfo)
+                if nxt_fmt is not None:
+                    nxt = cand
+                    break
+        if nxt is None:
+            break
+        if nxt_fmt != fmt:
+            cuts.append(nxt)
+            formats.append(nxt_fmt)
+        start, crc, crc_pos, fmt = nxt, 0, nxt, nxt_fmt
+    cuts.append(len(data))
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    pieces = []
+    for i, fmt in enumerate(formats):
+        piece = out_dir / f"{Path(flac_file).stem}.piece{i}.flac"
+        piece.write_bytes(data[cuts[i]:cuts[i + 1]])
+        pieces.append((piece, fmt))
+    return pieces
+
+
+def remove_segment_files(output):
+    """Delete an earlier run's extra format segments of output (name.1.wav, name.2.wav, ...),
+    so a stale one can't pass for this run's"""
+    output = Path(output)
+    for path in output.parent.glob(f"{glob.escape(output.stem)}.*.wav"):
+        if path.stem[len(output.stem) + 1:].isdigit():
+            path.unlink(missing_ok=True)
+
+
+def parse_segment_lines(stdout):
+    """flac_to_wav's per-file lines after a format change:
+    "Segment <i>: <rate> Hz, <channels> channels, <bps>-bit, <n> samples per channel: <path>"
+    Returns [((rate, channels, bps), path), ...], empty for a single-format stream."""
+    segments = []
+    for line in stdout.splitlines():
+        if not line.startswith("Segment "):
+            continue
+        fields, path = line.split(": ", 1)[1].split(" samples per channel: ", 1)
+        rate, channels, bps, _ = [f.split()[0] for f in fields.split(", ")]
+        segments.append(((int(rate), int(channels), int(bps.rstrip("-bit"))), Path(path)))
+    return segments
+
+
+def compare_segments_with_ffmpeg(flac_file, segments, work_dir):
+    """Compare each of our WAV segments with ffmpeg's decode of the matching piece of the
+    file. Returns (passed, message)."""
+    pieces = split_at_format_changes(flac_file, work_dir)
+    if len(pieces) != len(segments):
+        return False, f"FAIL - {len(segments)} segments, but the file has {len(pieces)} formats"
+    for i, ((piece, fmt), (seg_fmt, seg_path)) in enumerate(zip(pieces, segments)):
+        if fmt != seg_fmt:
+            return False, f"FAIL - segment {i} is {seg_fmt}, the file's frames are {fmt}"
+        ref = work_dir / f"{piece.stem}.ffmpeg.wav"
+        codec = get_ffmpeg_codec_for_bit_depth(fmt[2])
+        ok, _, err = run_command(f'ffmpeg -v error -i "{piece}" {codec} -f wav -y "{ref}"')
+        if not ok:
+            return False, f"FAIL - ffmpeg could not decode segment {i}: {err.strip()[:80]}"
+        ours, theirs = extract_pcm_from_wav(seg_path), extract_pcm_from_wav(ref)
+        if ours is None or theirs is None or ours != theirs:
+            return False, (f"FAIL - segment {i} differs from ffmpeg "
+                           f"({len(ours or b'')} vs {len(theirs or b'')} bytes)")
+    return True, f"PASS - {len(segments)} format segments each match ffmpeg"
+
+
+def compare_segments_with_reference(segments, reference_wav):
+    """Compare a decode's segments with the same file's earlier decode, segment by segment.
+    The decode must have exactly as many segments as the reference: none, or one extra,
+    fails. Returns (passed, message), passed None when the reference is missing."""
+    if not reference_wav.exists():
+        return None, "UNKNOWN - No normal decode reference"
+    references = [reference_wav]
+    while reference_wav.with_suffix(f".{len(references)}.wav").exists():
+        references.append(reference_wav.with_suffix(f".{len(references)}.wav"))
+    if len(segments) != len(references):
+        return False, (f"FAIL - {len(segments)} format segments, normal decode has "
+                       f"{len(references)}")
+    for i, ((_, seg_path), ref) in enumerate(zip(segments, references)):
+        ours, theirs = extract_pcm_from_wav(seg_path), extract_pcm_from_wav(ref)
+        if ours is None or theirs is None:
+            return False, f"FAIL - segment {i} or its normal decode is not a readable WAV"
+        if ours != theirs:
+            return False, f"FAIL - segment {i} differs from normal decode"
+    return True, f"PASS - {len(segments)} format segments match normal decode"
+
+
+def check_md5_across_changes(flac_file, work_dir):
+    """The uncommon format-change files carry no MD5. Stamp a copy with the MD5 RFC 9639
+    Section 8.2 defines, computed from ffmpeg's decode of each piece (every frame's samples
+    at that frame's own channel count and bit depth, signed little-endian, sign-extended to
+    whole bytes), and check that flac_to_wav verifies it straight through the changes, and
+    rejects it once altered. Expects compare_segments_with_ffmpeg() to have run first.
+    Returns an error message, or None when both checks behave."""
+    data = Path(flac_file).read_bytes()
+    if data[:4] != b'fLaC' or data[4] & 0x7F != 0:
+        return "STREAMINFO is not the first metadata block"
+    md5 = hashlib.md5()
+    for piece, (_, _, bps) in split_at_format_changes(flac_file, work_dir):
+        if bps not in (8, 16, 24, 32):
+            return f"no MD5 reference for {bps}-bit audio"
+        pcm = extract_pcm_from_wav(work_dir / f"{piece.stem}.ffmpeg.wav")
+        if pcm is None:
+            return f"missing ffmpeg decode of {piece.name}"
+        # 1-byte WAV samples are unsigned; the MD5 takes them signed
+        md5.update(bytes(b ^ 0x80 for b in pcm) if bps == 8 else pcm)
+    digest = md5.digest()
+
+    md5_offset = 8 + 18  # "fLaC", the block header, then the MD5 at STREAMINFO byte 18
+    for label, stamp, expected in (("correct", digest, "Result: PASS"),
+                                   ("altered", bytes([digest[0] ^ 1]) + digest[1:], "Result: FAIL")):
+        stamped = work_dir / f"{Path(flac_file).stem}.md5-{label}.flac"
+        stamped.write_bytes(data[:md5_offset] + stamp + data[md5_offset + 16:])
+        out = work_dir / f"{Path(flac_file).stem}.md5-{label}.wav"
+        remove_segment_files(out)
+        ok, stdout, stderr = run_command(
+            f'"{FLAC_TO_WAV}" --split-on-format-change "{stamped}" "{out}"')
+        if not ok or expected not in stdout:
+            return f"{label} MD5 across format changes: expected '{expected}'"
+    return None
+
+
+def check_format_change_needs_flag(flac_file, work_dir):
+    """Without --split-on-format-change, flac_to_wav must stop and name the flag.
+    Returns an error message, or None when it behaves."""
+    out = work_dir / f"{Path(flac_file).stem}.noflag.wav"
+    ok, stdout, stderr = run_command(f'"{FLAC_TO_WAV}" "{flac_file}" "{out}"')
+    if ok:
+        return "decoded without --split-on-format-change"
+    if "--split-on-format-change" not in stderr:
+        return f"unexpected error without the flag: {stderr.strip()[:80]}"
+    return None
+
+
 def extract_md5_from_output(stdout):
     """Extract MD5 signature from decoder output"""
     for line in stdout.splitlines():
@@ -158,17 +406,30 @@ def extract_md5_verification_from_output(stdout):
 
     return expected, computed, passed
 
-def test_streaming_file(flac_file, chunk_size):
-    """Test a single FLAC file using streaming decode with given chunk size"""
+def test_streaming_file(flac_file, chunk_size, category="subset", expect_format_changes=False):
+    """Test a single FLAC file using streaming decode with given chunk size. With
+    expect_format_changes, the file's format changes mid-stream, so the decode is compared
+    segment by segment even if it reports no segments (which then fails)."""
     base_name = Path(flac_file).stem
     streaming_output = RESULTS_DIR / "streaming" / f"{base_name}_chunk{chunk_size}.wav"
     streaming_output.parent.mkdir(parents=True, exist_ok=True)
 
-    cmd = f'"{FLAC_TO_WAV}" --streaming {chunk_size} "{flac_file}" "{streaming_output}"'
+    remove_segment_files(streaming_output)
+    cmd = (f'"{FLAC_TO_WAV}" --streaming {chunk_size} --split-on-format-change '
+           f'"{flac_file}" "{streaming_output}"')
     success, stdout, stderr = run_command(cmd, timeout=120)
 
     if not success:
         return False, f"Decode failed: {stderr.strip() if stderr else stdout.strip()}"
+
+    normal_output = RESULTS_DIR / category / "our_decoder" / f"{base_name}.wav"
+    segments = parse_segment_lines(stdout)
+    if segments or expect_format_changes:
+        if normal_output.exists():
+            return compare_segments_with_reference(segments, normal_output)
+        # A streaming-only run has no normal decode to compare with
+        return compare_segments_with_ffmpeg(flac_file, segments,
+                                            RESULTS_DIR / category / "segments")
 
     # Check MD5 verification from output
     expected_md5, computed_md5, md5_passed = extract_md5_verification_from_output(stdout)
@@ -178,7 +439,6 @@ def test_streaming_file(flac_file, chunk_size):
         return False, f"FAIL - MD5 mismatch (expected: {expected_md5}, computed: {computed_md5})"
     else:
         # No MD5 in file - compare with normal decode output
-        normal_output = RESULTS_DIR / "subset" / "our_decoder" / f"{base_name}.wav"
         if normal_output.exists():
             normal_pcm = extract_pcm_from_wav(normal_output)
             streaming_pcm = extract_pcm_from_wav(streaming_output)
@@ -207,11 +467,31 @@ def test_single_file(flac_file, category):
     ffmpeg_output.parent.mkdir(parents=True, exist_ok=True)
 
     # Test our decoder
-    cmd = f'"{FLAC_TO_WAV}" "{flac_file}" "{our_output}"'
+    remove_segment_files(our_output)
+    cmd = f'"{FLAC_TO_WAV}" --split-on-format-change "{flac_file}" "{our_output}"'
     success, stdout, stderr = run_command(cmd)
     result.our_decode_status = "success" if success else "failed"
+    segments = parse_segment_lines(stdout) if success else []
     if not success:
         result.our_decode_error = stderr.strip() if stderr else stdout.strip()
+    elif segments:
+        # The format changed mid-stream: no single reference WAV exists
+        work_dir = RESULTS_DIR / category / "segments"
+        result.test_passed, result.comparison_result = compare_segments_with_ffmpeg(
+            flac_file, segments, work_dir)
+        result.pcm_match = result.test_passed
+        if result.test_passed:
+            md5_error = check_md5_across_changes(flac_file, work_dir)
+            if md5_error:
+                result.test_passed = False
+                result.comparison_result = f"FAIL - {md5_error}"
+            else:
+                result.comparison_result += " + MD5 verified across the changes"
+        flag_error = check_format_change_needs_flag(flac_file, work_dir)
+        if flag_error and result.test_passed:
+            result.test_passed = False
+            result.comparison_result = f"FAIL - {flag_error}"
+        return result
     else:
         # Extract MD5 verification from decoder output
         expected_md5, computed_md5, md5_passed = extract_md5_verification_from_output(stdout)
@@ -292,13 +572,12 @@ def test_single_file(flac_file, category):
 
     return result
 
-def test_category(category):
-    """Test all files in a category"""
-    category_dir = TEST_FILES_DIR / category
+def test_category(category, flac_files=None):
+    """Test all files in a category, or the given files from it"""
     results = []
 
-    # Find all FLAC files in the category
-    flac_files = sorted(category_dir.glob("*.flac"))
+    if flac_files is None:
+        flac_files = sorted((TEST_FILES_DIR / category).glob("*.flac"))
 
     print(f"\nTesting {category} files ({len(flac_files)} files)...")
 
@@ -318,24 +597,27 @@ def test_category(category):
     return results
 
 def test_streaming(chunk_sizes=None):
-    """Test streaming decode with various chunk sizes on subset files"""
+    """Test streaming decode with various chunk sizes on subset and format-change files"""
     if chunk_sizes is None:
         chunk_sizes = DEFAULT_CHUNK_SIZES
 
-    category_dir = TEST_FILES_DIR / "subset"
-    flac_files = sorted(category_dir.glob("*.flac"))
+    # Subset files, plus uncommon files whose format changes mid-stream (the decoder holds
+    # a frame across calls at each change, which chunked input must not disturb)
+    flac_files = [(f, "subset", False) for f in sorted((TEST_FILES_DIR / "subset").glob("*.flac"))]
+    change_files = format_change_files()
+    flac_files += [(f, "uncommon", True) for f in change_files]
 
     streaming_results = []
-    all_passed = True
+    all_passed = bool(change_files)
 
     for chunk_size in chunk_sizes:
         print(f"\n  Streaming test with chunk_size={chunk_size} ({len(flac_files)} files)...")
         chunk_passed = 0
         chunk_failed = 0
 
-        for i, flac_file in enumerate(flac_files, 1):
+        for i, (flac_file, category, changes) in enumerate(flac_files, 1):
             print(f"    [{i}/{len(flac_files)}] {flac_file.name} (chunk={chunk_size})...", end="")
-            passed, msg = test_streaming_file(str(flac_file), chunk_size)
+            passed, msg = test_streaming_file(str(flac_file), chunk_size, category, changes)
 
             if passed is True:
                 print(" PASS")
@@ -390,6 +672,48 @@ def is_clean_decode_rejection(stdout, stderr):
     return "Error: Failed to decode." in stderr
 
 
+def read_output_files(stdout, output):
+    """The bytes of every WAV file one flac_to_wav run wrote: each format segment's when
+    the format changed mid-stream, else the one output file"""
+    segments = parse_segment_lines(stdout)
+    if segments:
+        return [read_file_bytes(path) for _, path in segments]
+    return [read_file_bytes(output)]
+
+
+def format_change_files():
+    """The uncommon files whose format changes mid-stream (native FLAC). Prints a failure
+    when there are none: every caller then fails, as the files are part of every run."""
+    work_dir = RESULTS_DIR / "uncommon" / "segments"
+    files = [f for f in sorted((TEST_FILES_DIR / "uncommon").glob("*.flac"))
+             if len(split_at_format_changes(f, work_dir)) > 1]
+    if not files:
+        print(f"\n  FAIL - no format-change files in {TEST_FILES_DIR / 'uncommon'}")
+    return files
+
+
+def format_change_ogg_files():
+    """Ogg FLAC versions of format_change_files(), one frame per packet (ffmpeg stream copy).
+    Returns (pairs, passed): passed is False when a conversion failed or there were no
+    files, and each failure is printed."""
+    ogg_dir = OGG_FLAC_DIR / "uncommon"
+    ogg_dir.mkdir(parents=True, exist_ok=True)
+    flac_files = format_change_files()
+    pairs = []
+    passed = bool(flac_files)
+    for flac_file in flac_files:
+        ogg_file = ogg_dir / (flac_file.stem + ".oga")
+        if not ogg_file.exists():
+            ok, _, err = run_command(f'ffmpeg -v error -i "{flac_file}" -c:a copy -y "{ogg_file}"')
+            if not ok:
+                ogg_file.unlink(missing_ok=True)  # Don't reuse a partial file next run
+                print(f"\n  FAIL - could not convert {flac_file.name} to Ogg: {err.strip()[:80]}")
+                passed = False
+                continue
+        pairs.append((flac_file, ogg_file))
+    return pairs, passed
+
+
 def test_partial_output_file(input_file, out_dir, output_frames_list):
     """Decode a file with output buffers smaller than a block and check that every
     output is byte-identical to the full-size decode, for the uint8_t* and int32_t*
@@ -405,7 +729,8 @@ def test_partial_output_file(input_file, out_dir, output_frames_list):
     max_block_size = None
     for flag in ("", "--output-32bit"):
         ref_output = out_dir / f"{base_name}_ref{'_32' if flag else ''}.wav"
-        cmd = f'"{FLAC_TO_WAV}" {flag} "{input_file}" "{ref_output}"'
+        remove_segment_files(ref_output)
+        cmd = f'"{FLAC_TO_WAV}" {flag} --split-on-format-change "{input_file}" "{ref_output}"'
         success, stdout, stderr = run_command(cmd, timeout=120)
         if not success:
             # Only the native reference may reject the stream: once it has decoded, a
@@ -415,7 +740,7 @@ def test_partial_output_file(input_file, out_dir, output_frames_list):
             detail = stderr.strip() if stderr else stdout.strip()
             return [(f"reference{' 32bit' if flag else ''}", False,
                      f"Full-size reference decode failed unexpectedly: {detail[-500:]}")]
-        references[flag] = read_file_bytes(ref_output)
+        references[flag] = read_output_files(stdout, ref_output)
         max_block_size = extract_max_block_size_from_output(stdout)
 
     frame_counts = []
@@ -440,20 +765,23 @@ def test_partial_output_file(input_file, out_dir, output_frames_list):
         label = f"frames={n}{' 32bit' if flag else ''}{f' chunk={chunk}' if chunk else ''}"
         out = out_dir / f"{base_name}_f{n}{'_32' if flag else ''}{f'_c{chunk}' if chunk else ''}.wav"
         streaming = f"--streaming {chunk}" if chunk else ""
-        cmd = f'"{FLAC_TO_WAV}" {streaming} --output-frames {n} {flag} "{input_file}" "{out}"'
+        cmd = (f'"{FLAC_TO_WAV}" {streaming} --output-frames {n} {flag} '
+               f'--split-on-format-change "{input_file}" "{out}"')
         success, stdout, stderr = run_command(cmd, timeout=300)
         if not success:
             results.append((label, False,
                             f"Decode failed: {stderr.strip() if stderr else stdout.strip()}"))
             continue
-        data = read_file_bytes(out)
-        if data is not None and data == references[flag]:
+        data = read_output_files(stdout, out)
+        if None not in data and data == references[flag]:
             results.append((label, True, "PASS"))
         else:
-            ref_len = len(references[flag]) if references[flag] is not None else None
-            out_len = len(data) if data is not None else None
+            ref_len = [len(d) if d is not None else None for d in references[flag]]
+            out_len = [len(d) if d is not None else None for d in data]
             results.append((label, False,
                             f"FAIL - output differs from full-size decode ({out_len} vs {ref_len} bytes)"))
+        for _, seg_path in parse_segment_lines(stdout):
+            seg_path.unlink(missing_ok=True)
         out.unlink(missing_ok=True)
 
     return results
@@ -606,54 +934,47 @@ def test_ogg_flac_streaming(ogg_file, chunk_size):
         return None, "UNKNOWN - No MD5 and no normal decode reference"
 
 
-def test_32bit_file(flac_file):
-    """Test a single FLAC file using --output-32bit and verify correctness"""
-    base_name = Path(flac_file).stem
-    output_32bit = RESULTS_DIR / "32bit" / f"{base_name}_32bit.wav"
-    output_32bit.parent.mkdir(parents=True, exist_ok=True)
+def wav_format(wav_file):
+    """(sample rate, channels, valid bits per sample) from a WAV file's fmt chunk, the bits
+    from WAVE_FORMAT_EXTENSIBLE's valid-bits field when present; None if unreadable"""
+    try:
+        data = Path(wav_file).read_bytes()
+    except OSError:
+        return None
+    pos = 12
+    while pos + 8 <= len(data):
+        chunk_id, size = data[pos:pos + 4], int.from_bytes(data[pos + 4:pos + 8], 'little')
+        if chunk_id == b'fmt ':
+            fmt = data[pos + 8:pos + 8 + size]
+            if size < 16:
+                return None
+            rate = int.from_bytes(fmt[4:8], 'little')
+            channels = int.from_bytes(fmt[2:4], 'little')
+            if int.from_bytes(fmt[0:2], 'little') == 0xFFFE and size >= 20:
+                return rate, channels, int.from_bytes(fmt[18:20], 'little')
+            return rate, channels, int.from_bytes(fmt[14:16], 'little')
+        pos += 8 + size + size % 2
+    return None
 
-    cmd = f'"{FLAC_TO_WAV}" --output-32bit "{flac_file}" "{output_32bit}"'
-    success, stdout, stderr = run_command(cmd, timeout=120)
 
-    if not success:
-        # Check if normal decode also fails (expected failure for faulty files)
-        normal_check = RESULTS_DIR / "32bit" / f"{base_name}_normal_check.wav"
-        cmd_check = f'"{FLAC_TO_WAV}" "{flac_file}" "{normal_check}"'
-        norm_success, _, _ = run_command(cmd_check, timeout=30)
-        if not norm_success:
-            return None, "EXPECTED - Both normal and 32-bit decode failed"
-        return False, f"Decode failed: {stderr.strip() if stderr else stdout.strip()}"
+def wav_valid_bits(wav_file):
+    """Valid bits per sample from a WAV file's fmt chunk, or None"""
+    fmt = wav_format(wav_file)
+    return fmt[2] if fmt else None
 
-    # Check MD5 verification from output
-    expected_md5, computed_md5, md5_passed = extract_md5_verification_from_output(stdout)
-    if md5_passed is False:
-        return False, f"FAIL - MD5 mismatch (expected: {expected_md5}, computed: {computed_md5})"
 
-    # Cross-compare: decode normally, then verify 32-bit output matches native left-shifted
-    normal_output = RESULTS_DIR / "32bit" / f"{base_name}_normal.wav"
-    cmd_normal = f'"{FLAC_TO_WAV}" "{flac_file}" "{normal_output}"'
-    norm_success, norm_stdout, _ = run_command(cmd_normal, timeout=120)
-
-    if not norm_success:
-        if md5_passed is True:
-            return True, "PASS - MD5 verified (normal decode unavailable for cross-check)"
-        return None, "UNKNOWN - Normal decode failed and no MD5"
-
-    # Get bit depth from the normal decode output
-    bit_depth = get_flac_bit_depth(flac_file)
-    if bit_depth is None:
-        if md5_passed is True:
-            return True, "PASS - MD5 verified (bit depth unknown for cross-check)"
-        return None, "UNKNOWN - Could not determine bit depth"
-
-    # Read 32-bit WAV samples (always 32-bit signed)
-    pcm_32 = extract_pcm_from_wav(output_32bit)
-    pcm_native = extract_pcm_from_wav(normal_output)
-
-    if pcm_32 is None or pcm_native is None:
-        if md5_passed is True:
-            return True, "PASS - MD5 verified (could not read WAV for cross-check)"
+def compare_32bit_with_native(native_wav, wav_32):
+    """Check that a 32-bit output WAV holds the native WAV's samples left-justified.
+    Returns (passed, message), passed None when a file can't be read."""
+    fmt_native, fmt_32 = wav_format(native_wav), wav_format(wav_32)
+    pcm_32 = extract_pcm_from_wav(wav_32)
+    pcm_native = extract_pcm_from_wav(native_wav)
+    if fmt_native is None or fmt_32 is None or pcm_32 is None or pcm_native is None:
         return None, "UNKNOWN - Could not extract PCM data"
+    if fmt_native[:2] != fmt_32[:2]:
+        return False, (f"FAIL - 32-bit WAV is {fmt_32[0]} Hz, {fmt_32[1]} channels; native is "
+                       f"{fmt_native[0]} Hz, {fmt_native[1]} channels")
+    bit_depth = fmt_native[2]
 
     native_bytes = (bit_depth + 7) // 8
     num_samples = len(pcm_native) // native_bytes
@@ -706,6 +1027,71 @@ def test_32bit_file(flac_file):
         idx, expected, actual = first_mismatch
         return False, f"FAIL - {mismatch_count} sample mismatches (first at [{idx}]: expected {expected}, got {actual})"
 
+    return True, "PASS - Cross-check passed"
+
+
+def test_32bit_file(flac_file, category):
+    """Test a single FLAC file using --output-32bit and verify correctness. Only a faulty
+    file may fail to decode in both modes; any other category's file must decode."""
+    base_name = Path(flac_file).stem
+    output_32bit = RESULTS_DIR / "32bit" / f"{base_name}_32bit.wav"
+    output_32bit.parent.mkdir(parents=True, exist_ok=True)
+
+    remove_segment_files(output_32bit)
+    cmd = f'"{FLAC_TO_WAV}" --output-32bit --split-on-format-change "{flac_file}" "{output_32bit}"'
+    success, stdout, stderr = run_command(cmd, timeout=120)
+
+    if not success:
+        # Check if normal decode also fails (expected failure for faulty files). Same split
+        # flag as the 32-bit run, so a format-changing stream isn't rejected for lacking it
+        normal_check = RESULTS_DIR / "32bit" / f"{base_name}_normal_check.wav"
+        remove_segment_files(normal_check)
+        cmd_check = f'"{FLAC_TO_WAV}" --split-on-format-change "{flac_file}" "{normal_check}"'
+        norm_success, _, _ = run_command(cmd_check, timeout=30)
+        if not norm_success:
+            if category != "faulty":
+                return False, "FAIL - Both normal and 32-bit decode failed on a valid file"
+            return None, "EXPECTED - Both normal and 32-bit decode failed"
+        return False, f"Decode failed: {stderr.strip() if stderr else stdout.strip()}"
+
+    # Check MD5 verification from output
+    expected_md5, computed_md5, md5_passed = extract_md5_verification_from_output(stdout)
+    if md5_passed is False:
+        return False, f"FAIL - MD5 mismatch (expected: {expected_md5}, computed: {computed_md5})"
+
+    # Cross-compare: decode normally, then verify 32-bit output matches native left-shifted
+    normal_output = RESULTS_DIR / "32bit" / f"{base_name}_normal.wav"
+    remove_segment_files(normal_output)
+    cmd_normal = f'"{FLAC_TO_WAV}" --split-on-format-change "{flac_file}" "{normal_output}"'
+    norm_success, norm_stdout, _ = run_command(cmd_normal, timeout=120)
+
+    if not norm_success:
+        if md5_passed is True:
+            return True, "PASS - MD5 verified (normal decode unavailable for cross-check)"
+        return None, "UNKNOWN - Normal decode failed and no MD5"
+
+    # One (native, 32-bit) WAV pair per format segment; the bit depth comes from the native
+    # WAV itself, since STREAMINFO's can be wrong (faulty file 03) or change mid-stream
+    native_segments = parse_segment_lines(norm_stdout)
+    segments_32 = parse_segment_lines(stdout)
+    if len(native_segments) != len(segments_32):
+        return False, (f"FAIL - 32-bit decode has {len(segments_32)} segments, native has "
+                       f"{len(native_segments)}")
+    for i, ((fmt_native, _), (fmt_32, _)) in enumerate(zip(native_segments, segments_32)):
+        if fmt_native != fmt_32:
+            return False, f"FAIL - segment {i} is {fmt_32} in 32-bit mode, {fmt_native} native"
+    if native_segments:
+        pairs = [(native, seg32) for (_, native), (_, seg32) in zip(native_segments, segments_32)]
+    else:
+        pairs = [(normal_output, output_32bit)]
+
+    for native_wav, wav_32 in pairs:
+        ok, msg = compare_32bit_with_native(native_wav, wav_32)
+        if ok is not True:
+            if ok is None and md5_passed is True:
+                return True, "PASS - MD5 verified (could not read WAV for cross-check)"
+            return ok, msg
+
     if md5_passed is True:
         return True, "PASS - MD5 verified + cross-check passed"
     elif md5_passed is None:
@@ -714,10 +1100,10 @@ def test_32bit_file(flac_file):
         return True, "PASS - Cross-check passed"
 
 
-def test_32bit_output(category="subset"):
-    """Test 32-bit output mode for all files in a category"""
-    category_dir = TEST_FILES_DIR / category
-    flac_files = sorted(category_dir.glob("*.flac"))
+def test_32bit_output(category="subset", flac_files=None):
+    """Test 32-bit output mode for all files in a category, or the given files"""
+    if flac_files is None:
+        flac_files = sorted((TEST_FILES_DIR / category).glob("*.flac"))
 
     print(f"\n  32-bit output test ({len(flac_files)} files)...")
     passed_count = 0
@@ -725,7 +1111,7 @@ def test_32bit_output(category="subset"):
 
     for i, flac_file in enumerate(flac_files, 1):
         print(f"    [{i}/{len(flac_files)}] {flac_file.name}...", end="")
-        passed, msg = test_32bit_file(str(flac_file))
+        passed, msg = test_32bit_file(str(flac_file), category)
 
         if passed is True:
             print(" PASS")
@@ -738,6 +1124,44 @@ def test_32bit_output(category="subset"):
 
     print(f"  32-bit output: {passed_count} passed, {failed_count} failed")
     return failed_count == 0
+
+
+def test_ogg_format_changes(chunk_sizes):
+    """Decode the uncommon format-change files wrapped in Ogg (a packet per frame, by ffmpeg
+    stream copy) whole and in each chunk size, and compare every segment with the native
+    decode's. A format change must not lose the rest of an Ogg packet."""
+    work_dir = RESULTS_DIR / "uncommon" / "segments"
+    pairs, all_passed = format_change_ogg_files()
+    print(f"\n  Ogg FLAC format-change files ({len(pairs)} files)...")
+    out_dir = RESULTS_DIR / "ogg_flac"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for flac_file, ogg_file in pairs:
+        reference = RESULTS_DIR / "uncommon" / "our_decoder" / f"{flac_file.stem}.wav"
+        for chunk_size in [None] + list(chunk_sizes):
+            streaming = f"--streaming {chunk_size} " if chunk_size else ""
+            label = f"chunk={chunk_size}" if chunk_size else "whole"
+            output = out_dir / f"{flac_file.stem}_{label}.wav"
+            remove_segment_files(output)
+            print(f"    {ogg_file.name} ({label})...", end="")
+            ok, stdout, stderr = run_command(
+                f'"{FLAC_TO_WAV}" {streaming}--split-on-format-change "{ogg_file}" "{output}"',
+                timeout=120)
+            segments = parse_segment_lines(stdout) if ok else []
+            if not ok:
+                passed, msg = False, f"Decode failed: {stderr.strip()[:80]}"
+            elif reference.exists():
+                passed, msg = compare_segments_with_reference(segments, reference)
+            else:
+                # An Ogg-only run has no native decode to compare with
+                passed, msg = compare_segments_with_ffmpeg(str(flac_file), segments, work_dir)
+            if passed is True:
+                print(" PASS")
+            elif passed is False:
+                print(f" FAIL - {msg}")
+                all_passed = False
+            else:
+                print(f" ? - {msg}")
+    return all_passed
 
 
 def test_ogg_flac(category="subset", run_normal=True, run_streaming=True, chunk_sizes=None):
@@ -785,6 +1209,9 @@ def test_ogg_flac(category="subset", run_normal=True, run_streaming=True, chunk_
                 print(f" ? - {msg}")
 
         print(f"  Normal Ogg decode: {normal_passed} passed, {normal_failed} failed")
+
+    if not test_ogg_format_changes(chunk_sizes if run_streaming else []):
+        all_passed = False
 
     if not run_streaming:
         return all_passed
@@ -1022,6 +1449,12 @@ def main():
             for category in categories:
                 results = test_category(category)
                 all_results.extend(results)
+            normal_passed = True
+            if "uncommon" not in categories:
+                # The format-change files run in every mode, whatever the categories
+                change_files = format_change_files()
+                normal_passed = bool(change_files)
+                all_results.extend(test_category("uncommon", change_files))
 
             # Generate report
             print("\nGenerating report...")
@@ -1047,7 +1480,7 @@ def main():
             print(f"Full report saved to: {report_file}")
             print(f"JSON report saved to: {json_file}")
 
-            if stats['failed'] > 0:
+            if stats['failed'] > 0 or not normal_passed:
                 any_failed = True
 
         if run_streaming:
@@ -1070,6 +1503,10 @@ def main():
         for category in categories:
             if not test_32bit_output(category):
                 any_failed = True
+        if "uncommon" not in categories:
+            change_files = format_change_files()
+            if not change_files or not test_32bit_output("uncommon", change_files):
+                any_failed = True
         if any_failed:
             print("\n32-bit output tests: SOME FAILURES")
         else:
@@ -1086,6 +1523,14 @@ def main():
             flac_files = [str(f) for f in sorted((TEST_FILES_DIR / category).glob("*.flac"))]
             if not test_partial_output(flac_files, RESULTS_DIR / "partial" / category,
                                        f"Native FLAC {category}", output_frames_list):
+                partial_passed = False
+        if "uncommon" not in categories:
+            # The format-change files hold a frame across calls at each change, which a
+            # small output buffer must drain like any other pending output
+            change_files = format_change_files()
+            if not change_files or not test_partial_output(
+                    [str(f) for f in change_files], RESULTS_DIR / "partial" / "uncommon",
+                    "Native FLAC format-change", output_frames_list):
                 partial_passed = False
         if not partial_passed:
             any_failed = True
@@ -1107,8 +1552,12 @@ def main():
         ogg_files, gen_failed = generate_ogg_flac_files("subset")
         for name in gen_failed:
             print(f"    SKIP - Could not convert: {name}")
-        if not test_partial_output([ogg for _, ogg in ogg_files], RESULTS_DIR / "partial" / "ogg",
-                                   "Ogg FLAC subset", output_frames_list):
+        ogg_inputs = [ogg for _, ogg in ogg_files]
+        change_pairs, change_passed = format_change_ogg_files()
+        ogg_inputs += [str(ogg) for _, ogg in change_pairs]
+        if not test_partial_output(ogg_inputs, RESULTS_DIR / "partial" / "ogg",
+                                   "Ogg FLAC subset + format-change",
+                                   output_frames_list) or not change_passed:
             any_failed = True
             print("\nOgg FLAC partial output tests: SOME FAILURES")
         else:

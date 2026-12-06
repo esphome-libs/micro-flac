@@ -65,6 +65,10 @@ using bit_buffer_t = uint64_t;
 
 /// @brief Result codes returned by FLACDecoder methods
 /// Positive values indicate success/informational states, negative values indicate errors.
+///
+/// @note FLAC_DECODER_STREAM_INFO_CHANGED is negative but recoverable: handle it before a
+///       generic `result < 0` bail. A caller that doesn't know it stops cleanly instead of
+///       reading the new format's samples as the old one's.
 enum FLACDecoderResult : int8_t {
     // Success / informational (>= 0)
     FLAC_DECODER_SUCCESS = 0,         // Frame decoded (check samples_decoded)
@@ -90,10 +94,14 @@ enum FLACDecoderResult : int8_t {
     FLAC_DECODER_ERROR_OGG_BAD_HEADER = -15,
     FLAC_DECODER_ERROR_INPUT_INVALID = -16,
     FLAC_DECODER_ERROR_OUTPUT_TOO_SMALL = -17,
-    FLAC_DECODER_ERROR_FRAME_MISMATCH = -18,
+    FLAC_DECODER_ERROR_FRAME_MISMATCH = -18,  // No longer returned: a frame whose format differs
+                                              // from the stream's reports
+                                              // FLAC_DECODER_STREAM_INFO_CHANGED
     FLAC_DECODER_ERROR_INTERNAL = -19,
     FLAC_DECODER_ERROR_BAD_RICE_PARTITION = -20,
     FLAC_DECODER_ERROR_INVALID_ARGUMENT = -21,  // Null input with bytes, or null output
+    FLAC_DECODER_STREAM_INFO_CHANGED = -22,     // Recoverable: the sample rate, channel count, or
+                                                // bit depth changed mid-stream. See decode()
 };
 
 /// @brief FLAC metadata block types as defined in the FLAC specification
@@ -140,11 +148,20 @@ struct FLACMetadataBlock {
 ///   [10..12] sample_rate     (20 bits) | num_channels-1 (3 bits) | bits_per_sample-1 (5 bits)
 ///   [13..17] total_samples   (36 bits, upper 4 bits in byte 13)
 ///   [18..33] MD5 signature   (128 bits)
+///
+/// After a mid-stream format change (FLAC_DECODER_STREAM_INFO_CHANGED), sample_rate(),
+/// num_channels() and bits_per_sample() report the new format. total_samples_per_channel() and
+/// md5_signature() keep the file's values: they describe the whole stream (RFC 9639 Section
+/// 8.2), and the MD5 covers every frame's samples at that frame's own channel count and bit
+/// depth.
 class FLACStreamInfo {
     friend class FLACDecoder;
 
     static constexpr size_t RAW_SIZE = 34;  // Size of raw STREAMINFO block
     uint8_t raw_[RAW_SIZE]{};               // Raw STREAMINFO bytes
+
+    /// @brief Adopt a format change: the rate, channel count and depth; the rest is unchanged
+    void set_format(uint32_t rate, uint32_t channels, uint32_t depth);
 
 public:
     uint32_t min_block_size() const {
@@ -217,11 +234,13 @@ public:
  *     auto result = decoder.decode(input, input_len, output, output_size, consumed, samples);
  *     input += consumed; input_len -= consumed;
  *
- *     if (result == FLAC_DECODER_HEADER_READY) {
+ *     if (result == FLAC_DECODER_HEADER_READY || result == FLAC_DECODER_STREAM_INFO_CHANGED) {
  *         auto& info = decoder.get_stream_info();
+ *         delete[] output;
  *         output_size = info.max_block_size() * info.num_channels()
  *                     * info.bytes_per_sample();
  *         output = new uint8_t[output_size];
+ *         // After STREAM_INFO_CHANGED, the next calls output the new-format frame
  *     } else if (result == FLAC_DECODER_SUCCESS) {
  *         // Process 'samples' decoded samples in output buffer
  *     } else if (result == FLAC_DECODER_NEED_MORE_DATA) {
@@ -302,13 +321,35 @@ public:
     ///         buffer smaller than the frame, the part that fit)
     ///         FLAC_DECODER_NEED_MORE_DATA when more input is needed
     ///         FLAC_DECODER_END_OF_STREAM when decoding is complete
+    ///         FLAC_DECODER_STREAM_INFO_CHANGED when a frame's sample rate, channel count, or
+    ///         bit depth differs from the stream's (recoverable, see the note below)
     ///         Negative error code on failure (call reset() before decoding a new stream)
+    ///
+    /// @note Mid-stream format change: FLAC_DECODER_STREAM_INFO_CHANGED means the frame just
+    ///       consumed (bytes_consumed covers it) decoded correctly in a new format, but none
+    ///       of it was output (samples_decoded is 0). get_stream_info() now reports the new
+    ///       format, and the whole frame is pending (get_pending_samples()). Reconfigure for
+    ///       the new format and keep calling decode(), even with no input left: the following
+    ///       calls output the frame like any pending output, consuming no input. A buffer that
+    ///       can't hold one interleaved frame of the new format returns
+    ///       FLAC_DECODER_ERROR_OUTPUT_TOO_SMALL and the frame stays pending. The change is
+    ///       adopted only after the frame passes its CRC, so a corrupt header can't change
+    ///       the format. When the channel count grows, the decoder's own sample buffer grows
+    ///       to max_block_size * num_channels 32-bit samples (at most 2 MB for 65535-sample
+    ///       blocks and 8 channels); if that allocation fails, each frame in the new format
+    ///       returns FLAC_DECODER_ERROR_MEMORY_ALLOCATION. A change at the first frame
+    ///       (FLAC_DECODER_HEADER_READY, then FLAC_DECODER_STREAM_INFO_CHANGED before any
+    ///       audio) means STREAMINFO's format was wrong.
     ///
     /// @note Error recovery: After a negative error code during audio decoding (after
     ///       HEADER_READY), the decoder resets its internal frame state so that the next
     ///       call begins parsing a new frame header from the current input position.
     ///       The caller is responsible for advancing the input pointer past corrupted
-    ///       data before retrying. However, errors during container
+    ///       data before retrying. Two negative codes are not errors in the stream and
+    ///       keep a frame pending instead: FLAC_DECODER_STREAM_INFO_CHANGED (reconfigure
+    ///       for the new format) and FLAC_DECODER_ERROR_OUTPUT_TOO_SMALL (enlarge the
+    ///       buffer). After them, advance by bytes_consumed as always but skip no further
+    ///       input, or the start of the next frame is lost. However, errors during container
     ///       detection or header parsing (before HEADER_READY) are fatal. The decoder
     ///       enters an error state and will return the same error code on every subsequent
     ///       call until reset() is called. To decode a different stream, always call
@@ -349,7 +390,8 @@ public:
     ///
     /// Only valid after decode() returns FLAC_DECODER_HEADER_READY. Before that, fields like
     /// num_channels() and bits_per_sample() return invalid values. Use
-    /// get_stream_info().is_valid() to check.
+    /// get_stream_info().is_valid() to check. After FLAC_DECODER_STREAM_INFO_CHANGED it
+    /// reports the stream's current format (see FLACStreamInfo).
     ///
     /// @return Reference to the FLACStreamInfo struct
     const FLACStreamInfo& get_stream_info() const {
@@ -505,6 +547,7 @@ private:
         bool resuming{false};        // Whether resuming a partial subframe decode
         bool footer_pending{false};  // CRC-16 read is pending from previous call
         bool wide_side{false};       // 32-bit joint stereo: side channel uses int64_t path
+        bool format_changed{false};  // Frame's rate/channels/depth differ from stream_info_
     };
 
     struct SubframeState {
@@ -695,8 +738,14 @@ private:
     uint32_t curr_frame_block_size_{0};       // Block size of current frame
     uint32_t curr_frame_channel_assign_{0};   // Channel assignment of current frame
     uint32_t curr_frame_bits_per_sample_{0};  // Bits per sample of current frame
-    uint32_t pending_output_offset_{0};       // Next frame of block_samples_ to output
-    uint32_t pending_output_frames_{0};       // Decoded frames not yet output
+    uint32_t curr_frame_sample_rate_{0};      // Sample rate of current frame
+    uint32_t curr_frame_channels_{0};         // Channel count of current frame
+    // The STREAMINFO block's rate and depth, kept from the first format change on (0 before
+    // it): header fields coded as "see STREAMINFO" refer to these, not to stream_info_
+    uint32_t streaminfo_sample_rate_{0};
+    uint32_t streaminfo_bits_per_sample_{0};
+    uint32_t pending_output_offset_{0};  // Next frame of block_samples_ to output
+    uint32_t pending_output_frames_{0};  // Decoded frames not yet output
 
     // Decode buffers
     int32_t* block_samples_{nullptr};   // Working buffer for decoded samples (all channels)
