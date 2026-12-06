@@ -17,6 +17,7 @@
 #include "md5.h"
 #include "micro_flac/flac_decoder.h"
 
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -41,7 +42,29 @@ constexpr uint32_t WAV_FMT_PCM_SIZE = 16;
 constexpr uint32_t WAV_FMT_EXTENSIBLE_SIZE = 40;
 // "RIFF"+size(8), then the fixed overhead and the largest fmt chunk body
 constexpr size_t WAV_MAX_HEADER_BYTES = 8 + WAV_RIFF_FIXED_OVERHEAD + WAV_FMT_EXTENSIBLE_SIZE;
+// Largest --output-frames: FLAC's maximum block size, so a bigger buffer never helps. It also
+// bounds the output buffer's allocation (65535 frames * 8 channels * 4 bytes is about 2 MB).
+constexpr size_t MAX_OUTPUT_FRAMES = 65535;
+// Largest --streaming chunk size (1 GiB)
+constexpr size_t MAX_STREAMING_CHUNK_SIZE = size_t{1} << 30;
+constexpr int DECIMAL_BASE = 10;
 }  // namespace
+
+// Parses a decimal count in [1, max_value]. Rejects a sign, leading whitespace, trailing
+// characters and overflow: strtoull() would otherwise turn "-1" into its maximum value.
+static bool parse_count(const char* text, size_t max_value, size_t& value) {
+    if (text[0] < '0' || text[0] > '9') {
+        return false;
+    }
+    errno = 0;
+    char* end = nullptr;
+    const unsigned long long parsed = std::strtoull(text, &end, DECIMAL_BASE);
+    if (errno == ERANGE || *end != '\0' || parsed == 0 || parsed > max_value) {
+        return false;
+    }
+    value = static_cast<size_t>(parsed);
+    return true;
+}
 
 // Pack samples for MD5 computation according to FLAC spec
 // Samples should be sign-extended to the next whole byte in little-endian order
@@ -212,15 +235,10 @@ static bool parse_args(int argc, const char* const argv[], Args& args) {
                 std::fprintf(stderr, "Error: --streaming requires a chunk_size argument\n");
                 return false;
             }
-            char* end = nullptr;
-            args.streaming_chunk_size =
-                std::strtoul(argv[arg_idx + 1], &end, 10);  // NOLINT(readability-magic-numbers)
-            if (end == argv[arg_idx + 1] || *end != '\0') {
-                std::fprintf(stderr, "Error: invalid chunk_size '%s'\n", argv[arg_idx + 1]);
-                return false;
-            }
-            if (args.streaming_chunk_size == 0) {
-                std::fprintf(stderr, "Error: chunk_size must be > 0\n");
+            if (!parse_count(argv[arg_idx + 1], MAX_STREAMING_CHUNK_SIZE,
+                             args.streaming_chunk_size)) {
+                std::fprintf(stderr, "Error: invalid chunk_size '%s' (must be 1 to %zu)\n",
+                             argv[arg_idx + 1], MAX_STREAMING_CHUNK_SIZE);
                 return false;
             }
             arg_idx += 2;
@@ -229,12 +247,9 @@ static bool parse_args(int argc, const char* const argv[], Args& args) {
                 std::fprintf(stderr, "Error: --output-frames requires a frame count argument\n");
                 return false;
             }
-            char* end = nullptr;
-            args.output_frames =
-                std::strtoul(argv[arg_idx + 1], &end, 10);  // NOLINT(readability-magic-numbers)
-            if (end == argv[arg_idx + 1] || *end != '\0' || args.output_frames == 0) {
-                std::fprintf(stderr, "Error: invalid frame count '%s' (must be > 0)\n",
-                             argv[arg_idx + 1]);
+            if (!parse_count(argv[arg_idx + 1], MAX_OUTPUT_FRAMES, args.output_frames)) {
+                std::fprintf(stderr, "Error: invalid frame count '%s' (must be 1 to %zu)\n",
+                             argv[arg_idx + 1], MAX_OUTPUT_FRAMES);
                 return false;
             }
             arg_idx += 2;
