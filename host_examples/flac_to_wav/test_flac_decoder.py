@@ -572,13 +572,12 @@ def test_single_file(flac_file, category):
 
     return result
 
-def test_category(category):
-    """Test all files in a category"""
-    category_dir = TEST_FILES_DIR / category
+def test_category(category, flac_files=None):
+    """Test all files in a category, or the given files from it"""
     results = []
 
-    # Find all FLAC files in the category
-    flac_files = sorted(category_dir.glob("*.flac"))
+    if flac_files is None:
+        flac_files = sorted((TEST_FILES_DIR / category).glob("*.flac"))
 
     print(f"\nTesting {category} files ({len(flac_files)} files)...")
 
@@ -1081,10 +1080,10 @@ def test_32bit_file(flac_file):
         return True, "PASS - Cross-check passed"
 
 
-def test_32bit_output(category="subset"):
-    """Test 32-bit output mode for all files in a category"""
-    category_dir = TEST_FILES_DIR / category
-    flac_files = sorted(category_dir.glob("*.flac"))
+def test_32bit_output(category="subset", flac_files=None):
+    """Test 32-bit output mode for all files in a category, or the given files"""
+    if flac_files is None:
+        flac_files = sorted((TEST_FILES_DIR / category).glob("*.flac"))
 
     print(f"\n  32-bit output test ({len(flac_files)} files)...")
     passed_count = 0
@@ -1430,6 +1429,12 @@ def main():
             for category in categories:
                 results = test_category(category)
                 all_results.extend(results)
+            normal_passed = True
+            if "uncommon" not in categories:
+                # The format-change files run in every mode, whatever the categories
+                change_files = format_change_files()
+                normal_passed = bool(change_files)
+                all_results.extend(test_category("uncommon", change_files))
 
             # Generate report
             print("\nGenerating report...")
@@ -1455,7 +1460,7 @@ def main():
             print(f"Full report saved to: {report_file}")
             print(f"JSON report saved to: {json_file}")
 
-            if stats['failed'] > 0:
+            if stats['failed'] > 0 or not normal_passed:
                 any_failed = True
 
         if run_streaming:
@@ -1477,6 +1482,10 @@ def main():
         print("=" * 40)
         for category in categories:
             if not test_32bit_output(category):
+                any_failed = True
+        if "uncommon" not in categories:
+            change_files = format_change_files()
+            if not change_files or not test_32bit_output("uncommon", change_files):
                 any_failed = True
         if any_failed:
             print("\n32-bit output tests: SOME FAILURES")
