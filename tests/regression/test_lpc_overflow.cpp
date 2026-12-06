@@ -93,15 +93,15 @@ private:
 };
 
 struct LpcCase {
-    const char* name;
-    uint32_t bits_per_sample;
-    bool wide_side;  // stereo left/side at 32 bits: LPC on the 33-bit side channel
-    uint32_t precision;
-    int32_t shift;
+    const char* name = nullptr;
+    uint32_t bits_per_sample = 0;
+    bool wide_side = false;  // stereo left/side at 32 bits: LPC on the 33-bit side channel
+    uint32_t precision = 0;
+    int32_t shift = 0;
     std::vector<int32_t> coefs;   // bitstream order: coefs[0] weights the newest sample
     std::vector<int64_t> warmup;  // one per coefficient
-    uint32_t residual_bits;       // escape width; 0 codes all-zero residuals
-    int32_t residual;             // every residual's value
+    uint32_t residual_bits = 0;   // escape width; 0 codes all-zero residuals
+    int32_t residual = 0;         // every residual's value
 };
 
 void append_be(std::vector<uint8_t>& out, uint64_t value, size_t num_bytes) {
