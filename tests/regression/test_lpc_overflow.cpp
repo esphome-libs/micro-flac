@@ -191,7 +191,7 @@ void test_case(const LpcCase& c) {
         pos += bytes_consumed;
         if (result == micro_flac::FLAC_DECODER_SUCCESS) {
             EXPECT(samples_decoded == BLOCK_SIZE * channels, "%s: decoded %zu samples, expected %u",
-                   c.name, samples_decoded, BLOCK_SIZE * channels);
+                   c.name, samples_decoded, static_cast<unsigned>(BLOCK_SIZE * channels));
             decoded_frame = true;
             break;
         }
@@ -214,7 +214,7 @@ void test_case(const LpcCase& c) {
             c.wide_side ? static_cast<int32_t>(0U - static_cast<uint32_t>(c.warmup[i]))
                         : static_cast<int32_t>(static_cast<uint32_t>(c.warmup[i]) << justify);
         EXPECT(raw == expected, "%s: warm-up sample %zu is %lld, expected %d", c.name, i,
-               static_cast<long long>(raw), expected);
+               static_cast<long long>(raw), static_cast<int>(expected));
     }
 }
 

@@ -15,8 +15,9 @@
 /// @file wrapping_arithmetic.h
 /// @brief uint32_t-based wrapping arithmetic helpers
 ///
-/// FLAC channel decorrelation is defined with modulo-2^bps wrapping semantics, so all
-/// arithmetic must go through uint32_t to avoid signed integer overflow UB.
+/// Channel decorrelation and LPC restoration wrap: decorrelation by FLAC's modulo-2^bps
+/// definition, restoration on corrupt frames. Their arithmetic goes through uint32_t to avoid
+/// signed integer overflow UB.
 /// wadd32/wsub32 perform the full operation and return int32_t; u32 casts a single
 /// value for use in expressions that produce an intermediate uint32_t result.
 

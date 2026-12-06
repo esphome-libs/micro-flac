@@ -144,7 +144,7 @@ static void restore_lpc_64bit_order(int32_t* sub_frame_buffer, size_t num_of_sam
                                     const int16_t* coefs, int32_t shift) {
     const size_t outer_loop_bound = num_of_samples - ORDER;
 
-    // |sample| < 2^31 and |coef| < 2^15, so 32 products sum exactly; only the final add can wrap
+    // |sample| <= 2^31 and |coef| <= 2^14, so 32 products sum exactly; only the final add can wrap
     for (size_t i = 0; i < outer_loop_bound; ++i) {
         int64_t sum = 0;
         for (uint32_t j = 0; j < ORDER; ++j) {
