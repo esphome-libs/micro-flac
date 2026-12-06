@@ -307,15 +307,19 @@ def compare_segments_with_ffmpeg(flac_file, segments, work_dir):
 
 def compare_segments_with_reference(segments, reference_wav):
     """Compare a decode's segments with the same file's earlier decode, segment by segment.
-    Returns (passed, message), passed None when the reference is missing."""
-    for i, (_, seg_path) in enumerate(segments):
-        ref = reference_wav if i == 0 else reference_wav.with_suffix(f".{i}.wav")
-        if not ref.exists():
-            return None, "UNKNOWN - No normal decode reference"
+    The decode must have exactly as many segments as the reference: none, or one extra,
+    fails. Returns (passed, message), passed None when the reference is missing."""
+    if not reference_wav.exists():
+        return None, "UNKNOWN - No normal decode reference"
+    references = [reference_wav]
+    while reference_wav.with_suffix(f".{len(references)}.wav").exists():
+        references.append(reference_wav.with_suffix(f".{len(references)}.wav"))
+    if len(segments) != len(references):
+        return False, (f"FAIL - {len(segments)} format segments, normal decode has "
+                       f"{len(references)}")
+    for i, ((_, seg_path), ref) in enumerate(zip(segments, references)):
         if extract_pcm_from_wav(seg_path) != extract_pcm_from_wav(ref):
             return False, f"FAIL - segment {i} differs from normal decode"
-    if reference_wav.with_suffix(f".{len(segments)}.wav").exists():
-        return False, "FAIL - fewer segments than normal decode"
     return True, f"PASS - {len(segments)} format segments match normal decode"
 
 
@@ -399,8 +403,10 @@ def extract_md5_verification_from_output(stdout):
 
     return expected, computed, passed
 
-def test_streaming_file(flac_file, chunk_size, category="subset"):
-    """Test a single FLAC file using streaming decode with given chunk size"""
+def test_streaming_file(flac_file, chunk_size, category="subset", expect_format_changes=False):
+    """Test a single FLAC file using streaming decode with given chunk size. With
+    expect_format_changes, the file's format changes mid-stream, so the decode is compared
+    segment by segment even if it reports no segments (which then fails)."""
     base_name = Path(flac_file).stem
     streaming_output = RESULTS_DIR / "streaming" / f"{base_name}_chunk{chunk_size}.wav"
     streaming_output.parent.mkdir(parents=True, exist_ok=True)
@@ -415,7 +421,7 @@ def test_streaming_file(flac_file, chunk_size, category="subset"):
 
     normal_output = RESULTS_DIR / category / "our_decoder" / f"{base_name}.wav"
     segments = parse_segment_lines(stdout)
-    if segments:
+    if segments or expect_format_changes:
         if normal_output.exists():
             return compare_segments_with_reference(segments, normal_output)
         # A streaming-only run has no normal decode to compare with
@@ -595,8 +601,8 @@ def test_streaming(chunk_sizes=None):
 
     # Subset files, plus uncommon files whose format changes mid-stream (the decoder holds
     # a frame across calls at each change, which chunked input must not disturb)
-    flac_files = [(f, "subset") for f in sorted((TEST_FILES_DIR / "subset").glob("*.flac"))]
-    flac_files += [(f, "uncommon") for f in format_change_files()]
+    flac_files = [(f, "subset", False) for f in sorted((TEST_FILES_DIR / "subset").glob("*.flac"))]
+    flac_files += [(f, "uncommon", True) for f in format_change_files()]
 
     streaming_results = []
     all_passed = True
@@ -606,9 +612,9 @@ def test_streaming(chunk_sizes=None):
         chunk_passed = 0
         chunk_failed = 0
 
-        for i, (flac_file, category) in enumerate(flac_files, 1):
+        for i, (flac_file, category, changes) in enumerate(flac_files, 1):
             print(f"    [{i}/{len(flac_files)}] {flac_file.name} (chunk={chunk_size})...", end="")
-            passed, msg = test_streaming_file(str(flac_file), chunk_size, category)
+            passed, msg = test_streaming_file(str(flac_file), chunk_size, category, changes)
 
             if passed is True:
                 print(" PASS")
