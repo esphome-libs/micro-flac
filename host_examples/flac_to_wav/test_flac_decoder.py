@@ -934,9 +934,9 @@ def test_ogg_flac_streaming(ogg_file, chunk_size):
         return None, "UNKNOWN - No MD5 and no normal decode reference"
 
 
-def wav_valid_bits(wav_file):
-    """Valid bits per sample from a WAV file's fmt chunk (WAVE_FORMAT_EXTENSIBLE's
-    valid-bits field when present), or None"""
+def wav_format(wav_file):
+    """(sample rate, channels, valid bits per sample) from a WAV file's fmt chunk, the bits
+    from WAVE_FORMAT_EXTENSIBLE's valid-bits field when present; None if unreadable"""
     try:
         data = Path(wav_file).read_bytes()
     except OSError:
@@ -946,21 +946,35 @@ def wav_valid_bits(wav_file):
         chunk_id, size = data[pos:pos + 4], int.from_bytes(data[pos + 4:pos + 8], 'little')
         if chunk_id == b'fmt ':
             fmt = data[pos + 8:pos + 8 + size]
+            if size < 16:
+                return None
+            rate = int.from_bytes(fmt[4:8], 'little')
+            channels = int.from_bytes(fmt[2:4], 'little')
             if int.from_bytes(fmt[0:2], 'little') == 0xFFFE and size >= 20:
-                return int.from_bytes(fmt[18:20], 'little')
-            return int.from_bytes(fmt[14:16], 'little')
+                return rate, channels, int.from_bytes(fmt[18:20], 'little')
+            return rate, channels, int.from_bytes(fmt[14:16], 'little')
         pos += 8 + size + size % 2
     return None
+
+
+def wav_valid_bits(wav_file):
+    """Valid bits per sample from a WAV file's fmt chunk, or None"""
+    fmt = wav_format(wav_file)
+    return fmt[2] if fmt else None
 
 
 def compare_32bit_with_native(native_wav, wav_32):
     """Check that a 32-bit output WAV holds the native WAV's samples left-justified.
     Returns (passed, message), passed None when a file can't be read."""
-    bit_depth = wav_valid_bits(native_wav)
+    fmt_native, fmt_32 = wav_format(native_wav), wav_format(wav_32)
     pcm_32 = extract_pcm_from_wav(wav_32)
     pcm_native = extract_pcm_from_wav(native_wav)
-    if bit_depth is None or pcm_32 is None or pcm_native is None:
+    if fmt_native is None or fmt_32 is None or pcm_32 is None or pcm_native is None:
         return None, "UNKNOWN - Could not extract PCM data"
+    if fmt_native[:2] != fmt_32[:2]:
+        return False, (f"FAIL - 32-bit WAV is {fmt_32[0]} Hz, {fmt_32[1]} channels; native is "
+                       f"{fmt_native[0]} Hz, {fmt_native[1]} channels")
+    bit_depth = fmt_native[2]
 
     native_bytes = (bit_depth + 7) // 8
     num_samples = len(pcm_native) // native_bytes
@@ -1063,6 +1077,9 @@ def test_32bit_file(flac_file, category):
     if len(native_segments) != len(segments_32):
         return False, (f"FAIL - 32-bit decode has {len(segments_32)} segments, native has "
                        f"{len(native_segments)}")
+    for i, ((fmt_native, _), (fmt_32, _)) in enumerate(zip(native_segments, segments_32)):
+        if fmt_native != fmt_32:
+            return False, f"FAIL - segment {i} is {fmt_32} in 32-bit mode, {fmt_native} native"
     if native_segments:
         pairs = [(native, seg32) for (_, native), (_, seg32) in zip(native_segments, segments_32)]
     else:
