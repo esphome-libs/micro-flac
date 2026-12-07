@@ -175,6 +175,29 @@ void test_failed_candidate_mid_subframe(const RunConfig& cfg) {
            cfg.output_frames);
 }
 
+// A limit below the 4 detection bytes, passed by them alone: the search must fail there, not
+// scan the rest of the input first, whatever the chunking
+void test_limit_within_detection_bytes(const RunConfig& cfg) {
+    const std::vector<uint8_t> bytes = junk(100000);
+    for (size_t limit : {size_t{0}, size_t{2}, size_t{3}}) {
+        FLACDecoder decoder;
+        decoder.set_sync_search_limit(limit);
+        size_t pos = 0;
+        FLACDecoderResult result = micro_flac::FLAC_DECODER_NEED_MORE_DATA;
+        while (pos < bytes.size() && result == micro_flac::FLAC_DECODER_NEED_MORE_DATA) {
+            const size_t len = std::min(cfg.chunk_size, bytes.size() - pos);
+            size_t consumed = 0;
+            size_t samples = 0;
+            result = decoder.decode(bytes.data() + pos, len, static_cast<uint8_t*>(nullptr), 0,
+                                    consumed, samples);
+            pos += consumed;
+        }
+        EXPECT(result == micro_flac::FLAC_DECODER_ERROR_INPUT_INVALID && pos <= 4,
+               "limit %zu: result %d after %zu bytes (chunk %zu)", limit, static_cast<int>(result),
+               pos, cfg.chunk_size);
+    }
+}
+
 // A candidate failing in its residual, after its warm-up samples were read across calls:
 // FIXED order 1 with a Rice partition order (15) that doesn't divide the block size
 void test_failed_candidate_in_residual(const RunConfig& cfg) {
@@ -464,6 +487,7 @@ int main() {
                 test_failed_candidate_mid_subframe(cfg);
                 test_failed_candidate_in_residual(cfg);
                 test_endless_candidate_stops(cfg);
+                test_limit_within_detection_bytes(cfg);
                 test_prefix_with_sync_bytes(cfg);
                 test_stray_sync_before_frame(cfg);
                 test_input_ends_within_limit(cfg);

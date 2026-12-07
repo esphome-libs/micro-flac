@@ -370,9 +370,10 @@ inline DecodeRun run_decoder(FLACDecoder& decoder, const SyntheticStream& stream
         pos += bytes_consumed;
 
         if (result == micro_flac::FLAC_DECODER_HEADER_READY) {
-            // A stream with no STREAMINFO holds its first frame; one with STREAMINFO holds none
+            // A stream with no STREAMINFO holds its first frame, which ends here; one with
+            // STREAMINFO holds none (no frame ends where its metadata does)
             const uint32_t pending = decoder.get_pending_samples();
-            const uint32_t held = (pending == 0) ? 0 : held_frame_samples(stream, pos);
+            const uint32_t held = held_frame_samples(stream, pos);
             if (samples_decoded != 0 || pending != held) {
                 std::printf("FAIL: HEADER_READY output %zu samples, %u pending (frame: %u)\n",
                             samples_decoded, pending, held);
@@ -380,7 +381,7 @@ inline DecodeRun run_decoder(FLACDecoder& decoder, const SyntheticStream& stream
             }
             run.header_ready_positions.push_back(pos);
             run.header_ready_info = decoder.get_stream_info();
-            draining_held = pending != 0;
+            draining_held = held != 0;
             resize = true;
         } else if (result == micro_flac::FLAC_DECODER_STREAM_INFO_CHANGED) {
             const FLACStreamInfo& info = decoder.get_stream_info();

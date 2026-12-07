@@ -498,7 +498,11 @@ FLAC_COLD_SECTION FLACDecoderResult FLACDecoder::find_first_frame(const uint8_t*
             // plus a full header buffer, which may yet hold the first frame's header. Scanning
             // that much without finding one passes the limit.
             const size_t skipped = this->search_consumed_ - this->frame_.header_buffer_len;
-            const size_t allowed = this->sync_search_limit_ - skipped;  // skipped <= limit here
+            if (skipped > this->sync_search_limit_) {
+                // The detection bytes alone can pass it (no candidate in them, limit < 4)
+                return this->fail_search();
+            }
+            const size_t allowed = this->sync_search_limit_ - skipped;
             const size_t scan_len = std::min(input_len - bytes_consumed,
                                              allowed > SIZE_MAX - FRAME_HEADER_MAX_LENGTH - 1
                                                  ? SIZE_MAX

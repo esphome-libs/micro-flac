@@ -392,17 +392,19 @@ def check_headerless_default(flac_file, reference_wav):
             return "decodes differently without --sync-search-limit"
     elif ok:
         return "decoded without --sync-search-limit despite data before its first frame"
-    elif "Error code: -16" not in stderr + stdout:
+    elif "Sanitizer" in stderr or "Error code: -16" not in stderr + stdout:
         return f"unexpected error without --sync-search-limit: {stderr.strip()[:80]}"
 
     # Input with no frame that ends within the limit holds no stream: an error, not an empty
     # success (the decoder only asks for more data)
     not_flac = RESULTS_DIR / "headerless" / "not_flac.bin"
     not_flac.write_bytes(bytes(range(255)) * 8)  # No 0xFF, so no sync code
-    ok, _, stderr = run_command(f'"{FLAC_TO_WAV}" {DECODE_FLAGS} "{not_flac}" '
-                                f'"{not_flac.with_suffix(".wav")}"')
+    ok, stdout, stderr = run_command(f'"{FLAC_TO_WAV}" {DECODE_FLAGS} "{not_flac}" '
+                                     f'"{not_flac.with_suffix(".wav")}"')
     if ok:
         return "flac_to_wav accepted input with no FLAC stream"
+    if "Sanitizer" in stderr or "The input ended before a FLAC stream was found" not in stderr:
+        return f"unexpected failure on input with no FLAC stream: {(stderr or stdout).strip()[:80]}"
     return None
 
 
