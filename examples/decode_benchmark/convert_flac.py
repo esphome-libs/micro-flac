@@ -28,6 +28,10 @@ def convert_flac(input_path: str, output_base: str, variable_name: str) -> None:
         data = f.read()
 
     file_size = len(data)
+    if file_size == 0:
+        # Checked before either output is opened, so an existing clip is left intact
+        print(f"Error: Input file '{input_path}' is empty", file=sys.stderr)
+        sys.exit(1)
     print(f"Input file: {input_path}")
     print(f"File size: {file_size} bytes ({file_size / 1024:.1f} KB)")
 
