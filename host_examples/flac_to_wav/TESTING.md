@@ -112,7 +112,7 @@ The four files whose format changes have no MD5, and ffmpeg's single WAV resampl
 
 Files 10 and 11 have no `fLaC` marker, STREAMINFO or MD5; their decodes are compared with ffmpeg's, sample rate and channel count included. The script passes `--sync-search-limit` on every native decode, which file 11 needs to skip its leading data. It also checks the default without the option: file 10 decodes the same, file 11 is rejected (error -16), and input with no FLAC stream at all fails rather than producing an empty WAV.
 
-Every native mode (normal, streaming, 32-bit and partial output) runs these six files even when `--categories` leaves out `uncommon`, as CI's does. The Ogg passes include the four format-change files too (ffmpeg stream copies, one frame per packet).
+Every mode runs the categories `--categories` selects (all three by default; CI runs `subset,uncommon`). Streaming and partial output leave out faulty files, which have no valid decode to compare with. The Ogg passes take the subset files when `subset` is selected and the four format-change files when `uncommon` is (ffmpeg stream copies, one frame per packet).
 
 ### 3. faulty (11 files)
 
@@ -121,7 +121,7 @@ Files with invalid data or corruption
 - Expected to fail gracefully if unable to decode
 - Some files may be accepted if the error is in metadata we don't validate
 - Files 03 and 04 state the wrong bit depth or channel count in STREAMINFO. The decoder reports the frames' format at the first frame and decodes them; both pass MD5 verification
-- File 11's metadata block length runs past the end of the file, so the decoder never reaches its frames and `flac_to_wav` fails ("The input ended before a FLAC stream was found"). ffmpeg exits successfully but decodes no audio, which the script counts as a failure too, so the file is an expected rejection
+- File 11's Vorbis comment block declares the wrong length, so the decoder reads audio bytes as the next metadata block header. That header has the forbidden type 127, and the decoder rejects the file (`Error code: -1`, a bad header). ffmpeg exits successfully but decodes no audio, which the script counts as a failure too, so the file is an expected rejection
 
 ## Interpreting Test Results
 
@@ -261,7 +261,7 @@ The `flac` CLI (reference encoder v1.5.0) cannot convert 3 of the 64 subset test
 
 Edit `test_flac_decoder.py` to:
 
-- Test specific file categories: Modify `TEST_CATEGORIES` list
+- Test specific file categories: pass `--categories` (for example `subset,uncommon`), or change the `TEST_CATEGORIES` default
 - Change timeout for slow systems: Adjust `timeout=` parameter in `run_command()`
 - Test against different reference decoder: Replace ffmpeg commands
 - Add custom validation logic

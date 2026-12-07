@@ -202,7 +202,7 @@ jobs:
           set: ffmpeg
 
       - name: Run tests
-        run: python3 host_examples/flac_to_wav/test_flac_decoder.py --categories subset --build-dir build ${{ matrix.args }}
+        run: python3 host_examples/flac_to_wav/test_flac_decoder.py --categories subset,uncommon --build-dir build ${{ matrix.args }}
 
   # Every compile-time switch combination round-trips: a build without a
   # feature must still encode everything else correctly.
