@@ -489,6 +489,8 @@ public:
     ///
     /// When enabled, frame header CRC-8 and frame data CRC-16 values are validated.
     /// Disabling can improve performance but may allow corrupted data to go undetected.
+    /// A change takes effect from the next frame: a frame already being decoded keeps the
+    /// setting it started with, since its CRC-16 covers bytes already read.
     ///
     /// @param enabled true to enable CRC checks (default), false to disable
     void set_crc_check_enabled(bool enabled) {
