@@ -28,9 +28,15 @@ The project takes the library from this repository through `EXTRA_COMPONENT_DIRS
 # ESP32-S3 or ESP32-P4
 idf.py -B build/esp32s3 -DSDKCONFIG=build/esp32s3/sdkconfig set-target esp32s3 build
 idf.py -B build/esp32s3 -p /dev/ttyUSB0 flash monitor
+
+# ESP32-P4 before chip revision 3.0 (v0.x/v1.x, such as the early eval boards)
+idf.py -B build/esp32p4_rev1 -DSDKCONFIG=build/esp32p4_rev1/sdkconfig \
+    -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.esp32p4_rev1" set-target esp32p4 build
 ```
 
 ESP-IDF adds the target's `sdkconfig.defaults.<target>` on its own. Each build keeps its `sdkconfig` in its build directory, so targets build side by side; after the first build, `-B` alone finds the right one.
+
+ESP-IDF builds ESP32-P4 images for chip revision 3.0 or later by default, at 400 MHz, and supports older revisions only in separate images: the default build refuses to flash on an older chip ("requires chip revision in range [v3.1 - v3.99]"), and a `_rev1` build refuses to boot on a 3.x one. `esptool.py --port <port> chip_id`, run from the ESP-IDF environment, reports the revision. The `_rev1` build layers `sdkconfig.defaults.esp32p4_rev1` (revisions 0.0-1.99, 360 MHz) on the usual files; ESP-IDF still adds `sdkconfig.defaults.esp32p4` on its own.
 
 ## Expected Output
 
@@ -70,7 +76,7 @@ The benchmark runs each test case in turn and prints a combined summary table at
 
 ### ESP32-P4 @ 360 MHz
 
-Measured on a pre-rev.3.0 eval board, which the benchmark runs at 360 MHz; rev 3.0 and later chips run at a different clock, so their times will differ.
+Measured on a pre-rev.3.0 eval board with the `_rev1` build, which runs at 360 MHz; rev 3.0 and later chips run at 400 MHz, so their times will differ.
 
 ```text
 ================================================================
@@ -153,7 +159,8 @@ Performance and compression both vary with:
 ### Target-specific files
 
 - `sdkconfig.defaults.esp32s3`: 240 MHz CPU, 16 MB flash, octal PSRAM at 80 MHz, 64 KB data cache with 64-byte lines, 32 KB instruction cache
-- `sdkconfig.defaults.esp32p4`: 360 MHz CPU (pre-rev.3.0 eval board), 16 MB flash, hex PSRAM at 200 MHz
+- `sdkconfig.defaults.esp32p4`: 16 MB flash, hex PSRAM at 200 MHz; chip revision 3.0 or later at ESP-IDF's default 400 MHz
+- `sdkconfig.defaults.esp32p4_rev1`: opt-in for chips before revision 3.0, at 360 MHz (see [Building and Running](#building-and-running))
 
 ## Memory Usage
 
@@ -171,6 +178,7 @@ encode_benchmark/
 ├── sdkconfig.defaults          # ESP-IDF settings
 ├── sdkconfig.defaults.esp32s3  # ESP32-S3 specific settings
 ├── sdkconfig.defaults.esp32p4  # ESP32-P4 specific settings
+├── sdkconfig.defaults.esp32p4_rev1 # ESP32-P4 chips before revision 3.0 (opt-in)
 └── README.md                   # This file
 ```
 
@@ -182,6 +190,6 @@ encode_benchmark/
 
 ### Very slow performance
 
-- Verify CPU frequency is 240 MHz (ESP32-S3) or 360 MHz (ESP32-P4)
+- Verify CPU frequency is 240 MHz (ESP32-S3), 400 MHz (ESP32-P4) or 360 MHz (ESP32-P4 before revision 3.0)
 - Check that optimization flags (`-O2`) are enabled
 - Build in release mode, not debug

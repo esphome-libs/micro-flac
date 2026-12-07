@@ -344,9 +344,12 @@ jobs:
 
   # The ESP32 apps in examples/, built as their READMEs build them: one build directory per
   # target with its sdkconfig inside (ESP-IDF adds the target's sdkconfig.defaults.<target>).
-  # A build name ending in _24bit also compiles decode_benchmark's 24-bit clip.
+  # One job per build: each compiles all of ESP-IDF for its target, so builds share nothing.
+  # The target is the build name up to its first underscore. A name containing _rev1 adds
+  # sdkconfig.defaults.esp32p4_rev1 (ESP32-P4 chips before revision 3.0); one containing
+  # _24bit also compiles decode_benchmark's 24-bit clip.
   esp-idf:
-    name: ESP-IDF Build (${{ matrix.example }})
+    name: ESP-IDF Build (${{ matrix.example }}, ${{ matrix.build }})
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     container: espressif/idf:v5.5.6
@@ -354,12 +357,16 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - example: decode_benchmark
-            builds: esp32 esp32s3 esp32s3_24bit
-          - example: encode_benchmark
-            builds: esp32s3 esp32p4
-          - example: test_lpc_asm
-            builds: esp32 esp32s3
+          - { example: decode_benchmark, build: esp32 }
+          - { example: decode_benchmark, build: esp32s3 }
+          - { example: decode_benchmark, build: esp32s3_24bit }
+          - { example: decode_benchmark, build: esp32p4 }
+          - { example: decode_benchmark, build: esp32p4_rev1 }
+          - { example: encode_benchmark, build: esp32s3 }
+          - { example: encode_benchmark, build: esp32p4 }
+          - { example: encode_benchmark, build: esp32p4_rev1 }
+          - { example: test_lpc_asm, build: esp32 }
+          - { example: test_lpc_asm, build: esp32s3 }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -370,20 +377,18 @@ jobs:
           git config --global --add safe.directory '*'
           git submodule update --init --depth 1 lib/micro-ogg-demuxer
 
-      - name: Build ${{ matrix.example }}
+      - name: Build ${{ matrix.example }} (${{ matrix.build }})
         shell: bash
         env:
           EXAMPLE: ${{ matrix.example }}
-          BUILDS: ${{ matrix.builds }}
+          BUILD: ${{ matrix.build }}
         run: |
           . "$IDF_PATH/export.sh"
           cd "examples/$EXAMPLE"
-          for b in $BUILDS; do
-            echo "Building $b"
-            extra=()
-            if [[ "$b" == *_24bit ]]; then extra=(-DBENCHMARK_INCLUDE_24BIT=ON); fi
-            idf.py -B "build/$b" -DSDKCONFIG="build/$b/sdkconfig" "${extra[@]}" set-target "${b%%_*}" build
-          done
+          extra=()
+          if [[ "$BUILD" == *_24bit* ]]; then extra+=(-DBENCHMARK_INCLUDE_24BIT=ON); fi
+          if [[ "$BUILD" == *_rev1* ]]; then extra+=("-DSDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.defaults.esp32p4_rev1"); fi
+          idf.py -B "build/$BUILD" -DSDKCONFIG="build/$BUILD/sdkconfig" "${extra[@]}" set-target "${BUILD%%_*}" build
 
   # Single aggregating status for branch protection: require only "CI success" instead of every job.
   # always() so it reports even when a job fails; skipped dependencies are treated as passing (only

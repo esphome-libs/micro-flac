@@ -1,0 +1,10 @@
+# ESP32-P4 chip revisions below 3.0 (v0.x and v1.x, such as the early eval boards).
+# Layered on sdkconfig.defaults.esp32p4 with -DSDKCONFIG_DEFAULTS; see README.md.
+# ESP-IDF supports revisions below 3.0 and 3.0 or later in separate images: one
+# built with this file refuses to boot on a 3.x chip, and the default build
+# refuses to flash on an older one.
+CONFIG_ESP32P4_SELECTS_REV_LESS_V3=y
+CONFIG_ESP32P4_REV_MIN_0=y
+
+# 360 MHz, the highest clock ESP-IDF qualifies these revisions for
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_360=y
