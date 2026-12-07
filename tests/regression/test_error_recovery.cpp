@@ -35,6 +35,9 @@
 //      after a block whose length field is too large (faulty corpus file 11),
 //      must fail with BAD_HEADER instead of skipping its length and swallowing
 //      the stream. Other reserved types are still skipped.
+//   6. A header whose STREAMINFO is missing, not first, or repeated must be
+//      rejected with a fatal BAD_HEADER, in native and Ogg FLAC, in one call
+//      and in small chunks.
 //
 // Exits 0 on success; prints each failure and exits 1 otherwise.
 
@@ -80,6 +83,14 @@ enum class CodedNumberVariant {
     INVALID_LEAD_FF,       // 0xFF is not a legal leading byte
     INVALID_CONTINUATION,  // leading byte 0xC2 followed by a non-10xxxxxx byte
     SEVEN_BYTE_FORM,       // 0xFE form only valid for variable-block-size streams
+};
+
+// Which metadata blocks precede the frames of a synthetic stream
+enum class MetadataLayout {
+    STREAMINFO_ONLY,
+    PADDING_FIRST,         // PADDING, then STREAMINFO
+    DUPLICATE_STREAMINFO,  // STREAMINFO twice
+    NO_STREAMINFO,         // PADDING only
 };
 
 struct SyntheticStream {
@@ -135,13 +146,17 @@ void append_frame(std::vector<uint8_t>& out, uint32_t frame_number, int16_t valu
     out.insert(out.end(), frame.begin(), frame.end());
 }
 
-SyntheticStream build_stream(CodedNumberVariant first_frame_variant,
-                             uint32_t block_size = BLOCK_SIZE) {
-    SyntheticStream stream;
-    std::vector<uint8_t>& out = stream.bytes;
+std::vector<uint8_t> padding_block(bool last) {
+    std::vector<uint8_t> out;
+    out.push_back(last ? 0x81 : 0x01);  // last-block flag | type 1 (PADDING)
+    append_be(out, 4, 3);
+    append_be(out, 0, 4);
+    return out;
+}
 
-    out.insert(out.end(), {'f', 'L', 'a', 'C'});
-    out.push_back(0x80);  // last metadata block | type 0 (STREAMINFO)
+std::vector<uint8_t> streaminfo_block(uint32_t block_size, bool last) {
+    std::vector<uint8_t> out;
+    out.push_back(last ? 0x80 : 0x00);  // last-block flag | type 0 (STREAMINFO)
     append_be(out, 34, 3);
 
     append_be(out, block_size, 2);  // min block size
@@ -158,6 +173,33 @@ SyntheticStream build_stream(CodedNumberVariant first_frame_variant,
     for (size_t i = 0; i < 16; ++i) {
         out.push_back(0x00);  // MD5 unknown
     }
+    return out;
+}
+
+std::vector<std::vector<uint8_t>> metadata_blocks(MetadataLayout layout, uint32_t block_size) {
+    switch (layout) {
+        case MetadataLayout::PADDING_FIRST:
+            return {padding_block(false), streaminfo_block(block_size, true)};
+        case MetadataLayout::DUPLICATE_STREAMINFO:
+            return {streaminfo_block(block_size, false), streaminfo_block(block_size, true)};
+        case MetadataLayout::NO_STREAMINFO:
+            return {padding_block(true)};
+        case MetadataLayout::STREAMINFO_ONLY:
+            break;
+    }
+    return {streaminfo_block(block_size, true)};
+}
+
+SyntheticStream build_stream(CodedNumberVariant first_frame_variant,
+                             uint32_t block_size = BLOCK_SIZE,
+                             MetadataLayout layout = MetadataLayout::STREAMINFO_ONLY) {
+    SyntheticStream stream;
+    std::vector<uint8_t>& out = stream.bytes;
+
+    out.insert(out.end(), {'f', 'L', 'a', 'C'});
+    for (const auto& block : metadata_blocks(layout, block_size)) {
+        out.insert(out.end(), block.begin(), block.end());
+    }
 
     for (size_t i = 0; i < NUM_FRAMES; ++i) {
         stream.frame_offsets[i] = out.size();
@@ -167,6 +209,59 @@ SyntheticStream build_stream(CodedNumberVariant first_frame_variant,
     stream.frame_offsets[NUM_FRAMES] = out.size();
     return stream;
 }
+
+#ifndef MICRO_FLAC_DISABLE_OGG
+// Ogg page CRC-32: polynomial 0x04C11DB7, no reflection, zero init, computed with the
+// CRC field zeroed
+uint32_t ogg_crc(const std::vector<uint8_t>& data) {
+    uint32_t crc = 0;
+    for (uint8_t byte : data) {
+        crc ^= static_cast<uint32_t>(byte) << 24;
+        for (int bit = 0; bit < 8; ++bit) {
+            crc = (crc & 0x80000000U) ? (crc << 1) ^ 0x04C11DB7U : crc << 1;
+        }
+    }
+    return crc;
+}
+
+// One packet (under 255 bytes) per page, granule position 0
+void append_ogg_page(std::vector<uint8_t>& out, const std::vector<uint8_t>& packet,
+                     uint32_t sequence, bool first) {
+    std::vector<uint8_t> page = {'O', 'g', 'g', 'S', 0x00, static_cast<uint8_t>(first ? 0x02 : 0)};
+    page.insert(page.end(), 8, 0x00);                 // granule position
+    for (uint32_t field : {0x1234U, sequence, 0U}) {  // serial, sequence, CRC placeholder
+        for (int i = 0; i < 4; ++i) {
+            page.push_back(static_cast<uint8_t>(field >> (8 * i)));
+        }
+    }
+    page.push_back(1);  // one segment
+    page.push_back(static_cast<uint8_t>(packet.size()));
+    page.insert(page.end(), packet.begin(), packet.end());
+
+    const uint32_t crc = ogg_crc(page);
+    for (int i = 0; i < 4; ++i) {
+        page[22 + i] = static_cast<uint8_t>(crc >> (8 * i));
+    }
+    out.insert(out.end(), page.begin(), page.end());
+}
+
+// The Ogg FLAC header pages only: the mapping's first packet carries "fLaC" and the first
+// metadata block, and each later block takes a packet of its own
+std::vector<uint8_t> build_ogg_header(MetadataLayout layout) {
+    const std::vector<std::vector<uint8_t>> blocks = metadata_blocks(layout, BLOCK_SIZE);
+    std::vector<uint8_t> first = {0x7F, 'F', 'L', 'A', 'C', 0x01, 0x00};  // mapping 1.0
+    append_be(first, blocks.size() - 1, 2);                               // header packets
+    first.insert(first.end(), {'f', 'L', 'a', 'C'});
+    first.insert(first.end(), blocks[0].begin(), blocks[0].end());
+
+    std::vector<uint8_t> out;
+    append_ogg_page(out, first, 0, true);
+    for (size_t i = 1; i < blocks.size(); ++i) {
+        append_ogg_page(out, blocks[i], static_cast<uint32_t>(i), false);
+    }
+    return out;
+}
+#endif  // MICRO_FLAC_DISABLE_OGG
 
 struct DecodeRun {
     std::vector<int16_t> frame_values;  // first sample of each decoded frame
@@ -350,6 +445,42 @@ void test_forbidden_metadata_type(size_t chunk_size) {
            run.frame_values.size(), NUM_FRAMES, chunk_size);
 }
 
+void expect_bad_header(const std::vector<uint8_t>& stream, const char* name, size_t chunk_size) {
+    DecodeRun run = run_decoder(stream, chunk_size);
+
+    EXPECT(!run.invariant_violated, "bytes_consumed invariant violated (%s, chunk %zu)", name,
+           chunk_size);
+    EXPECT(!run.header_ready, "%s: header accepted (chunk %zu)", name, chunk_size);
+    EXPECT(!run.errors.empty(), "%s: no error (chunk %zu)", name, chunk_size);
+    // Fatal: every later call repeats BAD_HEADER without consuming input
+    for (size_t i = 0; i < run.errors.size(); ++i) {
+        EXPECT(run.errors[i] == micro_flac::FLAC_DECODER_ERROR_BAD_HEADER,
+               "%s: error %zu is %d, not BAD_HEADER (chunk %zu)", name, i,
+               static_cast<int>(run.errors[i]), chunk_size);
+        EXPECT(run.error_resume_positions[i] == run.error_resume_positions[0],
+               "%s: input advanced after the error (chunk %zu)", name, chunk_size);
+    }
+    EXPECT(run.frame_values.empty(), "%s: decoded %zu frames (chunk %zu)", name,
+           run.frame_values.size(), chunk_size);
+}
+
+void test_bad_streaminfo_placement(MetadataLayout layout, const char* name, size_t chunk_size) {
+    expect_bad_header(build_stream(CodedNumberVariant::VALID, BLOCK_SIZE, layout).bytes, name,
+                      chunk_size);
+#ifndef MICRO_FLAC_DISABLE_OGG
+    expect_bad_header(build_ogg_header(layout), name, chunk_size);
+#endif
+}
+
+#ifndef MICRO_FLAC_DISABLE_OGG
+// Control for the Ogg cases: the same pages with a well-formed header are accepted
+void test_ogg_header_accepted() {
+    DecodeRun run = run_decoder(build_ogg_header(MetadataLayout::STREAMINFO_ONLY), SIZE_MAX);
+    EXPECT(run.header_ready, "well-formed Ogg FLAC header rejected");
+    EXPECT(run.errors.empty(), "%zu errors on a well-formed Ogg FLAC header", run.errors.size());
+}
+#endif
+
 }  // namespace
 
 int main() {
@@ -370,6 +501,16 @@ int main() {
     test_forbidden_metadata_type(SIZE_MAX);
     test_forbidden_metadata_type(7);
     test_forbidden_metadata_type(1);
+
+#ifndef MICRO_FLAC_DISABLE_OGG
+    test_ogg_header_accepted();
+#endif
+    for (size_t chunk_size : {SIZE_MAX, size_t{7}, size_t{1}}) {
+        test_bad_streaminfo_placement(MetadataLayout::PADDING_FIRST, "padding_first", chunk_size);
+        test_bad_streaminfo_placement(MetadataLayout::DUPLICATE_STREAMINFO, "duplicate",
+                                      chunk_size);
+        test_bad_streaminfo_placement(MetadataLayout::NO_STREAMINFO, "missing", chunk_size);
+    }
 
     if (g_failures == 0) {
         std::printf("All error-recovery regression tests passed\n");

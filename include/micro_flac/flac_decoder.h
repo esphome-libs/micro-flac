@@ -591,6 +591,7 @@ private:
         uint8_t block_header_len{0};    // Bytes accumulated in block_header_buf (0-4)
         bool in_progress{false};        // In middle of reading header
         bool last_block{false};         // Current metadata block is the last one
+        bool streaminfo_seen{false};    // STREAMINFO block header has been read
 
         ~HeaderParseState();
         HeaderParseState() = default;
