@@ -68,7 +68,9 @@ runs:
         # the mirror fallback time to finish inside the jobs' timeouts. Restores take seconds.
         SEGMENT_DOWNLOAD_TIMEOUT_MINS: "2"
       with:
-        path: ~/.cache/apt-debs/*.deb
+        path: |
+          ~/.cache/apt-debs/*.deb
+          ~/.cache/apt-debs/lists
         key: ${{ steps.key.outputs.key }}
         # Only jobs that don't save fall back to the previous image's entry. A saving run that
         # did would store those same old debs under the new image's key, and repeated image
@@ -89,28 +91,59 @@ runs:
         read -ra package_list <<< "${PACKAGES}"
         # Every apt call is bounded; timeout runs under sudo so it can kill apt-get itself. Each
         # install names packages, never .deb files, so apt takes a cached deb only where its name
-        # and size match the version the image's package lists pick; an entry that is incomplete
-        # or holds other versions (a previous image's, say) fails --no-download and falls through
-        # to the download. A named .deb would be installed whatever its version.
+        # and size match the version the package lists pick; an entry that is incomplete or holds
+        # other versions (a previous image's, say) fails --no-download and falls through to the
+        # download. A named .deb would be installed whatever its version.
         apt_get() {
           local limit="$1"
           shift
           sudo DEBIAN_FRONTEND=noninteractive timeout -k 15 "${limit}" apt-get -q -y \
             -o Dir::Cache::archives="${debs}" -o APT::Install-Recommends="${RECOMMENDS}" "$@"
         }
-
+        # An install that dpkg started (one the time limit killed, say) leaves it half-configured.
+        repair_dpkg() {
+          sudo DEBIAN_FRONTEND=noninteractive timeout -k 10 60 dpkg --configure -a || true
+        }
+        # The mirror calls share one budget: a slow mirror may need most of it for one download
+        # (66 MB took over 4 minutes once), while the image's 15 s apt timeout catches a dead
+        # connection.
+        net_deadline=$((SECONDS + 480))
+        net_apt() {
+          local left=$((net_deadline - SECONDS))
+          if [ "${left}" -lt 5 ]; then
+            echo "::error::Fetching ${PACKAGES} from the Ubuntu mirror took over 8 minutes"
+            return 1
+          fi
+          apt_get "${left}" "$@"
+        }
         # No hash check: apt matches a cached deb by name and size only, but only someone able to
         # write the cache entry could plant a deb that passes, and actions/cache extracts with
         # `tar -P`, so they could write files anywhere without one. That is guarded by limiting
-        # who can write main's cache scope, not here.
+        # who can write main's cache scope, not here. The same holds for the package lists an
+        # entry may carry: they skip apt's signature check exactly as the debs do.
         if [ -n "${RESTORED_KEY}" ] && compgen -G "${debs}/*.deb" > /dev/null; then
+          # An entry the seed resolved against refreshed lists carries those lists, so its debs
+          # always match the lists that pick them, however many revisions Ubuntu publishes after
+          # it. Only this image's entry is trusted to carry lists for this image's sources; a
+          # previous image's entry installs against this image's own lists, as one without them.
+          swapped_lists=false
+          if [ "${EXACT_HIT}" = "true" ] && [ -d "${debs}/lists" ]; then
+            sudo mv /var/lib/apt/lists /var/lib/apt/lists.image
+            sudo mkdir -p /var/lib/apt/lists/partial
+            sudo cp "${debs}/lists/"* /var/lib/apt/lists/
+            swapped_lists=true
+          fi
           if apt_get 180 install --no-download "${package_list[@]}"; then
             echo "Installed ${PACKAGES} from cache entry ${RESTORED_KEY}"
             exit 0
           fi
           echo "::warning::Cached packages from ${RESTORED_KEY} did not install; downloading from the mirror instead"
-          # An install that dpkg started (one the time limit killed, say) leaves it half-configured.
-          sudo DEBIAN_FRONTEND=noninteractive timeout -k 10 60 dpkg --configure -a || true
+          repair_dpkg
+          # The download below starts from the image's own lists, like any other.
+          if [ "${swapped_lists}" = true ]; then
+            sudo rm -rf /var/lib/apt/lists
+            sudo mv /var/lib/apt/lists.image /var/lib/apt/lists
+          fi
         fi
 
         # A job that doesn't save keeps what it restored: the download reuses every deb whose name
@@ -120,18 +153,6 @@ runs:
           sudo rm -rf "${debs}"
         fi
         mkdir -p "${debs}/partial"
-        # The mirror calls share one budget: a slow mirror may need most of it for one download
-        # (66 MB took over 4 minutes once), while the image's 15 s apt timeout catches a dead
-        # connection.
-        net_deadline=$((SECONDS + 480))
-        net_apt() {
-          local left=$((net_deadline - SECONDS))
-          if [ "${left}" -lt 5 ]; then
-            echo "::error::Downloading ${PACKAGES} from the Ubuntu mirror took over 8 minutes"
-            return 1
-          fi
-          apt_get "${left}" "$@"
-        }
         download() {
           net_apt install --download-only "${package_list[@]}"
         }
@@ -154,13 +175,24 @@ runs:
           exit 1
         fi
 
-        # Debs resolved against refreshed lists would never match the image's own lists in the
-        # jobs that restore them, and there is nothing to save when the image had every package.
-        if [ "${refreshed}" = true ]; then
-          echo "::warning::The download needed apt-get update, so its debs may not match the image's package lists; not caching them"
-        elif compgen -G "${debs}/*.deb" > /dev/null; then
-          echo "saveable=true" >> "${GITHUB_OUTPUT}"
+        # Nothing to save when the image had every package.
+        if ! compgen -G "${debs}/*.deb" > /dev/null; then
+          exit 0
         fi
+        # Debs resolved against refreshed lists only install against those lists: the image's
+        # name a version the mirror replaced, and a later refresh may name a newer one still. So
+        # the entry carries the lists it was resolved against (the indexes and Release files apt
+        # reads; translations and the lock are left out). Without this, one package the mirror
+        # replaced after the image was built would leave every job downloading until the next
+        # image.
+        if [ "${refreshed}" = true ]; then
+          mkdir -p "${debs}/lists"
+          sudo find /var/lib/apt/lists -maxdepth 1 -type f \
+            \( -name '*_Packages*' -o -name '*Release*' \) -exec cp -t "${debs}/lists" {} +
+          sudo chown -R "$(id -u):$(id -g)" "${debs}/lists"
+          echo "The download needed apt-get update; saving the refreshed package lists with the debs"
+        fi
+        echo "saveable=true" >> "${GITHUB_OUTPUT}"
 
     - name: Save packages to the cache
       id: save
@@ -170,7 +202,9 @@ runs:
         && steps.install.outputs.saveable == 'true'
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
-        path: ~/.cache/apt-debs/*.deb
+        path: |
+          ~/.cache/apt-debs/*.deb
+          ~/.cache/apt-debs/lists
         key: ${{ steps.key.outputs.key }}
 
     # actions/cache/save only warns when an upload fails, which would leave the seed green while
@@ -181,7 +215,9 @@ runs:
       if: steps.save.outcome == 'success'
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
-        path: ~/.cache/apt-debs/*.deb
+        path: |
+          ~/.cache/apt-debs/*.deb
+          ~/.cache/apt-debs/lists
         key: ${{ steps.key.outputs.key }}
         lookup-only: true
 
