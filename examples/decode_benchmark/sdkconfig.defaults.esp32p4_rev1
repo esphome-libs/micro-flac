@@ -4,7 +4,7 @@
 # built with this file refuses to boot on a 3.x chip, and the default build
 # refuses to flash on an older one.
 CONFIG_ESP32P4_SELECTS_REV_LESS_V3=y
-CONFIG_ESP32P4_REV_MIN_100=y
+CONFIG_ESP32P4_REV_MIN_0=y
 
 # 360 MHz, the highest clock ESP-IDF qualifies these revisions for
 CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_360=y
