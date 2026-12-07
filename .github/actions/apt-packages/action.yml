@@ -106,8 +106,8 @@ runs:
         }
         # The mirror calls share one budget: a slow mirror may need most of it for one download
         # (66 MB took over 4 minutes once), while the image's 15 s apt timeout catches a dead
-        # connection.
-        net_deadline=$((SECONDS + 480))
+        # connection. It starts at the first mirror call (below), so a cached install that fails
+        # slowly doesn't eat into it.
         net_apt() {
           local left=$((net_deadline - SECONDS))
           if [ "${left}" -lt 5 ]; then
@@ -159,6 +159,7 @@ runs:
         # Try the image's own package lists first: they are usually fresh enough, and refreshing
         # them is the step a congested mirror makes slow. Refresh only if that download fails;
         # the retry resumes the partial downloads.
+        net_deadline=$((SECONDS + 480))
         refreshed=false
         if ! download; then
           # A failing third-party source must not stop the retry; the download reports real failures.
