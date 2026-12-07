@@ -625,6 +625,14 @@ FLACDecoderResult FLACDecoder::read_header(const uint8_t* buffer, size_t buffer_
                 (static_cast<uint32_t>(bh[1]) << 16) | (static_cast<uint32_t>(bh[2]) << 8) | bh[3];
             this->header_parse_.block_header_len = 0;
             this->header_parse_.bytes_read = 0;
+
+            // RFC 9639 forbids type 127, whose header byte is 0xFF with the last-block flag set:
+            // reading audio as a block header (after a wrong block length) typically lands
+            // here, and skipping its length would swallow the stream
+            if (this->header_parse_.type == FLAC_METADATA_TYPE_INVALID) {
+                bytes_consumed = pos;
+                return FLAC_DECODER_ERROR_BAD_HEADER;
+            }
         }
 
         // Determine if we should skip this metadata block due to size limits
