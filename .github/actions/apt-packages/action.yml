@@ -210,7 +210,8 @@ runs:
 
     # actions/cache/save only warns when an upload fails, which would leave the seed green while
     # every PR keeps downloading from the mirror. Check the entry exists (a parallel run saving
-    # the same key first also passes).
+    # the same key first also passes). The cache service can take a moment to list an entry it
+    # just saved, so a miss is looked up once more after a wait before it fails the seed.
     - name: Check the entry was saved
       id: saved
       if: steps.save.outcome == 'success'
@@ -222,8 +223,27 @@ runs:
         key: ${{ steps.key.outputs.key }}
         lookup-only: true
 
-    - name: Fail if the entry is missing
+    - name: Wait for the cache service to list the entry
       if: steps.save.outcome == 'success' && steps.saved.outputs.cache-hit != 'true'
+      shell: bash
+      run: sleep 30
+
+    - name: Check the entry was saved, again
+      id: saved-retry
+      if: steps.save.outcome == 'success' && steps.saved.outputs.cache-hit != 'true'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/.cache/apt-debs/*.deb
+          ~/.cache/apt-debs/lists
+        key: ${{ steps.key.outputs.key }}
+        lookup-only: true
+
+    - name: Fail if the entry is missing
+      if: >-
+        steps.save.outcome == 'success'
+        && steps.saved.outputs.cache-hit != 'true'
+        && steps.saved-retry.outputs.cache-hit != 'true'
       shell: bash
       env:
         KEY: ${{ steps.key.outputs.key }}
