@@ -623,6 +623,16 @@ def test_single_file(flac_file, category):
                 elif result.test_passed and result.pcm_match:
                     result.comparison_result += " + matches ffmpeg"
 
+        # The PCM comparisons skip the WAV header: its sample rate and channel count (from
+        # get_stream_info(), or the first frame of a stream with no STREAMINFO) must match
+        # ffmpeg's too. Not the depth: ffmpeg pads odd depths to the next container size.
+        if result.test_passed and result.ffmpeg_decode_status == "success":
+            ours, theirs = wav_format(our_output), wav_format(ffmpeg_output)
+            if ours is None or theirs is None or ours[:2] != theirs[:2]:
+                result.test_passed = False
+                result.comparison_result = (f"FAIL - WAV rate/channels {ours} differ from "
+                                            f"ffmpeg's {theirs}")
+
         if result.test_passed and is_headerless(flac_file):
             headerless_error = check_headerless_default(flac_file, our_output)
             if headerless_error:

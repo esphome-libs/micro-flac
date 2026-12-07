@@ -234,7 +234,9 @@ public:
  * uint8_t* output = nullptr;
  * size_t output_size = 0;
  *
- * while (has_data) {
+ * // Keep calling while samples are pending, even once the input has run out (input_len 0):
+ * // the last frame, or the first one of a stream with no STREAMINFO, may still be waiting
+ * while (has_data || decoder.get_pending_samples() > 0) {
  *     size_t consumed = 0, samples = 0;
  *     auto result = decoder.decode(input, input_len, output, output_size, consumed, samples);
  *     input += consumed; input_len -= consumed;
