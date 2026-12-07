@@ -14,7 +14,7 @@ The test suite validates the FLAC decoder against the official FLAC test files. 
 1. **Python 3** with standard library
 2. **ffmpeg** (for reference decoding and Ogg FLAC conversion fallback)
 3. **flac** CLI (for generating Ogg FLAC test files with preserved MD5 signatures)
-4. **FLAC test files** (included as a git submodule)
+4. **FLAC test files** (cloned separately, see below)
 
 ## Setting Up Test Files
 
@@ -30,7 +30,7 @@ Expected directory structure:
 ```text
 micro-flac/
 ├── test/
-│   └── flac-test-files/          # Git submodule (test suite)
+│   └── flac-test-files/          # Cloned test suite
 │       ├── subset/               # Standard FLAC files
 │       ├── uncommon/             # Edge cases
 │       └── faulty/               # Invalid files
@@ -106,9 +106,13 @@ Files with uncommon or exotic features of the FLAC format
 - Uncommon sample rate (768kHz) - passes
 - Uncommon block size (65535) or rice partition orders (15) - passes
 - Changes to streaming settings (sample rate, number of channels, bit depth) - passes, one WAV file per format (see below)
-- Files starting with frame header or unparseable data - fails (requires STREAMINFO)
+- Files with no STREAMINFO, starting at a frame header (10) or with unparsable data before the first frame (11) - passes
 
-These files have no MD5, and ffmpeg's single WAV resamples and remixes the whole stream to its first format, so it can't serve as the reference. The test script runs `flac_to_wav --split-on-format-change`, cuts the FLAC file at the frames where the format changes (confirming each frame boundary by its CRC-16), and compares each WAV segment with ffmpeg's decode of the matching piece. These files carry no MD5, so the script also writes the MD5 RFC 9639 defines (computed from ffmpeg's decode of each piece) into a copy of each file, and checks that `flac_to_wav` verifies it straight through the changes and rejects it once altered. It also checks that without the flag `flac_to_wav` stops and names it. The streaming and Ogg passes include these four files too (the Ogg versions are ffmpeg stream copies, one frame per packet).
+The four files whose format changes have no MD5, and ffmpeg's single WAV resamples and remixes the whole stream to its first format, so it can't serve as the reference. The test script runs `flac_to_wav --split-on-format-change`, cuts the FLAC file at the frames where the format changes (confirming each frame boundary by its CRC-16), and compares each WAV segment with ffmpeg's decode of the matching piece. It also writes the MD5 RFC 9639 defines (computed from ffmpeg's decode of each piece) into a copy of each file, and checks that `flac_to_wav` verifies it straight through the changes and rejects it once altered, and that without the flag `flac_to_wav` stops and names it.
+
+Files 10 and 11 have no `fLaC` marker, STREAMINFO or MD5; their decodes are compared with ffmpeg's, sample rate and channel count included. The script passes `--sync-search-limit` on every native decode, which file 11 needs to skip its leading data. It also checks the default without the option: file 10 decodes the same, file 11 is rejected (error -16), and input with no FLAC stream at all fails rather than producing an empty WAV.
+
+Every mode runs the categories `--categories` selects (all three by default; CI runs `subset,uncommon`). Streaming and partial output leave out faulty files, which have no valid decode to compare with. The Ogg passes take the subset files when `subset` is selected and the four format-change files when `uncommon` is (ffmpeg stream copies, one frame per packet).
 
 ### 3. faulty (11 files)
 
@@ -117,7 +121,7 @@ Files with invalid data or corruption
 - Expected to fail gracefully if unable to decode
 - Some files may be accepted if the error is in metadata we don't validate
 - Files 03 and 04 state the wrong bit depth or channel count in STREAMINFO. The decoder reports the frames' format at the first frame and decodes them; both pass MD5 verification
-- File 11's metadata block length runs past the end of the file, so the decoder never reaches its frames and `flac_to_wav` fails ("The input ended before a FLAC stream was found"). ffmpeg recovers by skipping to the frames, so the script reports it as a failure
+- File 11's Vorbis comment block declares the wrong length, so the decoder reads audio bytes as the next metadata block header. That header has the forbidden type 127, and the decoder rejects the file (`Error code: -1`, a bad header). ffmpeg exits successfully but decodes no audio, which the script counts as a failure too, so the file is an expected rejection
 
 ## Interpreting Test Results
 
@@ -156,7 +160,7 @@ Files with invalid data or corruption
 
 #### EXPECTED - Both decoders failed
 
-- Both our decoder and ffmpeg rejected the file
+- Both our decoder and ffmpeg rejected the file (an ffmpeg run that exits successfully with no audio counts as a rejection)
 - Correct behavior for invalid files
 
 #### UNKNOWN - No MD5 available and ffmpeg failed
@@ -177,9 +181,9 @@ cmake --build build
 ### "Error: Test files not found"
 
 ```bash
-# Initialize the test files submodule from the microFLAC root
+# Clone the test files from the microFLAC root
 cd ../..
-git submodule update --init
+git clone --depth 1 https://github.com/ietf-wg-cellar/flac-test-files.git test/flac-test-files
 cd host_examples/flac_to_wav
 ```
 
@@ -222,7 +226,7 @@ As of the latest run, the decoder achieves:
 - **81/86 tests passing (94%)**
 - **All 64 subset files pass** (100%) - all with MD5 verification
 - **All 11 uncommon files pass**, including the four with mid-stream format changes and the two with no STREAMINFO (10 starts at a frame; 11 needs `--sync-search-limit`, which the script passes on every native decode)
-- **6/11 faulty files pass**; 4 fail as ffmpeg does, and file 11 fails where ffmpeg recovers (see above)
+- **6/11 faulty files pass**; the other 5 are rejected, as ffmpeg rejects them (no test fails)
 
 ## Ogg FLAC Test File Generation
 
@@ -257,7 +261,7 @@ The `flac` CLI (reference encoder v1.5.0) cannot convert 3 of the 64 subset test
 
 Edit `test_flac_decoder.py` to:
 
-- Test specific file categories: Modify `TEST_CATEGORIES` list
+- Test specific file categories: pass `--categories` (for example `subset,uncommon`), or change the `TEST_CATEGORIES` default
 - Change timeout for slow systems: Adjust `timeout=` parameter in `run_command()`
 - Test against different reference decoder: Replace ffmpeg commands
 - Add custom validation logic

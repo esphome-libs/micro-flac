@@ -680,22 +680,32 @@ def test_category(category, flac_files=None):
 
     return results
 
-def test_streaming(chunk_sizes=None):
-    """Test streaming decode with various chunk sizes on subset, format-change and headerless
-    files"""
+def test_streaming(categories, chunk_sizes=None):
+    """Test streaming decode with various chunk sizes on the selected categories' files.
+    Faulty files have no valid decode to stream, so they are left out."""
     if chunk_sizes is None:
         chunk_sizes = DEFAULT_CHUNK_SIZES
 
-    # Subset files, plus uncommon files whose format changes mid-stream (the decoder holds
-    # a frame across calls at each change, which chunked input must not disturb) and files
-    # with no STREAMINFO (whose first frame is found and held the same way)
-    flac_files = [(f, "subset", False) for f in sorted((TEST_FILES_DIR / "subset").glob("*.flac"))]
-    change_files, headerless = format_change_files(), headerless_files()
-    flac_files += [(f, "uncommon", True) for f in change_files]
-    flac_files += [(f, "uncommon", False) for f in headerless]
+    # A format-change file is compared segment by segment (the decoder holds a frame across
+    # calls at each change, which chunked input must not disturb)
+    streamed = [category for category in categories if category != "faulty"]
+    if not streamed:
+        print("\n  Nothing to stream: only faulty files are selected")
+        return [], True
+    flac_files = []
+    all_passed = True
+    for category in streamed:
+        changes = set()
+        if category == "uncommon":
+            changes = set(format_change_files())
+            all_passed = bool(changes)
+        flac_files += [(f, category, f in changes)
+                       for f in sorted((TEST_FILES_DIR / category).glob("*.flac"))]
+    if not flac_files:
+        print(f"\n  FAIL - no files in {', '.join(streamed)}")
+        return [], False
 
     streaming_results = []
-    all_passed = bool(change_files) and bool(headerless)
 
     for chunk_size in chunk_sizes:
         print(f"\n  Streaming test with chunk_size={chunk_size} ({len(flac_files)} files)...")
@@ -766,29 +776,13 @@ def read_output_files(stdout, output):
 
 def format_change_files():
     """The uncommon files whose format changes mid-stream (native FLAC). Prints a failure
-    when there are none: every caller then fails, as the files are part of every run."""
+    when there are none: the uncommon category always has them, so every caller then fails."""
     work_dir = RESULTS_DIR / "uncommon" / "segments"
     files = [f for f in sorted((TEST_FILES_DIR / "uncommon").glob("*.flac"))
              if len(split_at_format_changes(f, work_dir)) > 1]
     if not files:
         print(f"\n  FAIL - no format-change files in {TEST_FILES_DIR / 'uncommon'}")
     return files
-
-
-def headerless_files():
-    """The uncommon files with no "fLaC" marker or STREAMINFO (native FLAC). Prints a failure
-    when there are none: every caller then fails, as the files are part of every run."""
-    files = [f for f in sorted((TEST_FILES_DIR / "uncommon").glob("*.flac")) if is_headerless(f)]
-    if not files:
-        print(f"\n  FAIL - no headerless files in {TEST_FILES_DIR / 'uncommon'}")
-    return files
-
-
-def always_run_files():
-    """The uncommon files every native run covers, whatever the categories: the format-change
-    and headerless files. Returns (files, passed), passed False when either kind is missing."""
-    change_files, headerless = format_change_files(), headerless_files()
-    return sorted(change_files + headerless), bool(change_files) and bool(headerless)
 
 
 def format_change_ogg_files():
@@ -1258,10 +1252,6 @@ def test_ogg_flac(category="subset", run_normal=True, run_streaming=True, chunk_
     if chunk_sizes is None:
         chunk_sizes = DEFAULT_CHUNK_SIZES
 
-    print("\n" + "=" * 40)
-    print("OGG FLAC TESTS")
-    print("=" * 40)
-
     # Generate Ogg FLAC files
     print("\nGenerating Ogg FLAC test files...")
     ogg_files, gen_failed = generate_ogg_flac_files(category)
@@ -1298,9 +1288,6 @@ def test_ogg_flac(category="subset", run_normal=True, run_streaming=True, chunk_
                 print(f" ? - {msg}")
 
         print(f"  Normal Ogg decode: {normal_passed} passed, {normal_failed} failed")
-
-    if not test_ogg_format_changes(chunk_sizes if run_streaming else []):
-        all_passed = False
 
     if not run_streaming:
         return all_passed
@@ -1538,12 +1525,6 @@ def main():
             for category in categories:
                 results = test_category(category)
                 all_results.extend(results)
-            normal_passed = True
-            if "uncommon" not in categories:
-                # The format-change and headerless files run in every mode, whatever the
-                # categories
-                extra_files, normal_passed = always_run_files()
-                all_results.extend(test_category("uncommon", extra_files))
 
             # Generate report
             print("\nGenerating report...")
@@ -1569,7 +1550,7 @@ def main():
             print(f"Full report saved to: {report_file}")
             print(f"JSON report saved to: {json_file}")
 
-            if stats['failed'] > 0 or not normal_passed:
+            if stats['failed'] > 0:
                 any_failed = True
 
         if run_streaming:
@@ -1577,7 +1558,7 @@ def main():
             print("\n" + "=" * 40)
             print("STREAMING TESTS")
             print("=" * 40)
-            streaming_results, streaming_all_passed = test_streaming(chunk_sizes)
+            streaming_results, streaming_all_passed = test_streaming(categories, chunk_sizes)
 
             if not streaming_all_passed:
                 any_failed = True
@@ -1593,10 +1574,6 @@ def main():
         bit32_passed = True
         for category in categories:
             if not test_32bit_output(category):
-                bit32_passed = False
-        if "uncommon" not in categories:
-            extra_files, extra_passed = always_run_files()
-            if not extra_passed or not test_32bit_output("uncommon", extra_files):
                 bit32_passed = False
         if not bit32_passed:
             any_failed = True
@@ -1616,24 +1593,26 @@ def main():
             if not test_partial_output(flac_files, RESULTS_DIR / "partial" / category,
                                        f"Native FLAC {category}", output_frames_list):
                 partial_passed = False
-        if "uncommon" not in categories:
-            # The format-change and headerless files hold a frame across calls (at each change,
-            # and the first frame), which a small output buffer must drain like any other
-            # pending output
-            extra_files, extra_passed = always_run_files()
-            if not extra_passed or not test_partial_output(
-                    [str(f) for f in extra_files], RESULTS_DIR / "partial" / "uncommon",
-                    "Native FLAC format-change + headerless", output_frames_list):
-                partial_passed = False
         if not partial_passed:
             any_failed = True
             print("\nPartial output tests: SOME FAILURES")
         else:
             print("\nPartial output tests: ALL PASSED")
 
-    if run_ogg and (run_normal or run_streaming):
-        # Run Ogg FLAC tests (respects mode filter)
-        ogg_all_passed = test_ogg_flac(run_normal=run_normal, run_streaming=run_streaming, chunk_sizes=chunk_sizes)
+    if run_ogg and (run_normal or run_streaming) and ("subset" in categories
+                                                       or "uncommon" in categories):
+        # Ogg versions of the subset files, and of the uncommon files whose format changes
+        # (respects the mode filter)
+        print("\n" + "=" * 40)
+        print("OGG FLAC TESTS")
+        print("=" * 40)
+        ogg_all_passed = True
+        if "subset" in categories:
+            ogg_all_passed = test_ogg_flac(run_normal=run_normal, run_streaming=run_streaming,
+                                           chunk_sizes=chunk_sizes)
+        if "uncommon" in categories and not test_ogg_format_changes(
+                chunk_sizes if run_streaming else []):
+            ogg_all_passed = False
 
         if not ogg_all_passed:
             any_failed = True
@@ -1641,16 +1620,19 @@ def main():
         else:
             print("\nOgg FLAC tests: ALL PASSED")
 
-    if run_ogg and run_partial:
-        ogg_files, gen_failed = generate_ogg_flac_files("subset")
-        for name in gen_failed:
-            print(f"    SKIP - Could not convert: {name}")
-        ogg_inputs = [ogg for _, ogg in ogg_files]
-        change_pairs, change_passed = format_change_ogg_files()
-        ogg_inputs += [str(ogg) for _, ogg in change_pairs]
+    if run_ogg and run_partial and ("subset" in categories or "uncommon" in categories):
+        ogg_inputs = []
+        change_passed = True
+        if "subset" in categories:
+            ogg_files, gen_failed = generate_ogg_flac_files("subset")
+            for name in gen_failed:
+                print(f"    SKIP - Could not convert: {name}")
+            ogg_inputs += [ogg for _, ogg in ogg_files]
+        if "uncommon" in categories:
+            change_pairs, change_passed = format_change_ogg_files()
+            ogg_inputs += [str(ogg) for _, ogg in change_pairs]
         if not test_partial_output(ogg_inputs, RESULTS_DIR / "partial" / "ogg",
-                                   "Ogg FLAC subset + format-change",
-                                   output_frames_list) or not change_passed:
+                                   "Ogg FLAC", output_frames_list) or not change_passed:
             any_failed = True
             print("\nOgg FLAC partial output tests: SOME FAILURES")
         else:
