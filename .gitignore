@@ -64,6 +64,8 @@ log/
 *.wav
 *.pcm
 *.flac
+# The benchmark clips, embedded in the ESP32 apps
+!examples/decode_benchmark/main/clip_*.flac
 test_output/
 test_results/
 

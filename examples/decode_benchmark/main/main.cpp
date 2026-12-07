@@ -25,10 +25,6 @@
 
 #include "esp_timer.h"
 #include "micro_flac/flac_decoder.h"
-#include "test_audio_flac.h"
-#ifdef BENCHMARK_INCLUDE_24BIT
-#include "test_audio_flac_24bit.h"
-#endif
 
 #include <algorithm>
 #include <cmath>
@@ -38,6 +34,20 @@
 #include <cstring>
 
 using namespace micro_flac;
+
+// The FLAC clips, linked into flash by EMBED_FILES in main/CMakeLists.txt
+extern const uint8_t clip_16bit_start[] asm("_binary_clip_16bit_flac_start");
+extern const uint8_t clip_16bit_end[] asm("_binary_clip_16bit_flac_end");
+#ifdef BENCHMARK_INCLUDE_24BIT
+extern const uint8_t clip_24bit_start[] asm("_binary_clip_24bit_flac_start");
+extern const uint8_t clip_24bit_end[] asm("_binary_clip_24bit_flac_end");
+#endif
+
+// The clip's size from its start and end symbols. They are separate objects to the compiler, so
+// subtracting the pointers would be undefined; the addresses' difference is not.
+static size_t clip_size(const uint8_t* start, const uint8_t* end) {
+    return reinterpret_cast<uintptr_t>(end) - reinterpret_cast<uintptr_t>(start);
+}
 
 // Statistics tracking
 struct BenchmarkStats {
@@ -313,12 +323,12 @@ extern "C" void app_main(void) {
     printf("   FLAC Decode Benchmark for ESP32\n");
     printf("========================================\n");
 
-    run_benchmark_suite("16-bit / 48 kHz", test_audio_flac_data, test_audio_flac_data_len);
+    run_benchmark_suite("16-bit / 48 kHz", clip_16bit_start,
+                        clip_size(clip_16bit_start, clip_16bit_end));
 #ifdef BENCHMARK_INCLUDE_24BIT
-    run_benchmark_suite("24-bit / 48 kHz", test_audio_flac_24bit_data,
-                        test_audio_flac_24bit_data_len);
-    run_benchmark_suite("24-bit / 48 kHz (32-bit output)", test_audio_flac_24bit_data,
-                        test_audio_flac_24bit_data_len, true);
+    const size_t clip_24bit_size = clip_size(clip_24bit_start, clip_24bit_end);
+    run_benchmark_suite("24-bit / 48 kHz", clip_24bit_start, clip_24bit_size);
+    run_benchmark_suite("24-bit / 48 kHz (32-bit output)", clip_24bit_start, clip_24bit_size, true);
 #endif
     printf("Benchmark complete.\n");
 }
