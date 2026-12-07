@@ -18,7 +18,7 @@ Measures FLAC encoding performance on ESP32-S3 and ESP32-P4. Decodes the embedde
 
 ## Test Signal
 
-The benchmark reuses `test_audio_flac.h` from the `decode_benchmark` example (a 16-bit/48 kHz clip of public domain music; see that example's README for how to regenerate it) through `INCLUDE_DIRS` in `main/CMakeLists.txt`. At startup it decodes the clip with `FLACDecoder` into an interleaved PCM buffer, which every encode pass then reads.
+The benchmark reuses the `decode_benchmark` example's 16-bit/48 kHz clip of public domain music (see that example's README for how to regenerate it): `main/CMakeLists.txt` embeds its `clip_16bit.flac` with `EMBED_FILES`. At startup it decodes the clip with `FLACDecoder` into an interleaved PCM buffer, which every encode pass then reads.
 
 ## Building and Running
 
@@ -171,7 +171,7 @@ The decoded test signal (30 seconds of 48 kHz stereo 16-bit PCM, about 5.5 MB) i
 ```text
 encode_benchmark/
 ├── main/
-│   ├── CMakeLists.txt         # ESP-IDF component file (also pulls in decode_benchmark/main for test_audio_flac.h)
+│   ├── CMakeLists.txt         # ESP-IDF component file (also embeds decode_benchmark's clip_16bit.flac)
 │   └── main.cpp                # Benchmark code (test clip decode + encode timing)
 ├── CMakeLists.txt              # ESP-IDF project file
 ├── partitions_4mb.csv          # Partition table with a ~4 MB app partition
@@ -186,7 +186,7 @@ encode_benchmark/
 
 ### "failed to allocate ... byte PCM buffer" / "ERROR: failed to decode embedded test audio"
 
-- The board has neither enough PSRAM nor enough internal RAM free for the decoded clip; regenerate `decode_benchmark/main/test_audio_flac.h` with a shorter clip (see that example's README)
+- The board has neither enough PSRAM nor enough internal RAM free for the decoded clip; replace `decode_benchmark/main/clip_16bit.flac` with a shorter clip (see that example's README)
 
 ### Very slow performance
 

@@ -12,7 +12,7 @@ Measures FLAC decoding performance on ESP32 devices. Runs multiple test cases wi
 
 ## Audio Source Preparation
 
-The benchmark requires FLAC audio data embedded in a C header file. A placeholder file is included, but you need to generate the real one with actual audio.
+The benchmark links its FLAC clips, `main/clip_16bit.flac` and `main/clip_24bit.flac`, into flash with ESP-IDF's `EMBED_FILES` (see `main/CMakeLists.txt`). The repository includes both; replace them to benchmark other audio.
 
 ### Recommended Source
 
@@ -30,7 +30,7 @@ Use public domain music from [Musopen on Archive.org](https://archive.org/detail
    16-bit/48 kHz:
 
    ```bash
-   ffmpeg -i input.flac -ss 60 -t 30 -c:a flac -ar 48000 -sample_fmt s16 clip.flac
+   ffmpeg -i input.flac -ss 60 -t 30 -c:a flac -ar 48000 -sample_fmt s16 clip_16bit.flac
    ```
 
    24-bit/48 kHz:
@@ -45,12 +45,7 @@ Use public domain music from [Musopen on Archive.org](https://archive.org/detail
    - `-ar 48000`: Sample rate 48 kHz
    - `-sample_fmt s16`: 16-bit samples (`s32` for 24-bit)
 
-3. **Generate the C header files**:
-
-   ```bash
-   python convert_flac.py -i clip.flac -o main/test_audio_flac.h -v test_audio_flac_data
-   python convert_flac.py -i clip_24bit.flac -o main/test_audio_flac_24bit.h -v test_audio_flac_24bit_data
-   ```
+   Write them to `main/clip_16bit.flac` and `main/clip_24bit.flac`, replacing the clips in the repository.
 
 ## Building and Running
 
@@ -204,10 +199,9 @@ decode_benchmark/
 ├── main/
 │   ├── CMakeLists.txt         # ESP-IDF component file
 │   ├── main.cpp               # Benchmark code
-│   ├── test_audio_flac.h      # Generated 16-bit FLAC data header
-│   └── test_audio_flac_24bit.h # Generated 24-bit FLAC data header
+│   ├── clip_16bit.flac        # 16-bit FLAC clip, embedded in flash
+│   └── clip_24bit.flac        # 24-bit FLAC clip, embedded in flash (opt-in)
 ├── CMakeLists.txt             # ESP-IDF project file
-├── convert_flac.py            # FLAC to C header converter
 ├── partitions_4mb.csv         # Partition table with a ~4 MB app partition (ESP32)
 ├── partitions_16mb.csv        # Partition table with an ~8 MB app partition (ESP32-S3, ESP32-P4)
 ├── sdkconfig.defaults         # ESP-IDF settings

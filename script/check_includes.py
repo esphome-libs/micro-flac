@@ -69,8 +69,8 @@ EXCLUDE_SEGMENTS = {"build", ".pio", "managed_components", "cmake-build"}
 # test_lpc_asm calls Xtensa assembly routines whose declarations are gated on
 # XCHAL_* hardware macros -- unparseable without a real Xtensa toolchain.
 EXCLUDE_DIRS = ["examples/test_lpc_asm"]
-# Skip files matching any of these basename regexes (generated data headers).
-EXCLUDE_BASENAMES = [r"^test_audio_.*\.h$"]
+# Skip files matching any of these basename regexes.
+EXCLUDE_BASENAMES = []
 
 # Headers the engine must not report (suffix regexes for --ignore-headers).
 IGNORE_HEADERS = ["sdkconfig.h", "stdlib.h", "_abort.h", "_endian.h"]
@@ -79,9 +79,7 @@ IGNORE_HEADERS = ["sdkconfig.h", "stdlib.h", "_abort.h", "_endian.h"]
 # compile-db entry (headers, ESP-only sources, tests the build didn't compile)
 # get flags interpolated from the nearest entry, which may lack these roots.
 # Duplicates of roots already in an entry's flags are harmless.
-# encode_benchmark reuses decode_benchmark's test_audio_flac.h, as its
-# main/CMakeLists.txt does.
-EXTRA_INCLUDE_DIRS = ["src", "include", "examples/decode_benchmark/main"]
+EXTRA_INCLUDE_DIRS = ["src", "include"]
 
 # Extra compiler args appended to every invocation, e.g. ["-xc++", "-std=gnu++14"]
 # to force C++ when the compile db mixes C and C++ commands and flag

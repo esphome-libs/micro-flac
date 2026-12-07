@@ -33,7 +33,6 @@
 #include "micro_flac/flac_decoder.h"
 #include "micro_flac/flac_encoder.h"
 #include "micro_flac/pcm_format.h"
-#include "test_audio_flac.h"
 
 #include <cmath>
 #include <cstdint>
@@ -42,6 +41,10 @@
 #include <cstring>
 
 using namespace micro_flac;
+
+// decode_benchmark's 16-bit clip, linked into flash by EMBED_FILES in main/CMakeLists.txt
+extern const uint8_t clip_16bit_start[] asm("_binary_clip_16bit_flac_start");
+extern const uint8_t clip_16bit_end[] asm("_binary_clip_16bit_flac_end");
 
 namespace {
 
@@ -55,15 +58,18 @@ uint32_t g_sample_rate = 0;
 uint32_t g_num_channels = 0;
 
 // Decodes the embedded 16-bit FLAC test clip (shared with the
-// decode_benchmark example, via test_audio_flac.h) into an interleaved
+// decode_benchmark example) into an interleaved
 // int16 PCM buffer in PSRAM, so the encoder benchmark below exercises real
 // music instead of a synthetic signal. Returns nullptr on failure.
 int16_t* decode_test_audio(uint32_t& out_sample_rate, uint32_t& out_channels,
                            uint32_t& out_samples_per_channel) {
     FLACDecoder decoder;
 
-    const uint8_t* input_ptr = test_audio_flac_data;
-    size_t bytes_remaining = test_audio_flac_data_len;
+    const uint8_t* input_ptr = clip_16bit_start;
+    // The symbols are separate objects to the compiler, so subtracting the pointers would be
+    // undefined; the addresses' difference is not.
+    size_t bytes_remaining =
+        reinterpret_cast<uintptr_t>(clip_16bit_end) - reinterpret_cast<uintptr_t>(clip_16bit_start);
 
     // Scratch buffer sized for one decode() call's worth of PCM; the decoded
     // audio is copied out of it into `pcm` below.
