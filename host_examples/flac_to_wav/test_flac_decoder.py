@@ -414,7 +414,9 @@ def ffmpeg_reference(flac_file, category):
     if not ref.exists():
         ref.parent.mkdir(parents=True, exist_ok=True)
         codec = get_ffmpeg_codec_for_bit_depth(get_flac_bit_depth(flac_file))
-        run_command(f'ffmpeg -v error -i "{flac_file}" {codec} -f wav -y "{ref}"')
+        ok, _, _ = run_command(f'ffmpeg -v error -i "{flac_file}" {codec} -f wav -y "{ref}"')
+        if not ok:
+            ref.unlink(missing_ok=True)  # A partial file must not become the next run's reference
     return ref
 
 
@@ -567,6 +569,7 @@ def test_single_file(flac_file, category):
     result.ffmpeg_decode_status = "success" if success else "failed"
     if not success:
         result.ffmpeg_decode_error = (stderr + stdout).strip()
+        ffmpeg_output.unlink(missing_ok=True)  # Not a reference for ffmpeg_reference()
 
     # Determine test result based on MD5 verification (primary)
     if result.our_decode_status == "success":

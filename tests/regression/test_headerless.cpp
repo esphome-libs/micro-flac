@@ -46,6 +46,9 @@
 //  10. reset() keeps the sync search limit and clears the stream's state.
 //  11. With a limit, a "fLaC" stream behind other data (an ID3v2 tag) decodes from its first
 //      frame like a stream with no STREAMINFO; without one it is rejected.
+//  12. A search that passes the limit fails at the same byte at every chunk size.
+//  13. A 32-bit stereo stream with a 33-bit side channel decodes, including a longer block
+//      after the first, which grows the side channel's buffer.
 //
 // Exits 0 on success; prints each failure and exits 1 otherwise.
 
@@ -53,6 +56,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <utility>
 #include <vector>
 
 int synthetic::g_failures = 0;
@@ -195,6 +199,61 @@ void test_limit_within_detection_bytes(const RunConfig& cfg) {
         EXPECT(result == micro_flac::FLAC_DECODER_ERROR_INPUT_INVALID && pos <= 4,
                "limit %zu: result %d after %zu bytes (chunk %zu)", limit, static_cast<int>(result),
                pos, cfg.chunk_size);
+    }
+}
+
+// Feed `bytes` in `chunk_size` pieces until the search fails; returns the bytes consumed by
+// then (SIZE_MAX if it never failed with INPUT_INVALID)
+size_t input_invalid_position(const std::vector<uint8_t>& bytes, size_t limit, size_t chunk_size) {
+    FLACDecoder decoder;
+    decoder.set_sync_search_limit(limit);
+    size_t pos = 0;
+    FLACDecoderResult result = micro_flac::FLAC_DECODER_NEED_MORE_DATA;
+    while (pos < bytes.size() && result == micro_flac::FLAC_DECODER_NEED_MORE_DATA) {
+        const size_t len = std::min(chunk_size, bytes.size() - pos);
+        size_t consumed = 0;
+        size_t samples = 0;
+        result = decoder.decode(bytes.data() + pos, len, static_cast<uint8_t*>(nullptr), 0,
+                                consumed, samples);
+        pos += consumed;
+    }
+    return result == micro_flac::FLAC_DECODER_ERROR_INPUT_INVALID ? pos : SIZE_MAX;
+}
+
+// The search fails at the same byte however the input is chunked: a header that fails its
+// CRC-8, prefixes full of partial sync codes at limits around their length, and a candidate
+// that runs to its size cap
+void test_error_position_independent_of_chunking() {
+    std::vector<std::pair<std::vector<uint8_t>, size_t>> cases;
+    std::vector<uint8_t> bad_header = {0xFF, 0xF8, 0x19, 0x08};
+    bad_header.resize(bad_header.size() + 17, 0x00);
+    cases.emplace_back(bad_header, 0);
+
+    std::vector<uint8_t> syncs = {0xFF, 0x00, 0xFF, 0xFF, 0xF8, 0x12, 0x34, 0xFF, 0xF9, 0xFF,
+                                  0xF8, 0xFF, 0xFF, 0xFF, 0xF8, 0xC9, 0x08, 0x00, 0x00};
+    syncs.resize(syncs.size() + 300, 0x00);
+    for (size_t limit = 0; limit <= 40; ++limit) {
+        cases.emplace_back(syncs, limit);
+    }
+
+    std::vector<uint8_t> endless = junk(3);
+    const std::vector<uint8_t> frame = make_frame(0, MONO_16_44K, 0, BLOCK_SIZE);
+    endless.insert(endless.end(), frame.begin(), frame.begin() + 6);
+    endless.push_back(0x10);  // FIXED order 0, then an endless unary run
+    endless.resize(endless.size() + 5000, 0x00);
+    cases.emplace_back(endless, 3);
+
+    for (const auto& test_case : cases) {
+        const size_t whole = input_invalid_position(test_case.first, test_case.second, SIZE_MAX);
+        EXPECT(whole != SIZE_MAX, "limit %zu: the search must fail", test_case.second);
+        for (size_t chunk_size : {size_t{1}, size_t{2}, size_t{3}, size_t{7}, size_t{64}}) {
+            const size_t chunked =
+                input_invalid_position(test_case.first, test_case.second, chunk_size);
+            EXPECT(chunked == whole,
+                   "limit %zu: failed after %zu bytes in %zu-byte chunks, %zu "
+                   "whole",
+                   test_case.second, chunked, chunk_size, whole);
+        }
     }
 }
 
@@ -404,6 +463,92 @@ void test_block_size_checked(const RunConfig& cfg) {
     expect_frames(skipped, after, all_frames(after), cfg);
 }
 
+// MSB-first bit packing, for frames whose fields aren't byte-aligned
+class BitWriter {
+public:
+    explicit BitWriter(std::vector<uint8_t>& out) : out_(out) {}
+    void put(uint64_t value, uint32_t bits) {
+        for (uint32_t i = bits; i-- > 0;) {
+            pending_ = (pending_ << 1) | static_cast<uint32_t>((value >> i) & 1);
+            if (++pending_bits_ == 8) {
+                out_.push_back(static_cast<uint8_t>(pending_));
+                pending_ = 0;
+                pending_bits_ = 0;
+            }
+        }
+    }
+    void align() {
+        while (pending_bits_ != 0) {
+            put(0, 1);
+        }
+    }
+
+private:
+    std::vector<uint8_t>& out_;
+    uint32_t pending_ = 0;
+    uint32_t pending_bits_ = 0;
+};
+
+// A 32-bit stereo frame coded left/side: constant subframes, the side channel 33 bits wide
+std::vector<uint8_t> make_left_side_frame(size_t index, uint32_t block_size, int32_t left,
+                                          int32_t right) {
+    std::vector<uint8_t> frame = {
+        0xFF, 0xF8,
+        static_cast<uint8_t>((block_size_code(block_size) << 4) | sample_rate_code(44100)),
+        static_cast<uint8_t>((8 << 4) | (7 << 1)),  // LEFT_SIDE, 32-bit
+        static_cast<uint8_t>(index)};
+    frame.push_back(calculate_crc8(frame.data(), frame.size()));
+    const int64_t side = static_cast<int64_t>(left) - right;
+    BitWriter bits(frame);
+    bits.put(0x00, 8);  // Constant subframe, no wasted bits
+    bits.put(static_cast<uint32_t>(left), 32);
+    bits.put(0x00, 8);
+    bits.put(static_cast<uint64_t>(side) & ((uint64_t{1} << 33) - 1), 33);
+    bits.align();
+    append_be(frame, update_crc16(0, frame.data(), frame.size()), 2);
+    return frame;
+}
+
+// A headerless 32-bit left/side stream, its second block longer than the first: the 33-bit
+// side channel's buffer is sized from the frame's block, then grows with it
+void test_32bit_side_channel(const RunConfig& cfg) {
+    const Format stereo_32{44100, 2, 32};
+    const std::vector<uint32_t> block_sizes = {BLOCK_SIZE, 576, BLOCK_SIZE};
+    // Left and right far apart, so the side (left - right) needs all 33 bits
+    const std::vector<std::pair<int32_t, int32_t>> values = {
+        {INT32_MAX - 7, INT32_MIN + 3}, {INT32_MIN + 11, INT32_MAX - 5}, {123456789, -987654321}};
+    SyntheticStream stream;
+    for (size_t i = 0; i < block_sizes.size(); ++i) {
+        const std::vector<uint8_t> frame =
+            make_left_side_frame(i, block_sizes[i], values[i].first, values[i].second);
+        stream.bytes.insert(stream.bytes.end(), frame.begin(), frame.end());
+        stream.formats.push_back(stereo_32);
+        stream.block_sizes.push_back(block_sizes[i]);
+        stream.frame_ends.push_back(stream.bytes.size());
+    }
+
+    FLACDecoder decoder;
+    DecodeRun run = run_decoder(decoder, stream, cfg);
+    expect_first_frame_adopted(run, stream, cfg);
+    EXPECT(run.errors.empty(), "unexpected error %d (chunk %zu, frames %u)",
+           static_cast<int>(first_error(run)), cfg.chunk_size, cfg.output_frames);
+    EXPECT(decoder.get_stream_info().max_block_size() == 576,
+           "max_block_size() must grow to 576, got %u", decoder.get_stream_info().max_block_size());
+    EXPECT(run.frames.size() == values.size(), "decoded %zu/%zu frames (chunk %zu, frames %u)",
+           run.frames.size(), values.size(), cfg.chunk_size, cfg.output_frames);
+    for (size_t i = 0; i < run.frames.size() && i < values.size(); ++i) {
+        const std::vector<std::vector<int32_t>>& channels = run.frames[i].channels;
+        const int32_t expected[2] = {values[i].first, values[i].second};
+        for (size_t ch = 0; ch < 2 && ch < channels.size(); ++ch) {
+            const bool all_match = channels[ch].size() == block_sizes[i] &&
+                                   std::all_of(channels[ch].begin(), channels[ch].end(),
+                                               [&](int32_t v) { return v == expected[ch]; });
+            EXPECT(all_match, "frame %zu ch %zu: not all %d (chunk %zu, frames %u, 32bit %d)", i,
+                   ch, expected[ch], cfg.chunk_size, cfg.output_frames, cfg.output_32bit);
+        }
+    }
+}
+
 // A format change in a stream with no STREAMINFO is reported as in any other
 void test_format_change(const RunConfig& cfg) {
     SyntheticStream stream =
@@ -497,10 +642,12 @@ int main() {
                 test_block_size_checked(cfg);
                 test_format_change(cfg);
                 test_flac_behind_tag(cfg);
+                test_32bit_side_channel(cfg);
             }
         }
     }
     test_reset();
+    test_error_position_independent_of_chunking();
 
     if (synthetic::g_failures == 0) {
         std::printf("All headerless-stream regression tests passed\n");

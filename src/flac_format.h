@@ -122,10 +122,6 @@ static constexpr uint32_t FRAME_NUMBER_MAX = (1UL << 31) - 1;
 /// codes, a 1-byte coded number, and the CRC-8
 static constexpr uint8_t FRAME_HEADER_MIN_LENGTH = 6;
 
-/// @brief Longest frame header: a 7-byte coded number, 16-bit block size and sample rate
-/// extra fields, and the CRC-8
-static constexpr uint8_t FRAME_HEADER_MAX_LENGTH = 16;
-
 // ============================================================================
 // Subframes (RFC 9639 Section 9.2)
 // ============================================================================

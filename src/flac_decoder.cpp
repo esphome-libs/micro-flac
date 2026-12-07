@@ -489,26 +489,21 @@ FLAC_COLD_SECTION FLACDecoderResult FLACDecoder::find_first_frame(const uint8_t*
         this->detect_buffer_fed_ = true;
         size_t detect_consumed = 0;
         this->scan_frame_header(this->detect_buffer_, this->detect_buffer_len_, detect_consumed);
-        this->search_consumed_ = detect_consumed;
+        // All of them were taken from the input; a scan that stopped early passed the limit
+        this->search_consumed_ = this->detect_buffer_len_;
     }
 
     for (;;) {
         if (this->frame_.stage == FrameDecodeStage::IDLE) {
-            // Scan no further than the limit allows: the bytes still allowed to be skipped,
-            // plus a full header buffer, which may yet hold the first frame's header. Scanning
-            // that much without finding one passes the limit.
-            const size_t skipped = this->search_consumed_ - this->frame_.header_buffer_len;
-            if (skipped > this->sync_search_limit_) {
-                // The detection bytes alone can pass it (no candidate in them, limit < 4)
+            if (this->search_consumed_ - this->frame_.header_buffer_len >
+                this->sync_search_limit_) {
+                // The detection bytes alone passed it (no candidate in them, limit < 4)
                 return this->fail_search();
             }
-            const size_t allowed = this->sync_search_limit_ - skipped;
-            const size_t scan_len = std::min(input_len - bytes_consumed,
-                                             allowed > SIZE_MAX - FRAME_HEADER_MAX_LENGTH - 1
-                                                 ? SIZE_MAX
-                                                 : allowed + FRAME_HEADER_MAX_LENGTH + 1);
+            // The scan stops as soon as the bytes it skips pass the limit
             size_t scanned = 0;
-            const bool found = this->scan_frame_header(input + bytes_consumed, scan_len, scanned);
+            const bool found = this->scan_frame_header(input + bytes_consumed,
+                                                       input_len - bytes_consumed, scanned);
             bytes_consumed += scanned;
             this->search_consumed_ += scanned;
             // Bytes still in the header buffer may yet start the first frame
@@ -588,6 +583,10 @@ FLAC_COLD_SECTION bool FLACDecoder::scan_frame_header(const uint8_t* buffer, siz
                                                       size_t& consumed) {
     uint8_t* header = this->frame_.header_buffer;
     uint8_t& len = this->frame_.header_buffer_len;
+    // Bytes the search consumed before this buffer. Skipped so far: base + pos - len, the
+    // buffered bytes not yet skipped. The caller checked it starts within the limit.
+    const size_t base = this->search_consumed_;
+    const size_t limit = this->sync_search_limit_;
     size_t pos = 0;
 
     for (;;) {
@@ -622,6 +621,10 @@ FLAC_COLD_SECTION bool FLACDecoder::scan_frame_header(const uint8_t* buffer, siz
             // Drop the first byte; a header may start at any later one
             len--;
             std::memmove(header, header + 1, len);
+            if (base + pos - len > limit) {
+                consumed = pos;  // Passed the limit: stop here, whatever the input chunking
+                return false;
+            }
             continue;
         }
         if (pos == buffer_length) {
@@ -629,10 +632,14 @@ FLAC_COLD_SECTION bool FLACDecoder::scan_frame_header(const uint8_t* buffer, siz
             return false;
         }
         if (len == 0) {
-            // Nothing buffered: skip straight to the next possible sync byte
-            const void* sync = std::memchr(buffer + pos, 0xFF, buffer_length - pos);
+            // Nothing buffered: skip straight to the next possible sync byte, looking no
+            // further than one byte past the limit
+            const size_t allowed = limit - (base + pos);
+            const size_t span =
+                (allowed >= buffer_length - pos) ? buffer_length - pos : allowed + 1;
+            const void* sync = std::memchr(buffer + pos, 0xFF, span);
             if (sync == nullptr) {
-                consumed = buffer_length;
+                consumed = pos + span;  // The end of the buffer, or one byte past the limit
                 return false;
             }
             pos = static_cast<size_t>(static_cast<const uint8_t*>(sync) - buffer);
