@@ -65,9 +65,15 @@ idf.py -B build/esp32s3 -p /dev/ttyUSB0 flash monitor
 idf.py -B build/esp32s3_24bit -DSDKCONFIG=build/esp32s3_24bit/sdkconfig \
     -DBENCHMARK_INCLUDE_24BIT=ON set-target esp32s3 build
 idf.py -B build/esp32s3_24bit -p /dev/ttyUSB0 flash monitor
+
+# ESP32-P4 before chip revision 3.0 (v0.x/v1.x, such as the early eval boards)
+idf.py -B build/esp32p4_rev1 -DSDKCONFIG=build/esp32p4_rev1/sdkconfig \
+    -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.esp32p4_rev1" set-target esp32p4 build
 ```
 
 ESP-IDF adds the target's `sdkconfig.defaults.<target>` on its own. Each build keeps its `sdkconfig` in its build directory, so targets build side by side; after the first build, `-B` alone finds the right one.
+
+ESP-IDF builds ESP32-P4 images for chip revision 3.0 or later by default, at 400 MHz, and supports older revisions only in separate images: the default build refuses to flash on an older chip ("requires chip revision in range [v3.1 - v3.99]"), and a `_rev1` build refuses to boot on a 3.x one. `idf.py --port <port> chip-id` reports the revision. The `_rev1` build layers `sdkconfig.defaults.esp32p4_rev1` (revisions 1.0-1.99, 360 MHz) on the usual files; ESP-IDF still adds `sdkconfig.defaults.esp32p4` on its own.
 
 ## Expected Output
 
@@ -147,8 +153,8 @@ RTF = decode_time / audio_duration
 | ESP32 | 240 MHz | 16-bit | Internal | 0.038-0.043 | 23-26x |
 | ESP32-S3 | 240 MHz | 16-bit | PSRAM | 0.030-0.034 | 29-34x |
 | ESP32-S3 | 240 MHz | 24-bit | PSRAM | 0.043-0.054 | 19-23x |
-| ESP32-P4 | 360 MHz | 16-bit | PSRAM | 0.037-0.041 | 25-27x |
-| ESP32-P4 | 360 MHz | 24-bit | PSRAM | 0.050-0.058 | 17-20x |
+| ESP32-P4 (rev < 3.0) | 360 MHz | 16-bit | PSRAM | 0.037-0.041 | 25-27x |
+| ESP32-P4 (rev < 3.0) | 360 MHz | 24-bit | PSRAM | 0.050-0.058 | 17-20x |
 
 On the original ESP32, PSRAM access is much slower than internal SRAM, so placing the working buffer in internal memory (`CONFIG_MICRO_FLAC_PREFER_INTERNAL=y`) is roughly 2x faster. The ESP32 rows run flash and PSRAM at 80 MHz; see [ESP32 flash and PSRAM clocks](#esp32-flash-and-psram-clocks). On the ESP32-S3, the same switch saves only ~2% (16-bit) to ~4% (24-bit), and on the ESP32-P4 it is below 1%. The S3/P4 numbers above are measured with the default PSRAM placement, and switching to internal SRAM yields essentially the same range.
 
@@ -206,6 +212,7 @@ decode_benchmark/
 ├── partitions_16mb.csv        # Partition table with an ~8 MB app partition (ESP32-S3, ESP32-P4)
 ├── sdkconfig.defaults         # ESP-IDF settings
 ├── sdkconfig.defaults.<target> # Per-target settings (flash size, clocks, PSRAM, partition table)
+├── sdkconfig.defaults.esp32p4_rev1 # ESP32-P4 chips before revision 3.0 (opt-in, see above)
 └── README.md                  # This file
 ```
 

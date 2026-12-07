@@ -344,7 +344,8 @@ jobs:
 
   # The ESP32 apps in examples/, built as their READMEs build them: one build directory per
   # target with its sdkconfig inside (ESP-IDF adds the target's sdkconfig.defaults.<target>).
-  # A build name ending in _24bit also compiles decode_benchmark's 24-bit clip.
+  # A build name containing _rev1 adds sdkconfig.defaults.esp32p4_rev1 (ESP32-P4 chips before
+  # revision 3.0); one containing _24bit also compiles decode_benchmark's 24-bit clip.
   esp-idf:
     name: ESP-IDF Build (${{ matrix.example }})
     runs-on: ubuntu-26.04
@@ -355,9 +356,9 @@ jobs:
       matrix:
         include:
           - example: decode_benchmark
-            builds: esp32 esp32s3 esp32s3_24bit
+            builds: esp32 esp32s3 esp32s3_24bit esp32p4 esp32p4_rev1
           - example: encode_benchmark
-            builds: esp32s3 esp32p4
+            builds: esp32s3 esp32p4 esp32p4_rev1
           - example: test_lpc_asm
             builds: esp32 esp32s3
     steps:
@@ -381,7 +382,8 @@ jobs:
           for b in $BUILDS; do
             echo "Building $b"
             extra=()
-            if [[ "$b" == *_24bit ]]; then extra=(-DBENCHMARK_INCLUDE_24BIT=ON); fi
+            if [[ "$b" == *_24bit* ]]; then extra+=(-DBENCHMARK_INCLUDE_24BIT=ON); fi
+            if [[ "$b" == *_rev1* ]]; then extra+=("-DSDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.defaults.esp32p4_rev1"); fi
             idf.py -B "build/$b" -DSDKCONFIG="build/$b/sdkconfig" "${extra[@]}" set-target "${b%%_*}" build
           done
 
