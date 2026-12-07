@@ -31,3 +31,8 @@ add_executable(test_lpc_overflow test_lpc_overflow.cpp)
 target_link_libraries(test_lpc_overflow PRIVATE micro_flac)
 target_include_directories(test_lpc_overflow PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../src)
 add_test(NAME lpc_overflow COMMAND test_lpc_overflow)
+
+add_executable(test_headerless test_headerless.cpp)
+target_link_libraries(test_headerless PRIVATE micro_flac)
+target_include_directories(test_headerless PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../src)
+add_test(NAME headerless COMMAND test_headerless)

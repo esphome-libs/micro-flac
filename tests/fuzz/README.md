@@ -20,7 +20,8 @@ seed stays intact.
   `int32_t*` output overload (left-justified) over the native byte-packed
   `uint8_t*` overload; bit 2 stores metadata blocks (else they are skipped); bit 3
   replays the whole stream a second time across a `reset()`; bits 4-5 set the
-  native output buffer's base alignment offset (0..3 bytes).
+  native output buffer's base alignment offset (0..3 bytes); bits 6-7 set the sync
+  search limit for a stream with no `fLaC` marker (0, 64 bytes, 4 KiB, or unlimited).
 - When bit 2 is set, seven more tail bytes follow, one per configurable block type
   (PADDING through PICTURE, plus the unknown-type bucket). Each maps to a size
   limit: 0 skips that type, 0xFF stores it regardless of size, and the rest pick a

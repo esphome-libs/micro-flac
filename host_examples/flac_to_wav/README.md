@@ -42,12 +42,14 @@ cmake --build build
 ## Usage
 
 ```bash
-./build/flac_to_wav [--streaming <chunk_size>] [--output-32bit] [--split-on-format-change] <input.flac|.ogg|.oga> <output.wav>
+./build/flac_to_wav [--streaming <chunk_size>] [--output-frames <n>] [--output-32bit] [--split-on-format-change] [--sync-search-limit <bytes>] <input.flac|.ogg|.oga> <output.wav>
 ```
 
 - `--streaming <chunk_size>`: feed the decoder this many bytes at a time (default 65536)
+- `--output-frames <n>`: decode into a buffer of `n` interleaved frames instead of a whole block, so a frame is output across several calls
 - `--output-32bit`: write 32-bit left-justified samples from the `int32_t*` `decode()` overload
 - `--split-on-format-change`: see [Mid-stream format changes](#mid-stream-format-changes)
+- `--sync-search-limit <bytes>`: for a stream with no `fLaC` header, skip up to this many bytes of other data before its first frame. Without it, such a stream must start with a frame
 
 ### Example
 

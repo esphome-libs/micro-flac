@@ -163,6 +163,9 @@ class FLACStreamInfo {
     /// @brief Adopt a format change: the rate, channel count and depth; the rest is unchanged
     void set_format(uint32_t rate, uint32_t channels, uint32_t depth);
 
+    /// @brief Set the minimum and maximum block sizes (a stream with no STREAMINFO block)
+    void set_block_sizes(uint32_t min_size, uint32_t max_size);
+
 public:
     uint32_t min_block_size() const {
         return (static_cast<uint32_t>(raw_[0]) << 8) | raw_[1];
@@ -223,13 +226,17 @@ public:
  * The decoder auto-detects the container format from the first 4 bytes:
  * - "fLaC" → native FLAC stream
  * - "OggS" → Ogg FLAC container
+ * - anything else → a native FLAC stream with no "fLaC" marker or metadata, which must
+ *   start with a frame unless set_sync_search_limit() allows skipping bytes before it
  *
  * @code
  * FLACDecoder decoder;
  * uint8_t* output = nullptr;
  * size_t output_size = 0;
  *
- * while (has_data) {
+ * // Keep calling while samples are pending, even once the input has run out (input_len 0):
+ * // the last frame, or the first one of a stream with no STREAMINFO, may still be waiting
+ * while (has_data || decoder.get_pending_samples() > 0) {
  *     size_t consumed = 0, samples = 0;
  *     auto result = decoder.decode(input, input_len, output, output_size, consumed, samples);
  *     input += consumed; input_len -= consumed;
@@ -277,6 +284,7 @@ public:
     /// User configuration is preserved across the reset:
     /// - CRC checking enable/disable (set via set_crc_check_enabled())
     /// - Per-type metadata size limits (set via set_max_metadata_size())
+    /// - The sync search limit (set via set_sync_search_limit())
     ///
     /// After this call the decoder is in the same state as a freshly constructed
     /// FLACDecoder, except that the preserved configuration above is retained.
@@ -340,6 +348,21 @@ public:
     ///       returns FLAC_DECODER_ERROR_MEMORY_ALLOCATION. A change at the first frame
     ///       (FLAC_DECODER_HEADER_READY, then FLAC_DECODER_STREAM_INFO_CHANGED before any
     ///       audio) means STREAMINFO's format was wrong.
+    ///
+    /// @note Streams with no STREAMINFO: a native stream that doesn't start with "fLaC" has
+    ///       no metadata, like a multicast stream picked up mid-way. The decoder decodes its
+    ///       first frame, skipping at most get_sync_search_limit() bytes before it (see there),
+    ///       and returns FLAC_DECODER_HEADER_READY once that frame passes its CRC-16, checked
+    ///       even with CRC checking off. Data that only starts like a frame header, such as an
+    ///       AAC ADTS frame, fails that check (a false match passes both CRCs about once in 16
+    ///       million candidates). get_stream_info() then reports the first frame's format, and
+    ///       its block size as min_block_size() and max_block_size(); total_samples_per_channel()
+    ///       and md5_signature() are 0 (unknown). max_block_size() grows when a longer frame
+    ///       decodes (up to 65535; with CRC checking off, its header must still pass its
+    ///       CRC-8), which a buffer sized at HEADER_READY takes across several calls. The first
+    ///       frame is pending output, as after FLAC_DECODER_STREAM_INFO_CHANGED: the next calls
+    ///       output it, consuming no input. Input that ends before HEADER_READY, with
+    ///       FLAC_DECODER_NEED_MORE_DATA, held no stream.
     ///
     /// @note Error recovery: After a negative error code during audio decoding (after
     ///       HEADER_READY), the decoder resets its internal frame state so that the next
@@ -468,6 +491,8 @@ public:
     ///
     /// When enabled, frame header CRC-8 and frame data CRC-16 values are validated.
     /// Disabling can improve performance but may allow corrupted data to go undetected.
+    /// A change takes effect from the next frame: a frame already being decoded keeps the
+    /// setting it started with, since its CRC-16 covers bytes already read.
     ///
     /// @param enabled true to enable CRC checks (default), false to disable
     void set_crc_check_enabled(bool enabled) {
@@ -481,6 +506,44 @@ public:
     // cppcheck-suppress unusedFunction
     bool is_crc_check_enabled() const {
         return this->enable_crc_check_;
+    }
+
+    /// @brief Set how many bytes may precede the first frame of a stream with no STREAMINFO
+    ///
+    /// A native stream that doesn't start with "fLaC" is decoded from its first frame (see
+    /// decode()). By default (0) it must start with that frame. A nonzero limit lets the
+    /// decoder skip up to that many bytes of other data before it, such as the rest of a
+    /// frame cut off when a multicast stream is picked up mid-way. The limit bounds the search:
+    /// once more bytes than that precede the next candidate frame header, decode() returns
+    /// FLAC_DECODER_ERROR_INPUT_INVALID, or FLAC_DECODER_ERROR_MEMORY_ALLOCATION if a
+    /// candidate's sample buffers couldn't be allocated. A candidate is decoded before it is
+    /// judged, and counts toward the limit if it fails, so the search reads at most the limit
+    /// plus one candidate. A candidate stops at the largest frame its header describes (its
+    /// samples stored uncompressed), so a first frame larger than that isn't recognized.
+    ///
+    /// The search can miss the first frame and start at a later one: when a failed
+    /// candidate's bytes cover the start of one or more frames, or when stray sync bytes (FF F8
+    /// or FF F9) lie within 9 bytes before the first frame.
+    ///
+    /// Streams that start with "fLaC" or "OggS" are unaffected, except that with a nonzero
+    /// limit, a "fLaC" stream behind other data (such as an ID3v2 tag) is decoded from its first
+    /// frame like a stream with no STREAMINFO: its metadata, total and MD5 are skipped, and its
+    /// frames that code their rate or depth as "see STREAMINFO" are rejected.
+    ///
+    /// @note Must be called before the first call to decode(); it is kept across reset().
+    ///
+    /// @param max_bytes Bytes that may be skipped before the first frame (0 = none)
+    void set_sync_search_limit(size_t max_bytes) {
+        this->sync_search_limit_ = max_bytes;
+    }
+
+    /// @brief Get the sync search limit (see set_sync_search_limit())
+    /// @return Bytes that may be skipped before the first frame of a stream with no STREAMINFO
+    // Public API accessor mirroring set_sync_search_limit(); the library itself never reads
+    // the limit back, but consumers and tests do.
+    // cppcheck-suppress unusedFunction
+    size_t get_sync_search_limit() const {
+        return this->sync_search_limit_;
     }
 
 private:
@@ -548,6 +611,10 @@ private:
         bool footer_pending{false};  // CRC-16 read is pending from previous call
         bool wide_side{false};       // 32-bit joint stereo: side channel uses int64_t path
         bool format_changed{false};  // Frame's rate/channels/depth differ from stream_info_
+        bool check_crc{false};       // Verify this frame's CRCs (forced while finding the first
+                                     // frame of a stream with no STREAMINFO)
+        bool longer_block{false};    // No STREAMINFO: the block exceeds max_block_size(), which
+                                     // grows once the frame has decoded
     };
 
     struct SubframeState {
@@ -605,6 +672,32 @@ private:
     FLACDecoderResult decode_native(const uint8_t* input, size_t input_len, uint8_t* output,
                                     size_t output_size, size_t& bytes_consumed,
                                     size_t& samples_decoded, bool output_32bit);
+
+    /// @brief Find and decode the first frame of a stream with no STREAMINFO
+    ///
+    /// Skips at most sync_search_limit_ bytes before a frame whose header and CRC-16 check
+    /// out, then adopts its format and leaves it pending. Returns
+    /// FLAC_DECODER_HEADER_READY, FLAC_DECODER_NEED_MORE_DATA, or a fatal error.
+    FLACDecoderResult find_first_frame(const uint8_t* input, size_t input_len, uint8_t* output,
+                                       size_t output_size, size_t& bytes_consumed,
+                                       bool output_32bit);
+
+    /// @brief Hand back the whole bytes the bit reader read past the current position
+    ///
+    /// Moves buffer_index_ back over them, so a candidate frame that fails mid-subframe ends
+    /// right after the byte where it failed, whatever the input chunking. A partly read
+    /// byte counts as consumed.
+    void unread_lookahead();
+
+    /// @brief Shift bytes into frame_.header_buffer until it holds a valid frame header
+    ///
+    /// Drops a byte from the front whenever the buffer can't start a valid header. Returns
+    /// true once it holds one (with its CRC-8 checked); `consumed` is set either way.
+    bool scan_frame_header(const uint8_t* buffer, size_t buffer_length, size_t& consumed);
+
+    /// @brief End the first-frame search with its fatal error: MEMORY_ALLOCATION if a
+    /// candidate didn't fit in memory, else INPUT_INVALID
+    FLACDecoderResult fail_search();
 
 #ifndef MICRO_FLAC_DISABLE_OGG
     /// @brief Ogg FLAC decode path
@@ -702,6 +795,9 @@ private:
     /// buffers (called by reset())
     void free_stream_buffers();
 
+    /// @brief Free the working sample buffers (block_samples_, side_subframe_)
+    void free_sample_buffers();
+
     /// @brief Transition to unrecoverable error state, latching the error code
     ///
     /// Drops any pending output: the error state returns the latched error before the
@@ -740,8 +836,8 @@ private:
     uint32_t curr_frame_bits_per_sample_{0};  // Bits per sample of current frame
     uint32_t curr_frame_sample_rate_{0};      // Sample rate of current frame
     uint32_t curr_frame_channels_{0};         // Channel count of current frame
-    // The STREAMINFO block's rate and depth, kept from the first format change on (0 before
-    // it): header fields coded as "see STREAMINFO" refer to these, not to stream_info_
+    // The STREAMINFO block's rate and depth, which header fields coded as "see STREAMINFO"
+    // refer to (stream_info_ changes with the format); 0 when the stream has no STREAMINFO
     uint32_t streaminfo_sample_rate_{0};
     uint32_t streaminfo_bits_per_sample_{0};
     uint32_t pending_output_offset_{0};  // Next frame of block_samples_ to output
@@ -761,6 +857,13 @@ private:
     // Decoder flags
     bool out_of_data_{false};      // Flag indicating end of input data reached
     bool enable_crc_check_{true};  // Flag to enable/disable CRC validation
+    bool headerless_{false};       // The stream has no "fLaC" marker and no STREAMINFO
+
+    // First-frame search for a stream with no STREAMINFO (see find_first_frame())
+    size_t sync_search_limit_{0};     // User configuration: bytes that may precede the first frame
+    size_t search_consumed_{0};       // Bytes consumed while searching, including detect_buffer_
+    size_t candidate_bytes_left_{0};  // Bytes the candidate frame may still consume
+    bool search_allocation_failed_{false};  // A candidate's sample buffers couldn't be allocated
 
     // Container detection state
     ContainerType container_type_{ContainerType::UNKNOWN};

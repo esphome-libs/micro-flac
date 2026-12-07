@@ -22,8 +22,9 @@
 //
 // A config byte read from the tail of the input leaves the front an intact FLAC
 // payload while selecting decode options: the output overload (native uint8_t* or
-// 32-bit int32_t*), CRC checking, metadata storage, reset()/replay, and output
-// alignment. run_decode_pass asserts the Tier 1 invariants on every decode().
+// 32-bit int32_t*), CRC checking, metadata storage, reset()/replay, output alignment,
+// and the sync search limit for a stream with no "fLaC" marker. run_decode_pass asserts
+// the Tier 1 invariants on every decode().
 //
 // Two build modes:
 //   1. libFuzzer:  -fsanitize=fuzzer,address,undefined exposes
@@ -307,12 +308,16 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     //              Clear skips metadata and reads no per-type bytes
     //   bit 3      replay the whole stream a second time across a reset()
     //   bits 4-5   native output-buffer base alignment offset (0..3 bytes)
+    //   bits 6-7   sync search limit for a stream with no "fLaC" marker: 0, 64 bytes,
+    //              4 KiB, or unlimited (the search then ends with the input)
     const uint8_t cfg = fdp.ConsumeIntegral<uint8_t>();
     const bool enable_crc = (cfg & 0x01) != 0;
     const bool output_32bit = (cfg & 0x02) != 0;
     const bool store_metadata = (cfg & 0x04) != 0;
     const bool replay = (cfg & 0x08) != 0;
     const uint8_t out_align = (cfg >> 4) & 0x03;
+    static constexpr size_t SYNC_SEARCH_LIMITS[4] = {0, 64, 4096, SIZE_MAX};
+    const size_t sync_search_limit = SYNC_SEARCH_LIMITS[(cfg >> 6) & 0x03];
 
     // Per-type metadata size limits, pulled from the tail only when bit 2 is set so
     // other inputs keep their payload bytes. One byte per configurable block type:
@@ -344,6 +349,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
 
     FLACDecoder decoder;
     decoder.set_crc_check_enabled(enable_crc);
+    decoder.set_sync_search_limit(sync_search_limit);
     if (store_metadata) {
         // Apply the per-type limits. Slot i targets block type i+1: PADDING(1)
         // through PICTURE(6), then any type >= 7 (the unknown bucket).

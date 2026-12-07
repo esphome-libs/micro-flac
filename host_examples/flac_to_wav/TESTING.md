@@ -117,6 +117,7 @@ Files with invalid data or corruption
 - Expected to fail gracefully if unable to decode
 - Some files may be accepted if the error is in metadata we don't validate
 - Files 03 and 04 state the wrong bit depth or channel count in STREAMINFO. The decoder reports the frames' format at the first frame and decodes them; both pass MD5 verification
+- File 11's metadata block length runs past the end of the file, so the decoder never reaches its frames and `flac_to_wav` fails ("The input ended before a FLAC stream was found"). ffmpeg recovers by skipping to the frames, so the script reports it as a failure
 
 ## Interpreting Test Results
 
@@ -218,11 +219,10 @@ sudo apt-get install flac
 
 As of the latest run, the decoder achieves:
 
-- **79/86 tests passing (92%)**
+- **81/86 tests passing (94%)**
 - **All 64 subset files pass** (100%) - all with MD5 verification
-- **9/11 uncommon files pass**, including the four with mid-stream format changes
-- Known limitations:
-  - Files without STREAMINFO metadata block (uncommon 10 and 11)
+- **All 11 uncommon files pass**, including the four with mid-stream format changes and the two with no STREAMINFO (10 starts at a frame; 11 needs `--sync-search-limit`, which the script passes on every native decode)
+- **6/11 faulty files pass**; 4 fail as ffmpeg does, and file 11 fails where ffmpeg recovers (see above)
 
 ## Ogg FLAC Test File Generation
 
