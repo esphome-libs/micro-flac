@@ -352,6 +352,7 @@ jobs:
     name: ESP-IDF Build (${{ matrix.example }}, ${{ matrix.build }})
     runs-on: ubuntu-26.04
     timeout-minutes: 30
+    # Keep the version in the ccache key below in step with this image.
     container: espressif/idf:v5.5.6
     strategy:
       fail-fast: false
@@ -367,6 +368,13 @@ jobs:
           - { example: encode_benchmark, build: esp32p4_rev1 }
           - { example: test_lpc_asm, build: esp32 }
           - { example: test_lpc_asm, build: esp32s3 }
+    env:
+      # Relative to the workspace, so the cache action and the build agree on it: inside a job
+      # container, github.workspace names the host's path rather than the container's.
+      CCACHE_REL_DIR: .ccache
+      # Keyed on the full build name: variants of one target (_24bit, _rev1) configure ESP-IDF
+      # differently, so they keep their own entries.
+      CCACHE_KEY_PREFIX: ccache-idf-v5.5.6-${{ matrix.example }}-${{ matrix.build }}-
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -377,18 +385,41 @@ jobs:
           git config --global --add safe.directory '*'
           git submodule update --init --depth 1 lib/micro-ogg-demuxer
 
+      # ESP-IDF compiles through ccache when it is on PATH, as it is in this image, but each job
+      # starts with an empty one. Almost every object is ESP-IDF's own and the same on every run.
+      # Only main saves (below), so every PR restores main's newest entry, as with the apt cache.
+      - name: Restore ccache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.CCACHE_REL_DIR }}
+          key: ${{ env.CCACHE_KEY_PREFIX }}${{ github.sha }}
+          restore-keys: ${{ env.CCACHE_KEY_PREFIX }}
+
       - name: Build ${{ matrix.example }} (${{ matrix.build }})
         shell: bash
         env:
           EXAMPLE: ${{ matrix.example }}
           BUILD: ${{ matrix.build }}
         run: |
+          export CCACHE_DIR="${PWD}/${CCACHE_REL_DIR}"
           . "$IDF_PATH/export.sh"
+          ccache --zero-stats > /dev/null
           cd "examples/$EXAMPLE"
           extra=()
           if [[ "$BUILD" == *_24bit* ]]; then extra+=(-DBENCHMARK_INCLUDE_24BIT=ON); fi
           if [[ "$BUILD" == *_rev1* ]]; then extra+=("-DSDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.defaults.esp32p4_rev1"); fi
           idf.py -B "build/$BUILD" -DSDKCONFIG="build/$BUILD/sdkconfig" "${extra[@]}" set-target "${BUILD%%_*}" build
+          ccache --show-stats
+          # ccache refreshes an entry's timestamp on every hit, so this drops what the build no
+          # longer uses, keeping the saved entry from growing with each ESP-IDF or source change.
+          ccache --evict-older-than 1d
+
+      - name: Save ccache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.CCACHE_REL_DIR }}
+          key: ${{ env.CCACHE_KEY_PREFIX }}${{ github.sha }}
 
   # Single aggregating status for branch protection: require only "CI success" instead of every job.
   # always() so it reports even when a job fails; skipped dependencies are treated as passing (only

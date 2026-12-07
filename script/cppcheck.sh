@@ -31,6 +31,12 @@ cd "$ROOT_DIR"
 #
 # examples/ compiles against ESP-IDF headers cppcheck can't see; that only
 # shallows the analysis of those files, it doesn't produce false positives.
+#
+# decode_benchmark/main/main.cpp is skipped: it includes the 15 MB embedded
+# FLAC clip (test_audio_flac.h, plus the 33 MB 24-bit one in another
+# configuration), which took ~2 of the run's ~2.5 minutes to tokenize. Every
+# API it calls also has a caller in host_examples/ or tests/, so
+# unusedFunction loses nothing.
 cppcheck \
     --enable=warning,style,unusedFunction \
     --std=c++14 \
@@ -56,6 +62,7 @@ cppcheck \
     -i examples/decode_benchmark/build \
     -i examples/encode_benchmark/build \
     -i examples/test_lpc_asm/build \
+    -i examples/decode_benchmark/main/main.cpp \
     -I include \
     -I src \
     -I lib/micro-ogg-demuxer/include \
