@@ -504,6 +504,10 @@ def test_single_file(flac_file, category):
     codec_arg = get_ffmpeg_codec_for_bit_depth(bit_depth)
     cmd = f'ffmpeg -i "{flac_file}" {codec_arg} -f wav -y "{ffmpeg_output}" 2>&1'
     success, stdout, stderr = run_command(cmd)
+    # ffmpeg exits 0 with an empty WAV when it finds no audio (faulty file 11): that's no decode
+    if success and extract_pcm_from_wav(ffmpeg_output) == b"":
+        success = False
+        stdout += "\nffmpeg decoded no audio"
     result.ffmpeg_decode_status = "success" if success else "failed"
     if not success:
         result.ffmpeg_decode_error = (stderr + stdout).strip()

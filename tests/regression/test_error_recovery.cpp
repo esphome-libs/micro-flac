@@ -31,6 +31,10 @@
 //   4. One decoder reset() between two streams decodes the second, whose
 //      blocks are larger than the first's, without overrunning the sample
 //      buffer it kept from the first.
+//   5. A metadata block header of the forbidden type 127, as read from audio
+//      after a block whose length field is too large (faulty corpus file 11),
+//      must fail with BAD_HEADER instead of skipping its length and swallowing
+//      the stream. Other reserved types are still skipped.
 //
 // Exits 0 on success; prints each failure and exits 1 otherwise.
 
@@ -67,6 +71,8 @@ constexpr uint32_t LARGE_BLOCK_SIZE = 256;
 constexpr uint32_t SAMPLE_RATE = 44100;
 constexpr size_t NUM_FRAMES = 5;
 constexpr int16_t FRAME_VALUES[NUM_FRAMES] = {0x1234, 0x2345, 0x3456, 0x4567, 0x5678};
+constexpr size_t STREAMINFO_HEADER = 4;  // after "fLaC"
+constexpr size_t STREAMINFO_END = STREAMINFO_HEADER + 4 + 34;
 
 // How the coded frame number in a synthetic frame header is encoded
 enum class CodedNumberVariant {
@@ -305,6 +311,45 @@ void test_reset_to_larger_blocks() {
     }
 }
 
+// Inserts a metadata block of the given type and length (all-zero body) after STREAMINFO,
+// which is then no longer the last block. The inserted block carries the last-block flag, so
+// its header's first byte is 0x80 | type.
+std::vector<uint8_t> with_metadata_block(const std::vector<uint8_t>& stream, uint8_t type,
+                                         uint32_t length) {
+    std::vector<uint8_t> out(stream.begin(), stream.begin() + STREAMINFO_END);
+    out[STREAMINFO_HEADER] &= 0x7F;  // STREAMINFO is no longer the last block
+    out.push_back(static_cast<uint8_t>(0x80 | type));
+    append_be(out, length, 3);
+    out.insert(out.end(), length, 0x00);
+    out.insert(out.end(), stream.begin() + STREAMINFO_END, stream.end());
+    return out;
+}
+
+void test_forbidden_metadata_type(size_t chunk_size) {
+    SyntheticStream stream = build_stream(CodedNumberVariant::VALID);
+
+    // FF FF FF FF, as file 11's parser reads from its audio: the last block, type 127, 16 MB
+    // long. Without the check, the decoder skips it and asks for more data until input ends.
+    std::vector<uint8_t> forbidden =
+        with_metadata_block(stream.bytes, micro_flac::FLAC_METADATA_TYPE_INVALID, 0);
+    const size_t length_field = STREAMINFO_END + 1;
+    std::fill(forbidden.begin() + length_field, forbidden.begin() + length_field + 3, 0xFF);
+    DecodeRun run = run_decoder(forbidden, chunk_size);
+    EXPECT(!run.invariant_violated, "bytes_consumed invariant violated (chunk %zu)", chunk_size);
+    EXPECT(!run.header_ready, "HEADER_READY despite a type-127 block (chunk %zu)", chunk_size);
+    EXPECT(!run.errors.empty() && run.errors[0] == micro_flac::FLAC_DECODER_ERROR_BAD_HEADER,
+           "type-127 block: expected BAD_HEADER, got %d (chunk %zu)",
+           run.errors.empty() ? 0 : static_cast<int>(run.errors[0]), chunk_size);
+    EXPECT(run.frame_values.empty(), "decoded %zu frames past a type-127 block (chunk %zu)",
+           run.frame_values.size(), chunk_size);
+
+    // A reserved type other than 127 is skipped, and the stream decodes
+    run = run_decoder(with_metadata_block(stream.bytes, 126, 8), chunk_size);
+    EXPECT(run.header_ready && run.errors.empty() && run.frame_values.size() == NUM_FRAMES,
+           "type-126 block: %zu errors, %zu/%zu frames (chunk %zu)", run.errors.size(),
+           run.frame_values.size(), NUM_FRAMES, chunk_size);
+}
+
 }  // namespace
 
 int main() {
@@ -321,6 +366,10 @@ int main() {
     test_malformed_coded_number(CodedNumberVariant::SEVEN_BYTE_FORM, "7byte_in_fixed");
 
     test_reset_to_larger_blocks();
+
+    test_forbidden_metadata_type(SIZE_MAX);
+    test_forbidden_metadata_type(7);
+    test_forbidden_metadata_type(1);
 
     if (g_failures == 0) {
         std::printf("All error-recovery regression tests passed\n");

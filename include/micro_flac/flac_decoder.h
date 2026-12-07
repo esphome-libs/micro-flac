@@ -114,7 +114,7 @@ enum FLACMetadataType : uint8_t {
     FLAC_METADATA_TYPE_VORBIS_COMMENT = 4,  // Vorbis-style comments (tags)
     FLAC_METADATA_TYPE_CUESHEET = 5,        // CD cuesheet information
     FLAC_METADATA_TYPE_PICTURE = 6,         // Embedded album art or pictures
-    FLAC_METADATA_TYPE_INVALID = 127        // Invalid metadata type
+    FLAC_METADATA_TYPE_INVALID = 127        // Forbidden by RFC 9639: the decoder rejects it
 };
 
 /// @brief Container for a decoded FLAC metadata block
