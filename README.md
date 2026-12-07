@@ -11,7 +11,7 @@ A FLAC (Free Lossless Audio Codec) decoder and encoder optimized for ESP32 embed
 
 ### Decoding
 
-- **Native FLAC and Ogg FLAC**: Automatic container detection from first 4 bytes
+- **Native FLAC and Ogg FLAC**: Automatic container detection from first 4 bytes, plus native streams with no `fLaC` header (a multicast stream picked up mid-way)
 - **Unified streaming API**: Single `decode()` method handles container detection, header parsing, and frame decoding
 - **All FLAC bit depths**: 4-bit through 32-bit samples
 - **CRC validation**: Optional frame integrity checking with CRC-8 (header) and CRC-16 (data)
@@ -184,6 +184,7 @@ cmake -B build && cmake --build build
 | `get_pending_samples()` | Get the decoded interleaved samples not yet output (nonzero only with a buffer smaller than a frame) |
 | `reset()` | Reset decoder state for decoding a new stream (preserves configuration) |
 | `set_crc_check_enabled(bool)` | Enable/disable CRC validation |
+| `set_sync_search_limit(bytes)` | Bytes that may precede the first frame of a stream with no `fLaC` header (default 0: it must start with a frame; call before first `decode()`). See [Streams With No STREAMINFO](#streams-with-no-streaminfo) |
 | `set_max_metadata_size(type, size)` | Set max stored size for a metadata type (call before first `decode()`) |
 | `get_metadata_block(type)` | Get a specific metadata block by type (album art, tags, etc.) |
 | `get_metadata_blocks()` | Get all stored metadata blocks |
@@ -206,6 +207,14 @@ Available after `decode()` returns `FLAC_DECODER_HEADER_READY` via `decoder.get_
 | `is_valid()` | Whether STREAMINFO has been parsed |
 
 After `FLAC_DECODER_STREAM_INFO_CHANGED`, `sample_rate()`, `num_channels()` and `bits_per_sample()` report the new format. `total_samples_per_channel()` and `md5_signature()` keep the file's values: both describe the whole stream (RFC 9639 Section 8.2), and the MD5 covers every frame's samples at that frame's own channel count and bit depth, so a caller can verify it by hashing straight through the changes. A change reported for the very first frame, before any audio, means STREAMINFO stated the wrong format.
+
+#### Streams With No STREAMINFO
+
+A native stream that doesn't start with `fLaC` has no metadata, like a multicast stream picked up mid-way. The decoder decodes its first frame and returns `FLAC_DECODER_HEADER_READY` once that frame passes its CRC-16, which is checked even with CRC checking off. Data that only starts like a frame header, such as an AAC ADTS frame (`FF F9`), fails that check; a false match passes both CRCs about once in 16 million candidates. The frame is then pending output, as after `FLAC_DECODER_STREAM_INFO_CHANGED`: allocate the output buffer and keep calling `decode()`. `get_stream_info()` reports the first frame's format, and its block size as `min_block_size()` and `max_block_size()`; `total_samples_per_channel()` and `md5_signature()` are 0 (unknown). `max_block_size()` grows when a longer frame decodes (up to 65535; with CRC checking off, its header must still pass its CRC-8), which an output buffer sized at `HEADER_READY` takes across several calls. Input that ends before `HEADER_READY`, with `FLAC_DECODER_NEED_MORE_DATA`, held no stream.
+
+By default the stream must start with a frame. `set_sync_search_limit(bytes)` lets the decoder skip up to that many bytes of other data first, such as the rest of a frame cut off mid-way. The limit bounds the search: once more bytes than that precede the next candidate frame header, `decode()` returns `FLAC_DECODER_ERROR_INPUT_INVALID`, or `FLAC_DECODER_ERROR_MEMORY_ALLOCATION` if a candidate's sample buffers couldn't be allocated. A candidate is decoded before it is judged, and counts toward the limit if it fails, so the search reads at most the limit plus one candidate. A candidate stops at the largest frame its header describes (its samples stored uncompressed), so a first frame larger than that isn't recognized. The search can miss the first frame and start at a later one: when a failed candidate's bytes cover the start of one or more frames, or when stray sync bytes (`FF F8` or `FF F9`) lie within 9 bytes before the first frame.
+
+With a nonzero limit, a `fLaC` stream behind other data (such as an ID3v2 tag) is decoded the same way, from its first frame: its metadata, total and MD5 are skipped, and frames that code their rate or depth as "see STREAMINFO" are rejected.
 
 ### Decoder Result Codes
 
@@ -274,6 +283,7 @@ Configure via ESP-IDF menuconfig (`Component config → microFLAC`) or compile f
 | ------ | ------- | ---------------------- | ----- |
 | Memory preference | Prefer PSRAM | `CONFIG_MICRO_FLAC_PREFER_PSRAM` / `-DMICRO_FLAC_MEMORY_PREFER_PSRAM` | Also: prefer internal, PSRAM-only, internal-only |
 | CRC checking | Enabled | Runtime: `set_crc_check_enabled(bool)` | CRC-8 (header) and CRC-16 (data) |
+| Sync search limit | 0 | Runtime: `set_sync_search_limit(size_t)` | Bytes skipped before the first frame of a stream with no `fLaC` header |
 | Xtensa assembly | Enabled (ESP32/S3) | `CONFIG_MICRO_FLAC_ENABLE_XTENSA_ASM` | MULL/MULSH and hardware loops for LPC |
 | Ogg FLAC support | Enabled | `CONFIG_MICRO_FLAC_ENABLE_OGG` / `-DMICRO_FLAC_DISABLE_OGG` | Disabling saves ~3-5 KB flash |
 | Encoder LPC | Enabled | `CONFIG_MICRO_FLAC_ENCODER_ENABLE_LPC` / `-DMICRO_FLAC_ENCODER_DISABLE_LPC` | Disabling saves ~19 KB flash (ESP32-S3); the LPC options are then ignored. `FLACEncoder::LPC_AVAILABLE` reports it |

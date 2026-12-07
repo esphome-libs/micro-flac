@@ -48,19 +48,23 @@ constexpr size_t WAV_MAX_HEADER_BYTES = 8 + WAV_RIFF_FIXED_OVERHEAD + WAV_FMT_EX
 constexpr size_t MAX_OUTPUT_FRAMES = 65535;
 // Largest --streaming chunk size (1 GiB)
 constexpr size_t MAX_STREAMING_CHUNK_SIZE = size_t{1} << 30;
+// Largest --sync-search-limit (1 GiB)
+constexpr size_t MAX_SYNC_SEARCH_LIMIT = size_t{1} << 30;
 constexpr int DECIMAL_BASE = 10;
 }  // namespace
 
-// Parses a decimal count in [1, max_value]. Rejects a sign, leading whitespace, trailing
-// characters and overflow: strtoull() would otherwise turn "-1" into its maximum value.
-static bool parse_count(const char* text, size_t max_value, size_t& value) {
+// Parses a decimal count in [1, max_value], or [0, max_value] with allow_zero. Rejects a sign,
+// leading whitespace, trailing characters and overflow: strtoull() would otherwise turn "-1"
+// into its maximum value.
+static bool parse_count(const char* text, size_t max_value, size_t& value,
+                        bool allow_zero = false) {
     if (text[0] < '0' || text[0] > '9') {
         return false;
     }
     errno = 0;
     char* end = nullptr;
     const unsigned long long parsed = std::strtoull(text, &end, DECIMAL_BASE);
-    if (errno == ERANGE || *end != '\0' || parsed == 0 || parsed > max_value) {
+    if (errno == ERANGE || *end != '\0' || (parsed == 0 && !allow_zero) || parsed > max_value) {
         return false;
     }
     value = static_cast<size_t>(parsed);
@@ -230,6 +234,7 @@ struct Args {
     size_t output_frames = 0;  // Output buffer size in interleaved frames; 0 = a whole block
     bool output_32bit = false;
     bool split_on_format_change = false;
+    size_t sync_search_limit = 0;  // Bytes that may precede a headerless stream's first frame
     const char* input_file = nullptr;
     const char* output_file = nullptr;
 };
@@ -268,6 +273,18 @@ static bool parse_args(int argc, const char* const argv[], Args& args) {
         } else if (std::strcmp(arg, "--split-on-format-change") == 0) {
             args.split_on_format_change = true;
             arg_idx += 1;
+        } else if (std::strcmp(arg, "--sync-search-limit") == 0) {
+            if (arg_idx + 1 >= argc) {
+                std::fprintf(stderr, "Error: --sync-search-limit requires a byte count argument\n");
+                return false;
+            }
+            if (!parse_count(argv[arg_idx + 1], MAX_SYNC_SEARCH_LIMIT, args.sync_search_limit,
+                             true)) {
+                std::fprintf(stderr, "Error: invalid byte count '%s' (must be 0 to %zu)\n",
+                             argv[arg_idx + 1], MAX_SYNC_SEARCH_LIMIT);
+                return false;
+            }
+            arg_idx += 2;
         } else {
             break;
         }
@@ -276,12 +293,16 @@ static bool parse_args(int argc, const char* const argv[], Args& args) {
     if (argc - arg_idx != 2) {
         std::fprintf(stderr,
                      "Usage: %s [--streaming <chunk_size>] [--output-frames <n>] [--output-32bit] "
-                     "[--split-on-format-change] <input.flac|.ogg|.oga> <output.wav>\n"
+                     "[--split-on-format-change] [--sync-search-limit <bytes>] "
+                     "<input.flac|.ogg|.oga> <output.wav>\n"
                      "\n"
                      "  --split-on-format-change  When the sample rate, channel count, or bit\n"
                      "                            depth changes mid-stream, start a new WAV file\n"
                      "                            (output.1.wav, output.2.wav, ...) instead of\n"
-                     "                            stopping with an error\n",
+                     "                            stopping with an error\n"
+                     "  --sync-search-limit       For a stream with no fLaC header, skip up to\n"
+                     "                            this many bytes of other data before its\n"
+                     "                            first frame (default: it must start with one)\n",
                      argv[0]);
         return false;
     }
@@ -391,6 +412,7 @@ int main(int argc, char* argv[]) {  // NOLINT(bugprone-exception-escape)
 
     FLACDecoder decoder;
     decoder.set_crc_check_enabled(true);
+    decoder.set_sync_search_limit(args.sync_search_limit);
 
     // State for WAV output. A mid-stream format change (with --split-on-format-change)
     // closes the current WAV file and opens the next segment's.
@@ -790,6 +812,13 @@ int main(int argc, char* argv[]) {  // NOLINT(bugprone-exception-escape)
     }
 
     std::printf("Reached end of file.\n");
+
+    if (segments.empty()) {
+        // No HEADER_READY: a truncated header, or with no fLaC header, no frame found before
+        // the input ended (within --sync-search-limit, the decoder waits for more input)
+        std::fprintf(stderr, "Error: The input ended before a FLAC stream was found\n");
+        return fail();
+    }
 
     std::fclose(flac_file);
 

@@ -61,8 +61,10 @@ uint8_t compute_frame_header_length(const uint8_t* header);
 ///
 /// @param header Pointer to complete frame header bytes
 /// @param header_len Length of the header buffer in bytes
-/// @param streaminfo_sample_rate The STREAMINFO block's sample rate, for code 0
-/// @param streaminfo_bits_per_sample The STREAMINFO block's bit depth, for code 0
+/// @param streaminfo_sample_rate The STREAMINFO block's sample rate, for code 0 (0 with no
+///        STREAMINFO, which makes code 0 invalid)
+/// @param streaminfo_bits_per_sample The STREAMINFO block's bit depth, for code 0 (0 with no
+///        STREAMINFO, which makes code 0 invalid)
 /// @param crc_check Whether to validate the CRC8 checksum
 /// @param info [out] Parsed frame header fields
 /// @return FLAC_DECODER_SUCCESS on success, negative error code on failure

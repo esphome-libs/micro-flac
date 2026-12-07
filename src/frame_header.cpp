@@ -136,6 +136,9 @@ FLACDecoderResult parse_frame_header(const uint8_t* header, uint8_t header_len,
     // 9.1.4 Bit depth bits
     uint8_t bits_per_sample_code = (header[3] & 0x0E) >> 1;  // NOLINT(readability-magic-numbers)
     if (bits_per_sample_code == 0) {
+        if (streaminfo_bits_per_sample == 0) {
+            return FLAC_DECODER_ERROR_BAD_SAMPLE_DEPTH;  // No STREAMINFO to refer to
+        }
         info.bits_per_sample = streaminfo_bits_per_sample;
     } else if (BPS_TABLE[bits_per_sample_code] == 0) {
         return FLAC_DECODER_ERROR_BAD_SAMPLE_DEPTH;

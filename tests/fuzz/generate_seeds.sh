@@ -86,7 +86,8 @@ echo "[seeds] $native_count native + $ogg_count Ogg FLAC base seeds"
 #
 # cfg layout (matches the harness): bit0 = enable CRC, bit1 = 32-bit output,
 #   bit2 = store metadata, bit3 = replay across reset(), bits4-5 = native output
-#   alignment offset. When bit2 is set the harness also reads 7 per-type metadata
+#   alignment offset, bits6-7 = sync search limit (0, 64, 4 KiB, unlimited) for a
+#   stream with no fLaC marker. When bit2 is set the harness also reads 7 per-type metadata
 #   size-limit bytes from the tail (one per block type); the tails below emit them
 #   as 0xFF so flagged seeds store every block.
 # ---------------------------------------------------------------------------
@@ -135,6 +136,8 @@ mkvariant "$st" cfg_out32.flac     2     # 32-bit int32_t* output overload
 mkvariant "$st" cfg_metadata.flac  4     # store metadata blocks
 mkvariant "$st" cfg_replay.flac    8     # replay across reset()
 mkvariant "$st" cfg_all.flac      31     # CRC + 32-bit + metadata + replay
+# A stream with data before its first frame, searched with a 4 KiB limit
+mkvariant seeds_flac/uncommon11.flac cfg_sync_search.flac 128
 # Same flag spread on an Ogg FLAC base, when ffmpeg produced one.
 mkvariant seeds_flac/subset01.oga  cfg_ogg_all.oga 31
 

@@ -76,7 +76,7 @@ python3 test_flac_encoder.py --skip-lpc --skip-partitions  # Skip the LPC and Ri
 
 1. **Namespace**: All code in `micro_flac` namespace
 2. **Unified decode() API**: Single `decode()` method handles container detection, header parsing, and frame decoding via an internal state machine
-3. **Container auto-detection**: Detects native FLAC ("fLaC") vs Ogg FLAC ("OggS") from the first 4 bytes
+3. **Container auto-detection**: Detects native FLAC ("fLaC") vs Ogg FLAC ("OggS") from the first 4 bytes; anything else is a native stream with no STREAMINFO, decoded from its first frame (`set_sync_search_limit()` bounds the bytes skipped before it)
 4. **Streaming design**: All parsing supports incremental byte-by-byte processing
 5. **Modular CMake**: Separate files for sources (`cmake/sources.cmake`), ESP-IDF config (`cmake/esp-idf.cmake`), and host config (`cmake/host.cmake`)
 6. **Platform-aware**: Automatic Xtensa assembly selection on ESP32/ESP32-S3
@@ -164,6 +164,7 @@ python3 test_flac_encoder.py --skip-lpc --skip-partitions  # Skip the LPC and Ri
 - **bytes_consumed tracking**: Always advance your input pointer by `bytes_consumed` after each `decode()` call
 - **Error codes**: Negative return values are errors, positive are informational (SUCCESS=0, HEADER_READY=1, END_OF_STREAM=2, NEED_MORE_DATA=3). Exception: `FLAC_DECODER_STREAM_INFO_CHANGED` (-22) is recoverable: the format changed mid-stream, `get_stream_info()` has the new one, and the whole frame is pending output (`get_pending_samples()`): the next `decode()` calls output it without consuming input
 - **Mid-stream format changes**: `tests/regression/test_format_change` pins the `STREAM_INFO_CHANGED` contract (byte positions, pending frame with whole-block and 1/5-frame buffers, too-small buffer, CRC failure, first-frame correction); `test_flac_decoder.py` checks the uncommon 01-04 files per segment against ffmpeg's decode of each piece, since ffmpeg resamples the whole file to its first format
+- **Streams with no STREAMINFO**: `tests/regression/test_headerless` pins the contract (HEADER_READY at the first frame's end with it pending, the exact search limit at every chunk size, candidates capped at their uncompressed size, false frames and ADTS data rejected by the forced CRC-16, code-0 fields invalid, max block size raised only by a frame that decodes and never past 65535); it shares `synthetic_stream.h` with `test_format_change`. `test_flac_decoder.py` passes `--sync-search-limit` on every native decode and checks uncommon 10/11 also behave without it. The search's lookahead handback (`unread_lookahead()`) keeps it independent of input chunking: replay a failing candidate at chunk sizes 1-64 after touching it
 - **32-bit output mode**: Use the `int32_t*` overload of `decode()` for 32-bit left-justified output
 - **Xtensa assembly**: Only available on ESP32/ESP32-S3 (LX6/LX7), not RISC-V chips
 - **LPC assembly scheduling**: the ESP32 (LX6) has a longer load-use latency than the S3. Keep every load at least 3 instructions before its first use and every `mull`/`mulsh` result at least 2, or the ESP32 stalls even when the S3 doesn't (see `src/README.md`). The loops have no other correctness check on device, so replay real decoder LPC vectors (`MICRO_FLAC_DUMP_LPC_VECTORS`) through the assembly after changing it
