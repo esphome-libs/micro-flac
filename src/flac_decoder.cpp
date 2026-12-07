@@ -112,7 +112,8 @@ FLACDecoder::HeaderParseState::HeaderParseState(HeaderParseState&& other) noexce
       type(other.type),
       block_header_len(other.block_header_len),
       in_progress(other.in_progress),
-      last_block(other.last_block) {
+      last_block(other.last_block),
+      streaminfo_seen(other.streaminfo_seen) {
     std::memcpy(this->block_header_buf, other.block_header_buf, sizeof(this->block_header_buf));
     other.data = nullptr;
 }
@@ -131,6 +132,7 @@ FLACDecoder::HeaderParseState& FLACDecoder::HeaderParseState::operator=(
         this->block_header_len = other.block_header_len;
         this->in_progress = other.in_progress;
         this->last_block = other.last_block;
+        this->streaminfo_seen = other.streaminfo_seen;
         other.data = nullptr;
     }
     return *this;
@@ -733,6 +735,11 @@ FLACDecoderResult FLACDecoder::decode_ogg(const uint8_t* input, size_t input_len
                                           native_samples, output_32bit);
         samples_decoded = native_samples;
 
+        // A fatal error decode_native latched (a bad header) stops mid-packet; keep its code
+        if (this->decode_phase_ == DecodePhase::ERROR) {
+            return result;
+        }
+
         // The demuxer assumes all offered data is consumed (it auto-advances).
         // Each Ogg FLAC packet contains exactly one FLAC frame, so decode_native
         // must consume all bytes: either streaming them in (NEED_MORE_DATA) or
@@ -837,6 +844,14 @@ FLACDecoderResult FLACDecoder::read_header(const uint8_t* buffer, size_t buffer_
                 bytes_consumed = pos;
                 return FLAC_DECODER_ERROR_BAD_HEADER;
             }
+
+            // RFC 9639 §8.2: STREAMINFO is the first metadata block and appears only once
+            const bool is_streaminfo = this->header_parse_.type == FLAC_METADATA_TYPE_STREAMINFO;
+            if (is_streaminfo == this->header_parse_.streaminfo_seen) {
+                bytes_consumed = pos;
+                return FLAC_DECODER_ERROR_BAD_HEADER;
+            }
+            this->header_parse_.streaminfo_seen = true;
         }
 
         // Determine if we should skip this metadata block due to size limits
