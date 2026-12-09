@@ -101,7 +101,17 @@ if [ "$1" = "--fix" ]; then
     FIX_FLAG="--fix"
 fi
 
-echo "Running clang-tidy..."
 # --warnings-as-errors keeps the exit code non-zero on any finding even if a
 # repo's .clang-tidy ever loses its WarningsAsErrors line; CI relies on this.
-$CLANG_TIDY -p "$MERGED_DIR" --warnings-as-errors='*' $FIX_FLAG $SOURCES
+# One process per file across every core; xargs exits non-zero if any fails.
+# --fix stays serial: parallel runs would race on fixes to shared headers.
+if [ -n "$FIX_FLAG" ]; then
+    echo "Running clang-tidy --fix..."
+    $CLANG_TIDY -p "$MERGED_DIR" --warnings-as-errors='*' $FIX_FLAG $SOURCES
+else
+    JOBS="${CLANG_TIDY_JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)}"
+    echo "Running clang-tidy ($JOBS jobs)..."
+    # NUL-separated, so xargs takes each path as is (no quote or backslash parsing)
+    printf '%s\0' $SOURCES | xargs -0 -P "$JOBS" -n 1 \
+        "$CLANG_TIDY" -p "$MERGED_DIR" --warnings-as-errors='*' --quiet
+fi

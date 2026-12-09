@@ -55,6 +55,7 @@ python3 test_flac_decoder.py --format flac              # Native FLAC only
 python3 test_flac_decoder.py --format ogg               # Ogg FLAC only
 python3 test_flac_decoder.py --mode streaming            # Streaming tests only
 python3 test_flac_decoder.py --chunk-sizes 1,64,4096     # Custom chunk sizes
+python3 test_flac_decoder.py --jobs 1                    # One file at a time (default: one per CPU)
 python3 test_flac_decoder.py --mode partial              # Output buffers smaller than a block (1,7,100,max-1 frames)
 ```
 
@@ -73,6 +74,7 @@ python3 test_flac_encoder.py --block-sizes 16,192,4096   # Custom block sizes
 python3 test_flac_encoder.py --skip-real-audio           # Synthetic sources only, no test corpus decode
 python3 test_flac_encoder.py --skip-depth-channel        # Skip the 4-8/24/25-32-bit and 3-8 channel matrix
 python3 test_flac_encoder.py --skip-lpc --skip-partitions  # Skip the LPC and Rice partitioning passes
+python3 test_flac_encoder.py --jobs 1                    # One case at a time (default: one per CPU)
 ```
 
 ## Key Architecture Decisions

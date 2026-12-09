@@ -6,11 +6,13 @@ Tests the microFLAC decoder against ffmpeg for bit-perfect output
 
 import argparse
 import glob
+import os
 import sys
 import subprocess
 import hashlib
 import json
 from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
 # Configuration
@@ -34,6 +36,10 @@ PARTIAL_COMBO_OUTPUT_FRAMES = 7
 
 # Test categories
 TEST_CATEGORIES = ["subset", "uncommon", "faulty"]
+
+# Worker threads for the per-file tests (--jobs). Threads suffice: each test mostly waits on a
+# flac_to_wav or ffmpeg subprocess, and every file writes its own output paths.
+JOBS = os.cpu_count() or 1
 
 class TestResult:
     def __init__(self, filename, category):
@@ -66,6 +72,25 @@ def run_command(cmd, timeout=30):
         return False, "", "Command timed out"
     except Exception as e:
         return False, "", str(e)
+
+def run_parallel(fn, items, path_of=lambda item: item):
+    """fn(item) for each item on JOBS threads, yielding the results in item order. The
+    largest input files (path_of(item)) start first, so a big one doesn't run alone last."""
+    items = list(items)
+    if JOBS <= 1:
+        yield from map(fn, items)
+        return
+    order = sorted(range(len(items)), key=lambda i: -Path(path_of(items[i])).stat().st_size)
+    pool = ThreadPoolExecutor(max_workers=JOBS)
+    try:
+        futures = [None] * len(items)
+        for i in order:
+            futures[i] = pool.submit(fn, items[i])
+        for future in futures:
+            yield future.result()
+    finally:
+        # On Ctrl-C or a failure, drop the queued tasks rather than run them all first
+        pool.shutdown(cancel_futures=True)
 
 def extract_pcm_from_wav(wav_file):
     """Extract raw PCM data from WAV file (skip headers)"""
@@ -397,7 +422,7 @@ def check_headerless_default(flac_file, reference_wav):
 
     # Input with no frame that ends within the limit holds no stream: an error, not an empty
     # success (the decoder only asks for more data)
-    not_flac = RESULTS_DIR / "headerless" / "not_flac.bin"
+    not_flac = RESULTS_DIR / "headerless" / f"{Path(flac_file).stem}.not_flac.bin"
     not_flac.write_bytes(bytes(range(255)) * 8)  # No 0xFF, so no sync code
     ok, stdout, stderr = run_command(f'"{FLAC_TO_WAV}" {DECODE_FLAGS} "{not_flac}" '
                                      f'"{not_flac.with_suffix(".wav")}"')
@@ -665,9 +690,9 @@ def test_category(category, flac_files=None):
 
     print(f"\nTesting {category} files ({len(flac_files)} files)...")
 
-    for i, flac_file in enumerate(flac_files, 1):
+    tested = run_parallel(lambda f: test_single_file(str(f), category), flac_files)
+    for i, (flac_file, result) in enumerate(zip(flac_files, tested), 1):
         print(f"  [{i}/{len(flac_files)}] Testing {flac_file.name}...", end="")
-        result = test_single_file(str(flac_file), category)
         results.append(result)
 
         # Print immediate result based on test_passed
@@ -712,9 +737,11 @@ def test_streaming(categories, chunk_sizes=None):
         chunk_passed = 0
         chunk_failed = 0
 
-        for i, (flac_file, category, changes) in enumerate(flac_files, 1):
+        tested = run_parallel(lambda entry: test_streaming_file(
+            str(entry[0]), chunk_size, entry[1], entry[2]), flac_files,
+            path_of=lambda entry: entry[0])
+        for i, ((flac_file, _, _), (passed, msg)) in enumerate(zip(flac_files, tested), 1):
             print(f"    [{i}/{len(flac_files)}] {flac_file.name} (chunk={chunk_size})...", end="")
-            passed, msg = test_streaming_file(str(flac_file), chunk_size, category, changes)
 
             if passed is True:
                 print(" PASS")
@@ -807,16 +834,16 @@ def format_change_ogg_files():
     return pairs, passed
 
 
-def test_partial_output_file(input_file, out_dir, output_frames_list):
-    """Decode a file with output buffers smaller than a block and check that every
-    output is byte-identical to the full-size decode, for the uint8_t* and int32_t*
-    overloads, and once combined with small input chunks.
-    Returns a list of (label, passed, message). The callers pass only streams that must
-    decode, so a full-size reference that fails, even by a clean rejection, is a failed
-    result too."""
+def partial_output_plan(input_file, out_dir, output_frames_list):
+    """Decode a file at full size, for the uint8_t* and int32_t* overloads, as the references
+    for its partial output runs, and list those runs: output buffers smaller than a block, for
+    each overload, and once combined with small input chunks.
+    Returns (references, runs, failure): references maps each overload's flag to its WAV paths,
+    runs holds (frames, flag, chunk) tuples, and failure is a (label, passed, message) result
+    when a reference decode failed. The callers pass only streams that must decode, so a
+    reference that fails, even by a clean rejection, is a failed result too."""
     base_name = Path(input_file).stem
     out_dir.mkdir(parents=True, exist_ok=True)
-    results = []
 
     references = {}
     max_block_size = None
@@ -827,9 +854,10 @@ def test_partial_output_file(input_file, out_dir, output_frames_list):
         success, stdout, stderr = run_command(cmd, timeout=120)
         if not success:
             detail = stderr.strip() if stderr else stdout.strip()
-            return [(f"reference{' 32bit' if flag else ''}", False,
-                     f"Full-size reference decode failed unexpectedly: {detail[-500:]}")]
-        references[flag] = read_output_files(stdout, ref_output)
+            return None, [], (f"reference{' 32bit' if flag else ''}", False,
+                              f"Full-size reference decode failed unexpectedly: {detail[-500:]}")
+        segments = parse_segment_lines(stdout)
+        references[flag] = [path for _, path in segments] if segments else [ref_output]
         max_block_size = extract_max_block_size_from_output(stdout)
 
     frame_counts = []
@@ -849,44 +877,55 @@ def test_partial_output_file(input_file, out_dir, output_frames_list):
             runs.append((n, flag, None))
     runs.append((PARTIAL_COMBO_OUTPUT_FRAMES, "", PARTIAL_COMBO_CHUNK_SIZE))
     runs.append((PARTIAL_COMBO_OUTPUT_FRAMES, "--output-32bit", PARTIAL_COMBO_CHUNK_SIZE))
+    return references, runs, None
 
-    for n, flag, chunk in runs:
-        label = f"frames={n}{' 32bit' if flag else ''}{f' chunk={chunk}' if chunk else ''}"
-        out = out_dir / f"{base_name}_f{n}{'_32' if flag else ''}{f'_c{chunk}' if chunk else ''}.wav"
-        streaming = f"--streaming {chunk}" if chunk else ""
-        cmd = (f'"{FLAC_TO_WAV}" {streaming} --output-frames {n} {flag} '
-               f'{DECODE_FLAGS} "{input_file}" "{out}"')
-        success, stdout, stderr = run_command(cmd, timeout=300)
-        if not success:
-            results.append((label, False,
-                            f"Decode failed: {stderr.strip() if stderr else stdout.strip()}"))
-            continue
-        data = read_output_files(stdout, out)
-        if None not in data and data == references[flag]:
-            results.append((label, True, "PASS"))
-        else:
-            ref_len = [len(d) if d is not None else None for d in references[flag]]
-            out_len = [len(d) if d is not None else None for d in data]
-            results.append((label, False,
-                            f"FAIL - output differs from full-size decode ({out_len} vs {ref_len} bytes)"))
-        for _, seg_path in parse_segment_lines(stdout):
-            seg_path.unlink(missing_ok=True)
-        out.unlink(missing_ok=True)
 
-    return results
+def partial_output_run(input_file, out_dir, references, run):
+    """Decode a file with one of partial_output_plan()'s runs and check that the output is
+    byte-identical to the full-size decode. Returns (label, passed, message)."""
+    n, flag, chunk = run
+    base_name = Path(input_file).stem
+    label = f"frames={n}{' 32bit' if flag else ''}{f' chunk={chunk}' if chunk else ''}"
+    out = out_dir / f"{base_name}_f{n}{'_32' if flag else ''}{f'_c{chunk}' if chunk else ''}.wav"
+    streaming = f"--streaming {chunk}" if chunk else ""
+    cmd = (f'"{FLAC_TO_WAV}" {streaming} --output-frames {n} {flag} '
+           f'{DECODE_FLAGS} "{input_file}" "{out}"')
+    success, stdout, stderr = run_command(cmd, timeout=300)
+    if not success:
+        return (label, False, f"Decode failed: {stderr.strip() if stderr else stdout.strip()}")
+    data = read_output_files(stdout, out)
+    expected = [read_file_bytes(path) for path in references[flag]]
+    for _, seg_path in parse_segment_lines(stdout):
+        seg_path.unlink(missing_ok=True)
+    out.unlink(missing_ok=True)
+    if None not in data and data == expected:
+        return (label, True, "PASS")
+    ref_len = [len(d) if d is not None else None for d in expected]
+    out_len = [len(d) if d is not None else None for d in data]
+    return (label, False,
+            f"FAIL - output differs from full-size decode ({out_len} vs {ref_len} bytes)")
 
 
 def test_partial_output(input_files, out_dir, title, output_frames_list=None):
-    """Run the partial output tests on a list of files; returns True if all passed"""
+    """Run the partial output tests on a list of files; returns True if all passed. Every
+    file's references decode first, then each run is its own task, so one large file's runs
+    spread across the workers."""
     if output_frames_list is None:
         output_frames_list = DEFAULT_OUTPUT_FRAMES
 
     print(f"\n  {title} partial output ({len(input_files)} files, frames={','.join(output_frames_list)})...")
+    plans = list(run_parallel(
+        lambda f: partial_output_plan(f, out_dir, output_frames_list), input_files))
+    tasks = [(input_file, references, run)
+             for input_file, (references, runs, _) in zip(input_files, plans) for run in runs]
+    run_results = run_parallel(lambda task: partial_output_run(task[0], out_dir, *task[1:]),
+                               tasks, path_of=lambda task: task[0])
+
     passed_count = 0
     failed_count = 0
-    for i, input_file in enumerate(input_files, 1):
+    for i, (input_file, (_, runs, failure)) in enumerate(zip(input_files, plans), 1):
         print(f"    [{i}/{len(input_files)}] {Path(input_file).name}...", end="")
-        results = test_partial_output_file(input_file, out_dir, output_frames_list)
+        results = [failure] if failure else [next(run_results) for _ in runs]
         failures = [(label, msg) for label, passed, msg in results if not passed]
         passed_count += sum(1 for _, passed, _ in results if passed)
         failed_count += len(failures)
@@ -928,15 +967,15 @@ def generate_ogg_flac_files(category="subset"):
     ogg_files = []
     failed = []
 
-    for flac_file in flac_files:
+    def convert(flac_file):
         ogg_file = ogg_dir / (flac_file.stem + ".oga")
-        if not ogg_file.exists():
-            if convert_flac_to_ogg(str(flac_file), str(ogg_file)):
-                ogg_files.append((str(flac_file), str(ogg_file)))
-            else:
-                failed.append(flac_file.name)
+        return ogg_file.exists() or convert_flac_to_ogg(str(flac_file), str(ogg_file))
+
+    for flac_file, converted in zip(flac_files, run_parallel(convert, flac_files)):
+        if converted:
+            ogg_files.append((str(flac_file), str(ogg_dir / (flac_file.stem + ".oga"))))
         else:
-            ogg_files.append((str(flac_file), str(ogg_file)))
+            failed.append(flac_file.name)
 
     return ogg_files, failed
 
@@ -1192,9 +1231,9 @@ def test_32bit_output(category="subset", flac_files=None):
     passed_count = 0
     failed_count = 0
 
-    for i, flac_file in enumerate(flac_files, 1):
+    tested = run_parallel(lambda f: test_32bit_file(str(f), category), flac_files)
+    for i, (flac_file, (passed, msg)) in enumerate(zip(flac_files, tested), 1):
         print(f"    [{i}/{len(flac_files)}] {flac_file.name}...", end="")
-        passed, msg = test_32bit_file(str(flac_file), category)
 
         if passed is True:
             print(" PASS")
@@ -1271,11 +1310,12 @@ def test_ogg_flac(category="subset", run_normal=True, run_streaming=True, chunk_
         normal_passed = 0
         normal_failed = 0
 
-        for i, (native_flac, ogg_file) in enumerate(ogg_files, 1):
+        tested = run_parallel(lambda pair: test_ogg_flac_file(
+            pair[1], RESULTS_DIR / category / "our_decoder" / (Path(pair[0]).stem + ".wav")),
+            ogg_files, path_of=lambda pair: pair[0])
+        for i, ((_, ogg_file), (passed, msg)) in enumerate(zip(ogg_files, tested), 1):
             base_name = Path(ogg_file).name
-            native_wav = RESULTS_DIR / category / "our_decoder" / (Path(native_flac).stem + ".wav")
             print(f"    [{i}/{len(ogg_files)}] {base_name}...", end="")
-            passed, msg = test_ogg_flac_file(ogg_file, native_wav)
 
             if passed is True:
                 print(" PASS")
@@ -1298,10 +1338,11 @@ def test_ogg_flac(category="subset", run_normal=True, run_streaming=True, chunk_
         chunk_passed = 0
         chunk_failed = 0
 
-        for i, (native_flac, ogg_file) in enumerate(ogg_files, 1):
+        tested = run_parallel(lambda pair: test_ogg_flac_streaming(pair[1], chunk_size),
+                              ogg_files, path_of=lambda pair: pair[0])
+        for i, ((_, ogg_file), (passed, msg)) in enumerate(zip(ogg_files, tested), 1):
             base_name = Path(ogg_file).name
             print(f"    [{i}/{len(ogg_files)}] {base_name} (chunk={chunk_size})...", end="")
-            passed, msg = test_ogg_flac_streaming(ogg_file, chunk_size)
 
             if passed is True:
                 print(" PASS")
@@ -1416,6 +1457,7 @@ def generate_report(all_results):
 
 def main():
     """Main test runner"""
+    global FLAC_TO_WAV, JOBS
     parser = argparse.ArgumentParser(description="FLAC Decoder Test Suite")
     parser.add_argument(
         "--format",
@@ -1455,9 +1497,15 @@ def main():
         default=None,
         help="Comma-separated test categories (default: subset,uncommon,faulty)",
     )
+    parser.add_argument(
+        "--jobs",
+        type=int,
+        default=JOBS,
+        help=f"Files to test at once (default: CPU count, {JOBS})",
+    )
     args = parser.parse_args()
 
-    global FLAC_TO_WAV
+    JOBS = max(1, args.jobs)
     if args.build_dir:
         FLAC_TO_WAV = Path(args.build_dir).resolve() / "flac_to_wav"
     else:
