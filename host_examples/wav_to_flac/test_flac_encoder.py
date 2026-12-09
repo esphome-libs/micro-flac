@@ -35,6 +35,7 @@ import argparse
 import array
 import json
 import math
+import os
 import random
 import re
 import struct
@@ -42,6 +43,7 @@ import subprocess
 import sys
 import wave
 from collections import namedtuple
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
@@ -109,6 +111,9 @@ WAV_TO_FLAC = None
 FLAC_TO_WAV = None
 HAVE_FFMPEG = False
 HAVE_FLAC = False
+# Cases run at once (--jobs). Threads suffice: a case mostly waits on wav_to_flac, flac_to_wav,
+# ffmpeg and flac subprocesses, and every case writes its own output paths.
+JOBS = os.cpu_count() or 1
 
 SourceSpec = namedtuple(
     "SourceSpec", ["name", "channels", "tonal", "wav_path", "bits"], defaults=(16,)
@@ -128,6 +133,22 @@ def run_command(cmd, timeout=120):
         return False, "", "Command timed out"
     except Exception as e:  # pylint: disable=broad-except
         return False, "", str(e)
+
+
+def run_parallel(fn, items, path_of=lambda item: item):
+    """fn(item) for each item on JOBS threads, yielding the results in item order. The
+    largest input files (path_of(item)) start first, so a big one doesn't run alone last."""
+    items = list(items)
+    if JOBS <= 1:
+        yield from map(fn, items)
+        return
+    order = sorted(range(len(items)), key=lambda i: -Path(path_of(items[i])).stat().st_size)
+    with ThreadPoolExecutor(max_workers=JOBS) as pool:
+        futures = [None] * len(items)
+        for i in order:
+            futures[i] = pool.submit(fn, items[i])
+        for future in futures:
+            yield future.result()
 
 
 def safe_name(s):
@@ -969,7 +990,7 @@ def generate_report(all_results, skip_notes):
 # ==============================================================================
 
 def main():
-    global WAV_TO_FLAC, FLAC_TO_WAV, HAVE_FFMPEG, HAVE_FLAC  # noqa: PLW0603
+    global WAV_TO_FLAC, FLAC_TO_WAV, HAVE_FFMPEG, HAVE_FLAC, JOBS  # noqa: PLW0603
 
     parser = argparse.ArgumentParser(description="FLAC Encoder Test Suite")
     parser.add_argument(
@@ -1010,7 +1031,14 @@ def main():
         action="store_true",
         help="Skip the Rice partitioning (--partition-order) pass",
     )
+    parser.add_argument(
+        "--jobs",
+        type=int,
+        default=JOBS,
+        help=f"Cases to run at once (default: CPU count, {JOBS})",
+    )
     args = parser.parse_args()
+    JOBS = max(1, args.jobs)
 
     WAV_TO_FLAC = (
         Path(args.wav_to_flac_build_dir).resolve() / "wav_to_flac"
@@ -1095,7 +1123,6 @@ def main():
     # ------------------------------------------------------------------
     # Main block-size matrix
     # ------------------------------------------------------------------
-    all_results = []
     # The depth/channel matrix runs at two representative block sizes rather
     # than the full sweep: what it varies is orthogonal to block size, and
     # 8-channel 24-bit sources are the slowest in the suite. 4096 is a
@@ -1131,133 +1158,98 @@ def main():
     if args.skip_partitions:
         skip_notes.append("--skip-partitions passed -- Rice partitioning pass skipped")
         partition_matrix = []
-    total_cases = (
-        len(all_matrix_sources) * len(block_sizes)
-        + len(short_tail_sources)
-        + len(depth_channel_sources) * len(depth_channel_block_sizes)
-        + len(all_matrix_sources) * len(lpc_matrix)
-        + (len(short_tail_sources) + len(depth_channel_sources) if lpc_matrix else 0)
-        + len(all_matrix_sources) * len(partition_matrix)
-        + (len(short_tail_sources) + len(depth_channel_sources) if partition_matrix else 0)
-    )
-    case_idx = 0
+    # Every section's headers and cases, in print order: ("print", text) or
+    # ("case", indent, label, source, wav_to_flac args, tag, block size). All
+    # the cases then run at once, and print in this order as they finish.
+    events = []
 
-    print()
-    print("=" * 40)
-    print("BLOCK-SIZE MATRIX")
-    print("=" * 40)
+    def section(title):
+        events.append(("print", f"\n{'=' * 40}\n{title}\n{'=' * 40}"))
+
+    def case(indent, label, source, case_args, tag, block_size):
+        events.append(("case", indent, label, source, case_args, tag, block_size))
+
+    section("BLOCK-SIZE MATRIX")
     for source in all_matrix_sources:
-        print(f"\n  {source.name} ({source.channels}ch)...")
+        events.append(("print", f"\n  {source.name} ({source.channels}ch)..."))
         for bs in block_sizes:
-            case_idx += 1
-            result = run_case(source, ["--block-size", str(bs)], f"bs{bs}", block_size=bs)
-            all_results.append(result)
-            print(f"    [{case_idx}/{total_cases}] block-size={bs}... {result.message.split(' - ')[0]}")
+            case("    ", f"block-size={bs}", source, ["--block-size", str(bs)], f"bs{bs}", bs)
 
     # ------------------------------------------------------------------
     # Final-frame edge cases: a final frame under 16 samples, and none at all
     # ------------------------------------------------------------------
-    print()
-    print("=" * 40)
-    print("FINAL FRAME EDGE CASES (< 16 samples, exact block multiple)")
-    print("=" * 40)
+    section("FINAL FRAME EDGE CASES (< 16 samples, exact block multiple)")
     for source in short_tail_sources:
-        case_idx += 1
-        result = run_case(source, ["--block-size", "4096"], "shorttail", block_size=4096)
-        all_results.append(result)
-        print(f"  [{case_idx}/{total_cases}] {source.name}... {result.message.split(' - ')[0]}")
+        case("  ", source.name, source, ["--block-size", "4096"], "shorttail", 4096)
 
     # ------------------------------------------------------------------
     # Bit depth and channel count matrix
     # ------------------------------------------------------------------
     if depth_channel_sources:
-        print()
-        print("=" * 40)
-        print("BIT DEPTH / CHANNEL COUNT")
-        print("=" * 40)
+        section("BIT DEPTH / CHANNEL COUNT")
         for source in depth_channel_sources:
-            print(f"\n  {source.name} ({source.channels}ch, {source.bits}-bit)...")
+            events.append(("print",
+                           f"\n  {source.name} ({source.channels}ch, {source.bits}-bit)..."))
             for bs in depth_channel_block_sizes:
-                case_idx += 1
-                result = run_case(source, ["--block-size", str(bs)], f"bs{bs}", block_size=bs)
-                all_results.append(result)
-                print(
-                    f"    [{case_idx}/{total_cases}] block-size={bs}..."
-                    f" {result.message.split(' - ')[0]}"
-                )
+                case("    ", f"block-size={bs}", source, ["--block-size", str(bs)], f"bs{bs}", bs)
 
     # ------------------------------------------------------------------
     # LPC (FLACEncoderOptions::lpc)
     # ------------------------------------------------------------------
     if lpc_matrix:
-        print()
-        print("=" * 40)
-        print("LPC")
-        print("=" * 40)
+        section("LPC")
         for source in all_matrix_sources:
-            print(f"\n  {source.name} ({source.channels}ch)...")
+            events.append(("print", f"\n  {source.name} ({source.channels}ch)..."))
             for lpc_args, bs in lpc_matrix:
-                case_idx += 1
-                tag = "lpc" + "".join(a.strip("-") for a in lpc_args[1:]) + f"_bs{bs}"
-                result = run_case(source, lpc_args + ["--block-size", str(bs)], tag, block_size=bs)
-                all_results.append(result)
-                print(
-                    f"    [{case_idx}/{total_cases}] {' '.join(lpc_args)} block-size={bs}..."
-                    f" {result.message.split(' - ')[0]}"
-                )
+                tag = "".join(a.strip("-") for a in lpc_args) + f"_bs{bs}"
+                case("    ", f"{' '.join(lpc_args)} block-size={bs}", source,
+                     lpc_args + ["--block-size", str(bs)], tag, bs)
         for source in short_tail_sources:
-            case_idx += 1
-            result = run_case(
-                source, ["--lpc-order", "12", "--block-size", "4096"], "lpc12_shorttail", block_size=4096
-            )
-            all_results.append(result)
-            print(f"  [{case_idx}/{total_cases}] {source.name} --lpc-order 12... {result.message.split(' - ')[0]}")
+            case("  ", f"{source.name} --lpc-order 12", source,
+                 ["--lpc-order", "12", "--block-size", "4096"], "lpc12_shorttail", 4096)
         for source in depth_channel_sources:
-            case_idx += 1
-            result = run_case(source, ["--lpc", "--block-size", "4096"], "lpc_bs4096", block_size=4096)
-            all_results.append(result)
-            print(
-                f"  [{case_idx}/{total_cases}] {source.name} ({source.channels}ch, {source.bits}-bit)"
-                f" --lpc... {result.message.split(' - ')[0]}"
-            )
+            case("  ", f"{source.name} ({source.channels}ch, {source.bits}-bit) --lpc", source,
+                 ["--lpc", "--block-size", "4096"], "lpc_bs4096", 4096)
 
     # ------------------------------------------------------------------
     # Rice partitioning (FLACEncoderOptions::max_rice_partition_order)
     # ------------------------------------------------------------------
     if partition_matrix:
-        print()
-        print("=" * 40)
-        print("RICE PARTITIONING")
-        print("=" * 40)
+        section("RICE PARTITIONING")
         for source in all_matrix_sources:
-            print(f"\n  {source.name} ({source.channels}ch)...")
+            events.append(("print", f"\n  {source.name} ({source.channels}ch)..."))
             for part_args, bs in partition_matrix:
-                case_idx += 1
                 tag = "part" + "".join(a.strip("-") for a in part_args) + f"_bs{bs}"
-                result = run_case(source, part_args + ["--block-size", str(bs)], tag, block_size=bs)
-                all_results.append(result)
-                print(
-                    f"    [{case_idx}/{total_cases}] {' '.join(part_args)} block-size={bs}..."
-                    f" {result.message.split(' - ')[0]}"
-                )
+                case("    ", f"{' '.join(part_args)} block-size={bs}", source,
+                     part_args + ["--block-size", str(bs)], tag, bs)
         tail_args = ["--lpc-order", "12", "--partition-order", "6", "--block-size", "4096"]
         for source in short_tail_sources:
-            case_idx += 1
-            result = run_case(source, tail_args, "part_shorttail", block_size=4096)
-            all_results.append(result)
-            print(
-                f"  [{case_idx}/{total_cases}] {source.name} --lpc-order 12 --partition-order 6..."
-                f" {result.message.split(' - ')[0]}"
-            )
+            case("  ", f"{source.name} --lpc-order 12 --partition-order 6", source, tail_args,
+                 "part_shorttail", 4096)
         depth_args = ["--lpc-stereo-search", "--partition-order", "6", "--block-size", "4096"]
         for source in depth_channel_sources:
-            case_idx += 1
-            result = run_case(source, depth_args, "part_bs4096", block_size=4096)
-            all_results.append(result)
-            print(
-                f"  [{case_idx}/{total_cases}] {source.name} ({source.channels}ch, {source.bits}-bit)"
-                f" --lpc-stereo-search --partition-order 6... {result.message.split(' - ')[0]}"
-            )
+            case("  ", f"{source.name} ({source.channels}ch, {source.bits}-bit)"
+                 " --lpc-stereo-search --partition-order 6", source, depth_args, "part_bs4096", 4096)
+
+    cases = [event for event in events if event[0] == "case"]
+    # run_case() names its files after the source and tag: running at once, two cases
+    # sharing a name would overwrite each other's
+    names = [safe_name(f"{c[3].name}__{c[5]}") for c in cases]
+    duplicates = sorted({name for name in names if names.count(name) > 1})
+    if duplicates:
+        print(f"Error: cases share output names: {', '.join(duplicates)}")
+        return 1
+    results = run_parallel(lambda c: run_case(c[3], c[4], c[5], block_size=c[6]), cases,
+                           path_of=lambda c: c[3].wav_path)
+    all_results = []
+    for event in events:
+        if event[0] == "print":
+            print(event[1])
+            continue
+        result = next(results)
+        all_results.append(result)
+        print(f"{event[1]}[{len(all_results)}/{len(cases)}] {event[2]}..."
+              f" {result.message.split(' - ')[0]}")
 
     # ------------------------------------------------------------------
     # Report + summary
