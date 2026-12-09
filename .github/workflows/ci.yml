@@ -132,7 +132,7 @@ jobs:
         run: cmake -B build -DENABLE_SANITIZERS=ON -DENABLE_WERROR=ON host_examples/flac_to_wav
 
       - name: Build
-        run: cmake --build build
+        run: cmake --build build -j"$(nproc)"
 
       - name: Upload binary
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -333,7 +333,7 @@ jobs:
         run: cmake -B tests/fuzz/build -DFUZZ_USE_LIBFUZZER=OFF -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ tests/fuzz
 
       - name: Build fuzz harness
-        run: cmake --build tests/fuzz/build
+        run: cmake --build tests/fuzz/build -j"$(nproc)"
 
       - name: Run standalone torture battery
         env:
