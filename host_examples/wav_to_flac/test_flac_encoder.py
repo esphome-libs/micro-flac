@@ -143,12 +143,16 @@ def run_parallel(fn, items, path_of=lambda item: item):
         yield from map(fn, items)
         return
     order = sorted(range(len(items)), key=lambda i: -Path(path_of(items[i])).stat().st_size)
-    with ThreadPoolExecutor(max_workers=JOBS) as pool:
+    pool = ThreadPoolExecutor(max_workers=JOBS)
+    try:
         futures = [None] * len(items)
         for i in order:
             futures[i] = pool.submit(fn, items[i])
         for future in futures:
             yield future.result()
+    finally:
+        # On Ctrl-C or a failure, drop the queued tasks rather than run them all first
+        pool.shutdown(cancel_futures=True)
 
 
 def safe_name(s):

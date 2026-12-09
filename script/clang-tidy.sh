@@ -109,8 +109,9 @@ if [ -n "$FIX_FLAG" ]; then
     echo "Running clang-tidy --fix..."
     $CLANG_TIDY -p "$MERGED_DIR" --warnings-as-errors='*' $FIX_FLAG $SOURCES
 else
-    JOBS="${JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)}"
+    JOBS="${CLANG_TIDY_JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)}"
     echo "Running clang-tidy ($JOBS jobs)..."
-    printf '%s\n' $SOURCES | xargs -P "$JOBS" -n 1 \
+    # NUL-separated, so xargs takes each path as is (no quote or backslash parsing)
+    printf '%s\0' $SOURCES | xargs -0 -P "$JOBS" -n 1 \
         "$CLANG_TIDY" -p "$MERGED_DIR" --warnings-as-errors='*' --quiet
 fi
