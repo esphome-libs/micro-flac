@@ -174,7 +174,7 @@ With `FLACEncoderOptions::wasted_bits`, a subframe whose samples all end in the 
 
 ### Bit Writer Design
 
-`bit_writer.h` mirrors `bit_reader.h`: stack-local state (`BitWriterLocal`) the compiler can keep in registers, and header-only `FLAC_ALWAYS_INLINE` functions on it. `write_rice()` writes a whole code with one OR and shift when it fits the accumulator, and `write_zeros()` stores long unary runs as whole zero bytes. Residuals go through `write_rice_block()`, which skips every bounds check once the caller has proven the capacity, keeps the writer state in locals, and drains bytes only when the next code does not fit. Its output is identical to a `write_rice()` loop, which `test_bit_writer` checks.
+`bit_writer.h` mirrors `bit_reader.h`: stack-local state (`BitWriterLocal`) the compiler can keep in registers, and header-only `FLAC_ALWAYS_INLINE` functions on it. `write_rice()` writes a whole code with one OR and shift when it fits the accumulator, and `write_zeros()` stores long unary runs as whole zero bytes. Residuals go through `write_rice_block()`, which skips every bounds check once the caller has proven the capacity, keeps the writer state in locals, and drains bytes only when the next code does not fit. On x86-64 and arm64 it merges several codes before they reach the accumulator and stores whole words. Its output is identical to a `write_rice()` loop, which `test_bit_writer` checks.
 
 CRC is not computed inside the writer. `write_frame_header()` runs `calculate_crc8()` over the header bytes it writes directly, and `close_frame()` runs `update_crc16()` once over the finished frame.
 

@@ -198,8 +198,8 @@ static FLAC_ALWAYS_INLINE void write_rice(BitWriterLocal& bw, int32_t residual, 
 // state lives in locals for the whole block, and full bytes are drained only
 // when the next code does not fit. A code too long for the drained
 // accumulator takes the checked path. The bits are identical to write_rice().
-static FLAC_ALWAYS_INLINE void write_rice_block(BitWriterLocal& bw, const int32_t* residuals,
-                                                uint32_t count, uint8_t k) {
+static FLAC_ALWAYS_INLINE void write_rice_block_scalar(BitWriterLocal& bw, const int32_t* residuals,
+                                                       uint32_t count, uint8_t k) {
     if (FLAC_UNLIKELY(bw.overflow)) {
         return;
     }
@@ -268,6 +268,135 @@ static FLAC_ALWAYS_INLINE void write_rice_block(BitWriterLocal& bw, const int32_
     bw.nbits = BIT_BUFFER_BITS - space;
     bw.pos = pos;
 }
+
+// The merged path needs a 64-bit word and unaligned 8-byte stores, and is
+// measured only where FLAC_FAST_UNALIGNED_LOADS holds (x86-64 and arm64)
+#if BIT_BUFFER_BITS == 64 && defined(FLAC_FAST_UNALIGNED_LOADS)
+
+// The zigzagged residual, as in write_rice()
+static FLAC_ALWAYS_INLINE uint32_t rice_zigzag(int32_t residual) {
+    const uint32_t u =
+        // cppcheck-suppress shiftTooManyBitsSigned
+        // cppcheck-suppress shiftNegativeLHS
+        (static_cast<uint32_t>(residual) << 1) ^ static_cast<uint32_t>(residual >> 31);
+    return u;
+}
+
+// Add the `total` bits of `merged` to a word with under a byte pending,
+// store the word's eight bytes, most significant first, and keep what is left
+// of a byte
+static FLAC_ALWAYS_INLINE void rice_store_merged(uint64_t& acc, uint32_t& space, uint8_t*& pos,
+                                                 uint64_t merged, uint32_t total) {
+    space -= total;
+    acc |= merged << space;
+    const uint64_t big_endian = __builtin_bswap64(acc);  // These hosts are little-endian
+    memcpy(pos, &big_endian, sizeof(big_endian));
+    const uint32_t bytes = (BIT_BUFFER_BITS - space) >> 3;  // At most 7
+    pos += bytes;
+    acc <<= bytes * 8;
+    space += bytes * 8;
+}
+
+// write_rice_block_scalar() on a 64-bit accumulator, with the same bits.
+// Codes are merged four at a time (two for the long codes of a large k)
+// before they touch the accumulator, so its chain of dependent shifts runs
+// once per group, and the word is stored whole each time instead of drained
+// a byte at a time when full. A group that does not fit the word, and the
+// output's last bytes, where the 8-byte store could pass the end, go through
+// write_rice_block_scalar(). A store can leave up to 8 bytes past the block's
+// last one changed, always inside the buffer.
+static FLAC_ALWAYS_INLINE void write_rice_block(BitWriterLocal& bw, const int32_t* residuals,
+                                                uint32_t count, uint8_t k) {
+    if (FLAC_UNLIKELY(bw.overflow)) {
+        return;
+    }
+    constexpr uint32_t MERGED_MAX = 56;  // With under a byte pending, the word holds this much
+    constexpr size_t STORE_BYTES = sizeof(uint64_t);  // Output a store needs before the end
+    const uint32_t stop_bit = 1U << k;
+    const uint32_t klow_mask = stop_bit - 1U;
+    const uint32_t kp1 = static_cast<uint32_t>(k) + 1U;
+    if (2U * kp1 > MERGED_MAX) {  // Not even two of the shortest codes fit the word
+        write_rice_block_scalar(bw, residuals, count, k);
+        return;
+    }
+    // Four codes while four typical ones, of about k + 2 bits, fit the word
+    const bool quads = (kp1 + 1U) * 4U <= MERGED_MAX;
+    const uint32_t group = quads ? 4 : 2;
+    const int32_t* rp = residuals;
+    const int32_t* const end = residuals + count;
+    while (static_cast<uint32_t>(end - rp) >= group) {
+        uint64_t acc = bw.acc;
+        uint32_t space = BIT_BUFFER_BITS - bw.nbits;
+        uint8_t* pos = bw.pos;
+        if (quads) {
+            while (end - rp >= 4 && static_cast<size_t>(bw.end - pos) >= STORE_BYTES) {
+                const uint32_t u0 = rice_zigzag(rp[0]);
+                const uint32_t u1 = rice_zigzag(rp[1]);
+                const uint32_t u2 = rice_zigzag(rp[2]);
+                const uint32_t u3 = rice_zigzag(rp[3]);
+                const uint32_t q0 = u0 >> k;
+                const uint32_t q1 = u1 >> k;
+                const uint32_t q2 = u2 >> k;
+                const uint32_t q3 = u3 >> k;
+                const uint32_t len1 = q1 + kp1;
+                const uint32_t len2 = q2 + kp1;
+                const uint32_t len3 = q3 + kp1;
+                const uint32_t total = q0 + kp1 + len1 + len2 + len3;
+                // The first test keeps the total from wrapping
+                if (FLAC_UNLIKELY((q0 | q1 | q2 | q3) > MERGED_MAX) ||
+                    FLAC_UNLIKELY(total > MERGED_MAX)) {
+                    break;
+                }
+                const uint64_t first =
+                    (static_cast<uint64_t>(stop_bit | (u0 & klow_mask)) << len1) |
+                    (stop_bit | (u1 & klow_mask));
+                const uint64_t second =
+                    (static_cast<uint64_t>(stop_bit | (u2 & klow_mask)) << len3) |
+                    (stop_bit | (u3 & klow_mask));
+                rice_store_merged(acc, space, pos, (first << (len2 + len3)) | second, total);
+                rp += 4;
+            }
+        } else {
+            while (end - rp >= 2 && static_cast<size_t>(bw.end - pos) >= STORE_BYTES) {
+                const uint32_t u0 = rice_zigzag(rp[0]);
+                const uint32_t u1 = rice_zigzag(rp[1]);
+                const uint32_t q0 = u0 >> k;
+                const uint32_t q1 = u1 >> k;
+                const uint32_t len1 = q1 + kp1;
+                // k >= 13 here, so a quotient is under 2^19 and the total cannot wrap
+                const uint32_t total = q0 + kp1 + len1;
+                if (FLAC_UNLIKELY(total > MERGED_MAX)) {
+                    break;
+                }
+                const uint64_t merged =
+                    (static_cast<uint64_t>(stop_bit | (u0 & klow_mask)) << len1) |
+                    (stop_bit | (u1 & klow_mask));
+                rice_store_merged(acc, space, pos, merged, total);
+                rp += 2;
+            }
+        }
+        bw.acc = acc;
+        bw.nbits = BIT_BUFFER_BITS - space;
+        bw.pos = pos;
+        if (static_cast<uint32_t>(end - rp) >= group) {
+            write_rice_block_scalar(bw, rp, group, k);
+            if (FLAC_UNLIKELY(bw.overflow)) {
+                return;
+            }
+            rp += group;
+        }
+    }
+    write_rice_block_scalar(bw, rp, static_cast<uint32_t>(end - rp), k);
+}
+
+#else
+
+static FLAC_ALWAYS_INLINE void write_rice_block(BitWriterLocal& bw, const int32_t* residuals,
+                                                uint32_t count, uint8_t k) {
+    write_rice_block_scalar(bw, residuals, count, k);
+}
+
+#endif  // BIT_BUFFER_BITS == 64 && FLAC_FAST_UNALIGNED_LOADS
 
 // Pad with zero bits to the next byte boundary
 static FLAC_ALWAYS_INLINE void write_align_zero(BitWriterLocal& bw) {

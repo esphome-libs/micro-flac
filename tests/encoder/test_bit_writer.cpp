@@ -561,12 +561,17 @@ void test_rice_block_equivalence() {
 
     for (uint32_t iter = 0; iter < 2000; iter++) {
         const uint8_t k = static_cast<uint8_t>(rng() % 31);
-        const uint32_t count = 1 + static_cast<uint32_t>(rng() % 300);
-        const uint32_t misalign_bits = rng() % 8;  // starting nbits in [0, 8)
+        const uint32_t count = static_cast<uint32_t>(rng() % 301);  // An empty block too
+        const uint32_t misalign_bits = rng() % 8;                   // starting nbits in [0, 8)
 
         std::vector<int32_t> residuals(count);
         for (uint32_t i = 0; i < count; i++) {
-            switch (rng() % 5) {
+            const uint32_t kind = static_cast<uint32_t>(rng() % 6);
+            if (kind == 5 && k >= 26) {  // the int32 extremes, where their codes stay short
+                residuals[i] = ((rng() & 1U) != 0) ? INT32_MIN : INT32_MAX;
+                continue;
+            }
+            switch (kind % 5) {
                 case 0:  // small, typical
                     residuals[i] = static_cast<int32_t>(rng() % 64) - 32;
                     break;
@@ -589,7 +594,10 @@ void test_rice_block_equivalence() {
         }
 
         // Exact capacity from the codes' true bit lengths (matching the
-        // encoder's own capacity-proof arithmetic) plus slack.
+        // encoder's own capacity-proof arithmetic) plus 0 to 23 bytes of
+        // slack: with little, the 64-bit writer's whole-word stores must stop
+        // short of the end. Guard bytes after the capacity catch one that
+        // does not, with or without a sanitizer.
         uint64_t total_bits = misalign_bits;
         for (uint32_t i = 0; i < count; i++) {
             const int32_t r = residuals[i];
@@ -597,11 +605,12 @@ void test_rice_block_equivalence() {
             const uint32_t u = (static_cast<uint32_t>(r) << 1) ^ static_cast<uint32_t>(r >> 31);
             total_bits += (u >> k) + 1U + k;
         }
-        const size_t cap = static_cast<size_t>(total_bits / 8) + 16;
+        const size_t cap = static_cast<size_t>((total_bits + 7) / 8) + (rng() % 24);
+        constexpr size_t GUARD_BYTES = 16;
         static std::vector<uint8_t> buf_ref;
         static std::vector<uint8_t> buf_blk;
-        buf_ref.assign(cap, 0xAA);
-        buf_blk.assign(cap, 0xAA);
+        buf_ref.assign(cap + GUARD_BYTES, 0xAA);
+        buf_blk.assign(cap + GUARD_BYTES, 0xAA);
 
         BitWriterLocal ref{};
         writer_init(ref, buf_ref.data(), cap);
@@ -624,6 +633,9 @@ void test_rice_block_equivalence() {
         const size_t blk_bytes = writer_flush(blk, buf_blk.data());
         assert(ref_bytes == blk_bytes);
         assert(std::memcmp(buf_ref.data(), buf_blk.data(), ref_bytes) == 0);
+        for (size_t i = cap; i < cap + GUARD_BYTES; i++) {
+            assert(buf_ref[i] == 0xAA && buf_blk[i] == 0xAA);
+        }
     }
 
     std::printf("  write_rice_block == per-code write_rice (2000 fuzz blocks): OK\n");

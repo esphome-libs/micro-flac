@@ -119,8 +119,8 @@
 #error "Cannot determine the target's byte order"
 #endif
 
-// 64-bit little-endian hosts with cheap unaligned 32-bit loads. Xtensa faults
-// on them and RISC-V may trap, so embedded targets leave this undefined.
+// 64-bit little-endian hosts with cheap unaligned loads and stores. Xtensa
+// faults on them and RISC-V may trap, so embedded targets leave this undefined.
 #if (defined(__x86_64__) || defined(_M_X64) || defined(__aarch64__) || defined(_M_ARM64)) && \
     FLAC_LITTLE_ENDIAN
 #define FLAC_FAST_UNALIGNED_LOADS 1
