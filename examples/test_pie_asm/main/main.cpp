@@ -660,11 +660,16 @@ void test_encodes() {
         uint8_t lpc_order;
         bool search;
         uint8_t partition_order;
+        uint8_t windows;
     };
     static const Options OPTIONS[] = {
-        {"fixed", false, 0, false, 0},     {"fixed r4", false, 0, false, 4},
-        {"lpc8", true, 8, false, 0},       {"lpc12 r6", true, 12, false, 6},
-        {"lpc8 search", true, 8, true, 0},
+        {"fixed", false, 0, false, 0, 1},
+        {"fixed r4", false, 0, false, 4, 1},
+        {"lpc8", true, 8, false, 0, 1},
+        {"lpc12 r6", true, 12, false, 6, 1},
+        {"lpc8 search", true, 8, true, 0, 1},
+        {"lpc8 windows", true, 8, false, 0, 3},
+        {"lpc8 search windows", true, 8, true, 4, 3},
     };
 
     const size_t pcm_capacity = static_cast<size_t>(SIGNAL_FRAMES) * 8 * 4;
@@ -705,6 +710,7 @@ void test_encodes() {
                         }
                         options.lpc_stereo_search = o.search;
                         options.max_rice_partition_order = o.partition_order;
+                        options.lpc_window_subdivisions = o.windows;
 
                         size_t bytes_off = 0;
                         size_t bytes_on = 0;
@@ -755,7 +761,7 @@ void test_encodes() {
 
     printf("\nStack used by an encode, in bytes (kernels off / on):\n");
     for (size_t i = 0; i < NUM_OPTIONS; i++) {
-        printf("  %-12s %5zu / %5zu\n", OPTIONS[i].name, stack_off[i], stack_on[i]);
+        printf("  %-20s %5zu / %5zu\n", OPTIONS[i].name, stack_off[i], stack_on[i]);
     }
 }
 

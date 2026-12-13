@@ -193,7 +193,22 @@ void check_config_validation() {
         check("lpc_stereo_search on mono (accepted, ignored)", first_use(make_format(1, 16), lpc),
               FLAC_ENCODER_SUCCESS);
         lpc.lpc_stereo_search = false;
+        lpc.lpc_window_subdivisions = 0;
+        check("lpc with lpc_window_subdivisions 0 (below min)", first_use(make_format(2, 16), lpc),
+              FLAC_ENCODER_ERROR_BAD_CONFIG);
+        lpc.lpc_window_subdivisions = FLACEncoder::MAX_LPC_WINDOW_SUBDIVISIONS + 1;
+        check("lpc with lpc_window_subdivisions 4 (above max)", first_use(make_format(2, 16), lpc),
+              FLAC_ENCODER_ERROR_BAD_CONFIG);
+        lpc.lpc_window_subdivisions = FLACEncoder::MAX_LPC_WINDOW_SUBDIVISIONS;
+        check("lpc with lpc_window_subdivisions 3 (max)", first_use(make_format(2, 16), lpc),
+              FLAC_ENCODER_SUCCESS);
+        check("lpc_window_subdivisions on a 32-bit stream (accepted, ignored)",
+              first_use(make_format(2, 32), lpc), FLAC_ENCODER_SUCCESS);
         lpc.lpc = false;
+        lpc.lpc_window_subdivisions = 0;
+        check("lpc_window_subdivisions 0 with lpc off (ignored)",
+              first_use(make_format(2, 16), lpc), FLAC_ENCODER_SUCCESS);
+        lpc.lpc_window_subdivisions = 1;
         lpc.max_lpc_order = 0;
         check("max_lpc_order 0 with lpc off (ignored)", first_use(make_format(2, 16), lpc),
               FLAC_ENCODER_SUCCESS);
@@ -218,14 +233,15 @@ void check_config_validation() {
         options.lpc = true;
         options.max_lpc_order = 5;
         options.lpc_stereo_search = true;
+        options.lpc_window_subdivisions = 2;
         options.max_rice_partition_order = 3;
         options.wasted_bits = false;
         const FLACEncoder e(make_format(2, 16), options);
         const FLACEncoderOptions& got = e.get_options();
         check_true("get_options() returns the options passed",
                    got.block_size == 1152 && got.lpc && got.max_lpc_order == 5 &&
-                       got.lpc_stereo_search && got.max_rice_partition_order == 3 &&
-                       !got.wasted_bits);
+                       got.lpc_stereo_search && got.lpc_window_subdivisions == 2 &&
+                       got.max_rice_partition_order == 3 && !got.wasted_bits);
     }
 
     std::printf("\nUnsupported configurations fail every call until reconfigured:\n");
@@ -914,6 +930,7 @@ bool matches_fresh(const FLACEncoder& e, const PcmFormat& format,
         e.get_options().block_size == options.block_size && e.get_options().lpc == options.lpc &&
         e.get_options().max_lpc_order == options.max_lpc_order &&
         e.get_options().lpc_stereo_search == options.lpc_stereo_search &&
+        e.get_options().lpc_window_subdivisions == options.lpc_window_subdivisions &&
         e.get_options().max_rice_partition_order == options.max_rice_partition_order &&
         e.get_options().wasted_bits == options.wasted_bits;
 #ifndef MICRO_FLAC_ENCODER_DISABLE_LPC
@@ -945,6 +962,7 @@ void check_reconfigure() {
     rich_options.lpc = true;
     rich_options.max_lpc_order = 8;
     rich_options.lpc_stereo_search = true;
+    rich_options.lpc_window_subdivisions = 3;
     rich_options.max_rice_partition_order = 4;
     // Plain: mono 24-bit at a table rate with every option off, wasted-bits
     // detection included, so stale LPC, partitioning and options would show
@@ -1214,6 +1232,31 @@ std::vector<uint8_t> make_tonal(uint32_t n, uint32_t channels, uint32_t bits) {
     return out;
 }
 
+// Blocks of one spectrum per third (or half, in units of sixths): tone > 0 is
+// a sine of that phase step under faint noise, 0 is white noise of amplitude
+// `loudness` (the sine's is 1000). Only a predictor fitted without the noise
+// does well on the tones.
+std::vector<uint8_t> make_stretches(uint32_t n, uint32_t channels, uint32_t bits, uint32_t block,
+                                    const double (&tones)[6], double loudness) {
+    const uint32_t bytes = (bits + 7) / 8;
+    const double scale = static_cast<double>(1U << (bits - 16));
+    std::vector<uint8_t> out(static_cast<size_t>(n) * channels * bytes);
+    uint32_t state = 0x2545F491U;
+    size_t pos = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        const double tone = tones[((i % block) * 6) / block];
+        for (uint32_t c = 0; c < channels; c++) {
+            state = (state * 1664525U) + 1013904223U;
+            const double noise = (static_cast<double>(state >> 8) / 8388608.0) - 1.0;
+            const double v = (tone > 0.0) ? (1000.0 * std::sin((tone * i) + c)) + (2.0 * noise)
+                                          : loudness * noise;
+            pack_sample(&out[pos], static_cast<int32_t>(scale * v), bits, bytes, 0);
+            pos += bytes;
+        }
+    }
+    return out;
+}
+
 // Encode `packed` whole and return the stream's size, or 0 on failure.
 size_t encoded_size(const PcmFormat& format, const FLACEncoderOptions& options,
                     const std::vector<uint8_t>& packed,
@@ -1331,6 +1374,61 @@ void check_lpc() {
         char label[96];
         std::snprintf(label, sizeof(label), "%u-bit stereo: output unchanged by lpc", bits);
         check_true(label, !off.empty() && off == on);
+    }
+
+    // The window search has to find a stretch with a spectrum of its own: a
+    // tone in half of each block or a third, with noise in the rest, and two
+    // tones around noise, which only the block without its middle third fits.
+    // A build or a depth without the search must ignore the option. (With one
+    // Rice parameter per subframe the noise hides the gain, so a build without
+    // partitioning only has to encode.)
+    struct Stretches {
+        const char* name;
+        double tones[6];
+        double loudness;
+        double saved[2];  // At least this many bits per sample at 2 and 3 subdivisions
+    };
+    static const Stretches STRETCHES[] = {
+        {"tone in the second half", {0, 0, 0, 0.7, 0.7, 0.7}, 3000, {2.5, 2.5}},
+        {"tone in the last third", {0, 0, 0, 0, 0.7, 0.7}, 3000, {0.0, 1.4}},
+        {"two tones around noise", {0.7, 0.7, 0, 0, 1.9, 1.9}, 300, {0.0, 1.0}},
+    };
+    for (const Stretches& s : STRETCHES) {
+        for (const uint32_t bits : {16U, 24U, 32U}) {
+            for (const uint32_t channels : {1U, 2U}) {
+                const std::vector<uint8_t> in =
+                    make_stretches(4096 * 3, channels, bits, 4096, s.tones, s.loudness);
+                FLACEncoderOptions options = make_lpc_options(4096, 8);
+                options.lpc_stereo_search = true;
+                options.max_rice_partition_order = 4;
+                std::vector<uint8_t> out[3];
+                for (uint8_t w = 0; w < 3; w++) {
+                    options.lpc_window_subdivisions = static_cast<uint8_t>(w + 1);
+                    encoded_size(make_format(channels, bits), options, in, &out[w]);
+                }
+                const auto saved = [&](uint32_t w) {
+                    return 8.0 *
+                           (static_cast<double>(out[0].size()) -
+                            static_cast<double>(out[w].size())) /
+                           (4096.0 * 3.0 * channels);
+                };
+                const char* expected = "encode";
+                bool ok = !out[0].empty() && !out[1].empty() && !out[2].empty();
+                // cppcheck-suppress knownConditionTrueFalse -- depends on the build
+                if (!FLACEncoder::LPC_WINDOW_SEARCH_AVAILABLE || beyond_lpc_depth(bits)) {
+                    expected = "ignored";
+                    ok = ok && out[1] == out[0] && out[2] == out[0];
+                } else if (FLACEncoder::RICE_PARTITIONS_AVAILABLE) {
+                    expected = "smaller";
+                    ok = ok && saved(1) >= s.saved[0] && saved(2) >= s.saved[1];
+                }
+                char label[128];
+                std::snprintf(label, sizeof(label), "%u-bit %u ch %s: windows %s (%zu, %zu, %zu)",
+                              bits, channels, s.name, expected, out[0].size(), out[1].size(),
+                              out[2].size());
+                check_true(label, ok);
+            }
+        }
     }
 
     // Full-scale extremes (the largest residuals, and the widest side

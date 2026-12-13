@@ -1143,6 +1143,12 @@ def main():
         (["--lpc"], bs) for bs in (16, 192, 1000, 4096)
     ] + [(["--lpc-order", "1"], 4096), (["--lpc-order", "12"], 4096)] + [
         (["--lpc-stereo-search"], bs) for bs in (192, 4096)
+    ] + [
+        # The window search: halves, then thirds too, alone and after the
+        # stereo search; 100 and 192 samples are too short for one or both
+        (["--lpc-windows", "2"], 4096), (["--lpc-windows", "3"], 1000),
+        (["--lpc-windows", "3"], 192), (["--lpc-windows", "3"], 100),
+        (["--lpc-stereo-search", "--lpc-windows", "3", "--lpc-order", "12"], 4096),
     ]
     if args.skip_lpc:
         skip_notes.append("--skip-lpc passed -- LPC pass skipped")
@@ -1158,7 +1164,9 @@ def main():
         (["--partition-order", "6"], bs) for bs in (16, 1000, 1152, 4096)
     ] + [
         (["--lpc", "--partition-order", "6"], bs) for bs in (192, 4096)
-    ] + [(["--lpc-stereo-search", "--lpc-order", "12", "--partition-order", "6"], 4096)]
+    ] + [(["--lpc-stereo-search", "--lpc-order", "12", "--partition-order", "6"], 4096),
+         (["--lpc-stereo-search", "--lpc-windows", "3", "--lpc-order", "12",
+           "--partition-order", "6"], 4096)]
     if args.skip_partitions:
         skip_notes.append("--skip-partitions passed -- Rice partitioning pass skipped")
         partition_matrix = []
@@ -1214,6 +1222,10 @@ def main():
         for source in depth_channel_sources:
             case("  ", f"{source.name} ({source.channels}ch, {source.bits}-bit) --lpc", source,
                  ["--lpc", "--block-size", "4096"], "lpc_bs4096", 4096)
+        for source in depth_channel_sources:
+            case("  ", f"{source.name} ({source.channels}ch, {source.bits}-bit) --lpc-windows 3",
+                 source, ["--lpc-stereo-search", "--lpc-windows", "3", "--block-size", "4096"],
+                 "lpcwin3_bs4096", 4096)
 
     # ------------------------------------------------------------------
     # Rice partitioning (FLACEncoderOptions::max_rice_partition_order)

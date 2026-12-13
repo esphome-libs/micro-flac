@@ -221,12 +221,19 @@ jobs:
 
       - name: Build and run unit tests
         run: |
-          cmake -B build-encoder -DENABLE_WERROR=ON \
-            -DMICRO_FLAC_ENCODER_ENABLE_LPC=${{ matrix.lpc }} \
-            -DMICRO_FLAC_ENCODER_ENABLE_RICE_PARTITIONS=${{ matrix.partitions }} \
-            tests/encoder
-          cmake --build build-encoder -j"$(nproc)"
-          ctest --test-dir build-encoder --output-on-failure
+          # With and (as ESP-IDF builds by default) without the LPC window search
+          for windows in ON OFF; do
+            echo "::group::LPC_WINDOW_SEARCH=$windows"
+            dir="build-encoder-$windows"
+            cmake -B "$dir" -DENABLE_WERROR=ON \
+              -DMICRO_FLAC_ENCODER_ENABLE_LPC=${{ matrix.lpc }} \
+              -DMICRO_FLAC_ENCODER_ENABLE_RICE_PARTITIONS=${{ matrix.partitions }} \
+              -DMICRO_FLAC_ENCODER_ENABLE_LPC_WINDOW_SEARCH="$windows" \
+              tests/encoder
+            cmake --build "$dir" -j"$(nproc)"
+            ctest --test-dir "$dir" --output-on-failure
+            echo "::endgroup::"
+          done
 
       - name: Get the FLAC test files
         uses: ./.github/actions/flac-test-files

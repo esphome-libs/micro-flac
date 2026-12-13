@@ -29,6 +29,12 @@
 #include <cstdint>
 #include <cstring>
 
+// The window search (FLACEncoderOptions::lpc_window_subdivisions) is part of LPC
+#if !defined(MICRO_FLAC_ENCODER_DISABLE_LPC_WINDOW_SEARCH) && \
+    !defined(MICRO_FLAC_ENCODER_DISABLE_LPC)
+#define FLAC_LPC_WINDOW_SEARCH
+#endif
+
 namespace micro_flac {
 
 namespace {
@@ -725,6 +731,9 @@ struct SubframeSettings {
     uint32_t lpc_max_order;        // cppcheck-suppress unusedStructMember
     uint32_t lpc_precision;        // cppcheck-suppress unusedStructMember
     uint32_t max_partition_order;  // cppcheck-suppress unusedStructMember
+#ifdef FLAC_LPC_WINDOW_SEARCH
+    uint32_t lpc_window_subdivisions;  // cppcheck-suppress unusedStructMember
+#endif
 };
 
 // Pass B's signatures carry a design pointer in every build; only LPC defines it.
@@ -966,6 +975,11 @@ FLAC_NOINLINE void write_lpc_subframe(BitWriterLocal& bw, const PackedSignal& si
     signal.residual_chunks<0>(emit);
 }
 
+#ifdef FLAC_LPC_WINDOW_SEARCH
+void search_lpc_windows(const PackedSignal& signal, uint32_t bps, const SubframeSettings& settings,
+                        LpcCandidate& best, bool& have_best);
+#endif
+
 #endif  // MICRO_FLAC_ENCODER_DISABLE_LPC
 
 // Write one subframe at depth bps: CONSTANT, the cheaper of FIXED (at its
@@ -1005,7 +1019,13 @@ FLAC_NOINLINE void write_subframe(BitWriterLocal& bw, const PackedSignal& signal
     } else if (settings.lpc_max_order != 0) {
         // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init) -- design_lpc() sets it
         LpcCandidate candidate;
-        if (design_lpc(signal, bps, settings, candidate) && candidate.estimated_bits < fixed_bits) {
+        bool designed_here = design_lpc(signal, bps, settings, candidate);
+#ifdef FLAC_LPC_WINDOW_SEARCH
+        if (settings.lpc_window_subdivisions > 1) {
+            search_lpc_windows(signal, bps, settings, candidate, designed_here);
+        }
+#endif
+        if (designed_here && candidate.estimated_bits < fixed_bits) {
             write_lpc_subframe(bw, signal, bps, candidate);
             return;
         }
@@ -1165,8 +1185,155 @@ FLAC_NOINLINE StereoPlan search_stereo_lpc(const PackedSignal& base,
                 !analyses[i].is_constant && design_lpc(signal, signal_bps, settings, designs[i]);
         }
     }
+#ifdef FLAC_LPC_WINDOW_SEARCH
+    if (settings.lpc_window_subdivisions > 1) {
+        // The window search, for the two signals the plan would code; the
+        // plan is then chosen again from what it found
+        const StereoPlan first = choose_stereo_plan_with_lpc(analyses, designs, designed, bps, out);
+        const uint32_t chosen[2] = {static_cast<uint32_t>(first.sig0),
+                                    static_cast<uint32_t>(first.sig1)};
+        for (const uint32_t i : chosen) {
+            if (analyses[i].is_constant) {
+                continue;
+            }
+            PackedSignal signal = base;
+            signal.sig = ids[i];
+            signal.wasted = wasted[i];
+            const uint32_t signal_bps = ((ids[i] == SignalId::SIDE) ? bps + 1 : bps) - wasted[i];
+            search_lpc_windows(signal, signal_bps, settings, designs[i], designed[i]);
+        }
+    }
+#endif
     return choose_stereo_plan_with_lpc(analyses, designs, designed, bps, out);
 }
+
+#ifdef FLAC_LPC_WINDOW_SEARCH
+
+// ----------------------------------------------------------------------------
+// Window search (FLACEncoderOptions::lpc_window_subdivisions)
+// ----------------------------------------------------------------------------
+//
+// Beyond the whole block's window, each half of the block (and each third) is
+// windowed on its own, and a predictor is designed from each part's
+// autocorrelation and from the whole block's less that part's. Each is priced
+// like any LPC candidate and the cheapest kept: see src/README.md. One
+// candidate at a time, so the stack holds the autocorrelations but only two
+// candidates.
+
+// Two halves and three thirds
+constexpr uint32_t LPC_WINDOW_MAX_PARTS = 5;
+// Parts shorter than this are not tried: too few samples to fit a predictor to
+constexpr uint32_t LPC_WINDOW_MIN_PART_SAMPLES = 64;
+
+// Begin the autocorrelation of n samples under a Tukey(0.5 / divisor) window:
+// the taper lpc_autocorrelation_begin() gives a signal `divisor` times shorter
+FLAC_COLD_SECTION void begin_window(LpcAutocorrelation& ac, uint32_t n, uint32_t lags, uint32_t bps,
+                                    bool wide, uint32_t divisor) {
+    if (wide) {
+        lpc_autocorrelation_begin_wide(ac, n / divisor, lags, bps);
+    } else {
+        lpc_autocorrelation_begin(ac, n / divisor, lags, bps);
+    }
+    ac.n = n;
+}
+
+struct LpcWindows {
+    LpcAutocorrelation whole;
+    LpcAutocorrelation part[LPC_WINDOW_MAX_PARTS];
+    uint32_t begin[LPC_WINDOW_MAX_PARTS];  // Each part's samples: [begin, end)
+    uint32_t end[LPC_WINDOW_MAX_PARTS];
+    uint32_t count;
+};
+
+// One walk for every window's autocorrelation: each sample goes to the whole
+// block's and to one part's per subdivision
+FLAC_COLD_SECTION FLAC_NOINLINE void correlate_lpc_windows(const PackedSignal& signal, uint32_t bps,
+                                                           uint32_t lags, uint32_t subdivisions,
+                                                           LpcWindows& windows) {
+    FLAC_LPC_WORK_BUFFER(work);
+    const uint32_t n = signal.n;
+    const bool wide = deep_stream(signal);
+    // Each part's taper is a quarter of the part at either end. The whole
+    // block's is as long as the shortest part's, or taking a part away would
+    // leave negative weights at the block's ends.
+    begin_window(windows.whole, n, lags, bps, wide, subdivisions);
+    windows.count = 0;
+    for (uint32_t parts = 2; parts <= subdivisions && n / parts >= LPC_WINDOW_MIN_PART_SAMPLES;
+         parts++) {
+        for (uint32_t i = 0; i < parts; i++) {
+            const uint32_t w = windows.count++;
+            windows.begin[w] = static_cast<uint32_t>((static_cast<uint64_t>(i) * n) / parts);
+            windows.end[w] = static_cast<uint32_t>((static_cast<uint64_t>(i + 1) * n) / parts);
+            begin_window(windows.part[w], windows.end[w] - windows.begin[w], lags, bps, wide, 1);
+        }
+    }
+    uint32_t position = 0;
+    auto correlate = [&](const int32_t* s, uint32_t m) {
+        lpc_autocorrelation_update(windows.whole, s, m, work);
+        for (uint32_t w = 0; w < windows.count; w++) {
+            const uint32_t from = (windows.begin[w] > position) ? windows.begin[w] : position;
+            const uint32_t to = (windows.end[w] < position + m) ? windows.end[w] : (position + m);
+            if (from < to) {
+                lpc_autocorrelation_update(windows.part[w], s + (from - position), to - from, work);
+            }
+        }
+        position += m;
+    };
+    signal.residual_chunks<0>(correlate);
+}
+
+// Design and price the predictor of one window's autocorrelation, keeping it
+// if it beats `best`
+FLAC_COLD_SECTION FLAC_NOINLINE void try_lpc_window(const PackedSignal& signal, uint32_t bps,
+                                                    const SubframeSettings& settings,
+                                                    const LpcAutocorrelation& ac,
+                                                    LpcCandidate& best, bool& have_best) {
+    // A difference of two windows' sums need not be a true autocorrelation,
+    // whose lags never exceed lag 0, as lpc_design() relies on
+    for (uint32_t l = 1; l <= ac.lags; l++) {
+        const int64_t magnitude = (ac.sum[l] < 0) ? -ac.sum[l] : ac.sum[l];
+        if (magnitude > ac.sum[0]) {
+            return;
+        }
+    }
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init) -- lpc_design() and pricing set it
+    LpcCandidate candidate;
+    if (lpc_design(ac, bps, settings.lpc_precision, candidate.predictor) &&
+        price_lpc_alone(signal, bps, settings, candidate) &&
+        (!have_best || candidate.estimated_bits < best.estimated_bits)) {
+        best = candidate;
+        have_best = true;
+    }
+}
+
+// The window search for one signal. `best` is the whole block's candidate if
+// `have_best`; both are updated when a window's predictor is cheaper.
+FLAC_COLD_SECTION FLAC_NOINLINE void search_lpc_windows(const PackedSignal& signal, uint32_t bps,
+                                                        const SubframeSettings& settings,
+                                                        LpcCandidate& best, bool& have_best) {
+    const uint32_t n = signal.n;
+    if (n < 2 * LPC_WINDOW_MIN_PART_SAMPLES) {
+        return;
+    }
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init) -- correlate_lpc_windows() sets it
+    LpcWindows windows;
+    correlate_lpc_windows(signal, bps, settings.lpc_max_order, settings.lpc_window_subdivisions,
+                          windows);
+    for (uint32_t w = 0; w < windows.count; w++) {
+        LpcAutocorrelation& part = windows.part[w];
+        // The whole block without the part, then the part alone. Either
+        // predicts the whole block, whose length sets the order.
+        LpcAutocorrelation rest = windows.whole;
+        for (uint32_t l = 0; l <= rest.lags; l++) {
+            rest.sum[l] -= part.sum[l];
+        }
+        part.n = n;
+        try_lpc_window(signal, bps, settings, part, best, have_best);
+        try_lpc_window(signal, bps, settings, rest, best, have_best);
+    }
+}
+
+#endif  // FLAC_LPC_WINDOW_SEARCH
 
 // Subframe k's design from the search, or null where FIXED won. Either way
 // Pass B designs no LPC of its own.
@@ -1206,10 +1373,12 @@ constexpr size_t FLACEncoder::HEADER_BYTES;
 constexpr uint32_t FLACEncoder::MIN_BLOCK_SIZE;
 constexpr uint32_t FLACEncoder::MAX_BLOCK_SIZE;
 constexpr uint8_t FLACEncoder::MAX_LPC_ORDER;
+constexpr uint8_t FLACEncoder::MAX_LPC_WINDOW_SUBDIVISIONS;
 constexpr bool FLACEncoder::LPC_AVAILABLE;
 constexpr uint8_t FLACEncoder::MAX_LPC_BITS_PER_SAMPLE;
 constexpr uint8_t FLACEncoder::MAX_RICE_PARTITION_ORDER;
 constexpr bool FLACEncoder::RICE_PARTITIONS_AVAILABLE;
+constexpr bool FLACEncoder::LPC_WINDOW_SEARCH_AVAILABLE;
 #endif
 
 // ============================================================================
@@ -1422,6 +1591,10 @@ void FLACEncoder::configure(const PcmFormat& format, const FLACEncoderOptions& o
     if (options.lpc && (options.max_lpc_order < 1 || options.max_lpc_order > MAX_LPC_ORDER)) {
         return;
     }
+    if (options.lpc && (options.lpc_window_subdivisions < 1 ||
+                        options.lpc_window_subdivisions > MAX_LPC_WINDOW_SUBDIVISIONS)) {
+        return;
+    }
     if (options.max_rice_partition_order > MAX_RICE_PARTITION_ORDER) {
         return;
     }
@@ -1561,8 +1734,14 @@ FLACEncoderResult FLACEncoder::encode_frame(const uint8_t* input, uint32_t num_s
     // Each signal of this frame is `base` with its channel or candidate set
     const PackedSignal base{input, num_samples,    bps, bytes,     nch,
                             0,     SignalId::LEFT, a,   chunk_len, 0};
+#ifdef FLAC_LPC_WINDOW_SEARCH
+    const SubframeSettings settings{this->lpc_max_order_, this->lpc_precision_,
+                                    this->max_partition_order_,
+                                    this->options_.lpc_window_subdivisions};
+#else
     const SubframeSettings settings{this->lpc_max_order_, this->lpc_precision_,
                                     this->max_partition_order_};
+#endif
     const bool find_wasted = this->options_.wasted_bits;
 
     if (nch != 2) {
@@ -1741,7 +1920,11 @@ FLAC_COLD_SECTION FLACEncoderResult FLACEncoder::encode_frame64(const uint8_t* i
     // Each signal of this frame is `base` with its channel or candidate set
     const PackedSignal base{input,          num_samples,  bps,           4, nch, 0,
                             SignalId::LEFT, this->chunk_, CHUNK_SAMPLES, 0};
+#ifdef FLAC_LPC_WINDOW_SEARCH
+    const SubframeSettings settings{0, 0, this->max_partition_order_, 1};
+#else
     const SubframeSettings settings{0, 0, this->max_partition_order_};
+#endif
     const bool find_wasted = this->options_.wasted_bits;
     BitWriterLocal bw{};
 
