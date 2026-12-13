@@ -35,4 +35,13 @@ function(flac_get_sources SOURCE_DIR)
         ${SOURCE_DIR}/src/xtensa/lpc_mac16_xtensa.S
         PARENT_SCOPE
     )
+
+    # RISC-V PIE (Xespv) assembly sources (ESP-IDF only: ESP32-P4)
+    set(FLAC_RISCV_PIE_SOURCES
+        ${SOURCE_DIR}/src/riscv/fixed_predictor_pie.S
+        ${SOURCE_DIR}/src/riscv/lpc_analysis_pie.S
+        ${SOURCE_DIR}/src/riscv/pcm_unpacking_pie.S
+        ${SOURCE_DIR}/src/riscv/rice_coding_pie.S
+        PARENT_SCOPE
+    )
 endfunction()

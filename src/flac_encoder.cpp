@@ -22,6 +22,7 @@
 #include "lpc_analysis.h"
 #include "pcm_packing.h"
 #include "rice_partitions.h"
+#include "riscv/pie_kernels.h"  // IWYU pragma: keep (contents only visible on ESP32-P4 builds)
 #include "subframe_coding.h"
 
 #include <cstdint>
@@ -109,6 +110,8 @@ void left_right_to_mid_side(int32_t* left_to_mid, int32_t* right_to_side, uint32
     }
 }
 
+#if (FLAC_PIE_ENABLED != 1)  // The PIE scan collects the ORs itself
+
 // left_right_to_mid_side(), also ORing each candidate's samples into `bits`
 // (indexed by SignalId) for wasted-bits detection while all four are in
 // registers.
@@ -135,6 +138,8 @@ FLAC_NOINLINE void left_right_to_mid_side_or(int32_t* left_to_mid, int32_t* righ
     bits[2] |= bits_mid;
     bits[3] |= bits_side;
 }
+
+#endif  // FLAC_PIE_ENABLED
 
 // ============================================================================
 // Pass A: per-signal cost analysis
@@ -310,12 +315,79 @@ FLAC_NOINLINE ChannelAnalysis finish_analysis(const uint64_t (&sums)[MAX_FIXED_O
     return result;
 }
 
+#if (FLAC_PIE_ENABLED == 1)
+
+// Vectors scan_chunk() takes per kernel call, whose differences go on its stack
+constexpr uint32_t PIE_SCAN_VECTORS = 16;
+
+// scan_range() over the PIE kernel, also ORing the chunk's samples [0, end)
+// into `bits` (or_samples()). Samples before the first 16-byte boundary and
+// after the last whole vector go through scan_range(), which carries the same
+// state.
+FLAC_NOINLINE void scan_chunk(SignalScan& scan, const int32_t* chunk, uint32_t begin, uint32_t end,
+                              uint32_t bps, uint32_t& bits) {
+    const uint32_t sum_chunk = sum_chunk_samples(bps);
+    uint32_t seen = bits;
+    uint32_t i = begin;
+    const uint32_t head = pie_head_samples(chunk + i, end - i);
+    for (uint32_t j = 0; j < i + head; j++) {
+        seen |= static_cast<uint32_t>(chunk[j]);
+    }
+    scan_range(scan, chunk, i, i + head, sum_chunk);
+    i += head;
+    alignas(PIE_VECTOR_BYTES) int32_t diff[PIE_SCAN_VECTORS * PIE_VECTOR_SAMPLES];
+    while (end - i >= PIE_VECTOR_SAMPLES) {
+        // A lane sums one magnitude per vector, each below 2^(bps + 3), so
+        // sum_chunk vectors keep it within 32 bits (sum_chunk_samples())
+        uint32_t vectors = (end - i) / PIE_VECTOR_SAMPLES;
+        vectors = (vectors > sum_chunk) ? sum_chunk : vectors;
+        vectors = (vectors > PIE_SCAN_VECTORS) ? PIE_SCAN_VECTORS : vectors;
+        // Each order's sum as four lanes, then the OR of the samples
+        alignas(PIE_VECTOR_BYTES) uint32_t lanes[MAX_FIXED_ORDER + 2][PIE_VECTOR_SAMPLES] = {};
+        micro_flac_pie_scan(chunk + i, diff, vectors, scan.prev, &lanes[0][0]);
+        for (uint32_t order = 0; order <= MAX_FIXED_ORDER; order++) {
+            for (const uint32_t lane : lanes[order]) {
+                scan.sum[order] += lane;  // In 64 bits: the four together can pass 32
+            }
+        }
+        seen |= lanes[MAX_FIXED_ORDER + 1][0] | lanes[MAX_FIXED_ORDER + 1][1] |
+                lanes[MAX_FIXED_ORDER + 1][2] | lanes[MAX_FIXED_ORDER + 1][3];
+        i += vectors * PIE_VECTOR_SAMPLES;
+    }
+    for (uint32_t j = i; j < end; j++) {
+        seen |= static_cast<uint32_t>(chunk[j]);
+    }
+    scan_range(scan, chunk, i, end, sum_chunk);
+    bits = seen;
+}
+
+// left_right_to_mid_side() over the PIE kernel
+FLAC_NOINLINE void left_right_to_mid_side_pie(int32_t* left_to_mid, int32_t* right_to_side,
+                                              uint32_t n) {
+    // Both halves of chunk_ are a whole number of vectors apart, so they
+    // reach a 16-byte boundary together
+    const uint32_t head = pie_head_samples(left_to_mid, n);
+    left_right_to_mid_side(left_to_mid, right_to_side, head);
+    const uint32_t vectors = (n - head) / PIE_VECTOR_SAMPLES;
+    if (vectors != 0) {
+        micro_flac_pie_mid_side(left_to_mid + head, right_to_side + head, vectors);
+    }
+    const uint32_t done = head + (vectors * PIE_VECTOR_SAMPLES);
+    left_right_to_mid_side(left_to_mid + done, right_to_side + done, n - done);
+}
+
+#else  // FLAC_PIE_ENABLED
+
 // Continue a scan over [begin, end) of an unpacked chunk, out of line so its
 // several call sites share one copy
 FLAC_NOINLINE void scan_chunk(SignalScan& scan, const int32_t* chunk, uint32_t begin, uint32_t end,
                               uint32_t bps) {
     scan_range(scan, chunk, begin, end, sum_chunk_samples(bps));
 }
+
+#endif  // FLAC_PIE_ENABLED
+
+#if (FLAC_PIE_ENABLED != 1)  // The PIE scan collects the OR itself
 
 // The OR of m samples, whose trailing zeros are their wasted bits. A loop of
 // its own, since scan_range() has no register to spare.
@@ -326,6 +398,8 @@ FLAC_NOINLINE uint32_t or_samples(const int32_t* s, uint32_t m) {
     }
     return bits;
 }
+
+#endif  // FLAC_PIE_ENABLED
 
 // finish_analysis() for a signal whose samples OR to `bits`: with k wasted
 // bits, it is coded shifted right by k, at depth bps - k. Every residual of
@@ -814,7 +888,7 @@ FLAC_NOINLINE bool design_lpc(const PackedSignal& signal, uint32_t bps,
     if (n < 2) {
         return false;  // No residual after the warmup
     }
-    int32_t work[LPC_WORK_SAMPLES];
+    FLAC_LPC_WORK_BUFFER(work);
 
     // Walk 1: the windowed autocorrelation and the design, scoped so walk 2
     // can reuse its stack.
@@ -842,7 +916,7 @@ FLAC_NOINLINE bool design_lpc(const PackedSignal& signal, uint32_t bps,
 // Walk 3: write the LPC subframe design_lpc() designed
 FLAC_NOINLINE void write_lpc_subframe(BitWriterLocal& bw, const PackedSignal& signal, uint32_t bps,
                                       const LpcCandidate& candidate) {
-    int32_t work[LPC_WORK_SAMPLES];
+    FLAC_LPC_WORK_BUFFER(work);
     const LpcPredictor& predictor = candidate.predictor;
     const bool capacity_proven =
         capacity_for(bw, lpc_bound(candidate, signal.n) + signal.wasted_bits());
@@ -996,7 +1070,7 @@ StereoPlan choose_stereo_plan_with_lpc(const ChannelAnalysis (&analyses)[4],
 // price_lpc() out of line, for the stereo search
 FLAC_NOINLINE bool price_lpc_alone(const PackedSignal& signal, uint32_t bps,
                                    const SubframeSettings& settings, LpcCandidate& candidate) {
-    int32_t work[LPC_WORK_SAMPLES];
+    FLAC_LPC_WORK_BUFFER(work);
     return price_lpc(signal, bps, settings, candidate, work);
 }
 
@@ -1027,8 +1101,8 @@ FLAC_NOINLINE void design_stereo(const PackedSignal& base, const ChannelAnalysis
     const uint32_t n = base.n;
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init) -- set by its begin()
     LpcStereoAutocorrelation st;
-    int32_t work_left[LPC_WORK_SAMPLES];
-    int32_t work_right[LPC_WORK_SAMPLES];
+    FLAC_LPC_WORK_BUFFER(work_left);
+    FLAC_LPC_WORK_BUFFER(work_right);
     const uint32_t max_order = settings.lpc_max_order;
     lpc_stereo_autocorrelation_begin(st, n, (max_order < n) ? max_order : (n - 1), bps, wide);
     const size_t frame_bytes = static_cast<size_t>(base.bytes) * 2;
@@ -1453,9 +1527,16 @@ FLACEncoderResult FLACEncoder::encode_frame(const uint8_t* input, uint32_t num_s
     const uint32_t nch = this->format_.num_channels();
     const uint32_t bytes = this->format_.bytes_per_sample();
 
+#if (FLAC_PIE_ENABLED == 1)
+    // The PIE kernels work on whole vectors, so the chunks start at chunk_'s
+    // first 16-byte boundary and are a vector shorter to make room
+    const uint32_t chunk_len = CHUNK_SAMPLES - PIE_VECTOR_SAMPLES;
+    int32_t* const a = this->chunk_ + pie_head_samples(this->chunk_, PIE_VECTOR_SAMPLES - 1);
+#else
     const uint32_t chunk_len = CHUNK_SAMPLES;
     int32_t* const a = this->chunk_;
-    int32_t* const b = this->chunk_ + chunk_len;
+#endif
+    int32_t* const b = a + chunk_len;
     const uint32_t warmup = scan_warmup_samples(num_samples);
 
     // Each signal of this frame is `base` with its channel or candidate set
@@ -1487,11 +1568,20 @@ FLACEncoderResult FLACEncoder::encode_frame(const uint8_t* input, uint32_t num_s
                     scan_begin(scan, s, warmup);
                     begin = warmup;
                 }
+#if (FLAC_PIE_ENABLED == 1)
+                scan_chunk(scan, s, begin, m, bps, bits);
+#else
                 scan_chunk(scan, s, begin, m, bps);
                 if (find_wasted) {
                     bits |= or_samples(s, m);
                 }
+#endif
             }
+#if (FLAC_PIE_ENABLED == 1)
+            if (!find_wasted) {
+                bits = 0;  // scan_chunk() always collects them
+            }
+#endif
             const ChannelAnalysis analysis =
                 finish_wasted_analysis(scan, num_samples, bps, bits, signal.wasted);
             write_subframe(bw, signal, bps - signal.wasted, analysis, settings, nullptr);
@@ -1524,6 +1614,19 @@ FLACEncoderResult FLACEncoder::encode_frame(const uint8_t* input, uint32_t num_s
                 scan_begin(scan_l, a, warmup);
                 scan_begin(scan_r, b, warmup);
             }
+#if (FLAC_PIE_ENABLED == 1)
+            scan_chunk(scan_l, a, begin, m, bps, bits[0]);
+            scan_chunk(scan_r, b, begin, m, bps, bits[1]);
+            if (estimate_stereo) {
+                left_right_to_mid_side_pie(a, b, m);
+                if (first) {
+                    scan_begin(scan_mid, a, warmup);
+                    scan_begin(scan_side, b, warmup);
+                }
+                scan_chunk(scan_mid, a, begin, m, bps, bits[2]);
+                scan_chunk(scan_side, b, begin, m, side_bps, bits[3]);
+            }
+#else
             scan_chunk(scan_l, a, begin, m, bps);
             scan_chunk(scan_r, b, begin, m, bps);
             if (estimate_stereo) {
@@ -1542,7 +1645,13 @@ FLACEncoderResult FLACEncoder::encode_frame(const uint8_t* input, uint32_t num_s
                 bits[0] |= or_samples(a, m);
                 bits[1] |= or_samples(b, m);
             }
+#endif
         }
+#if (FLAC_PIE_ENABLED == 1)
+        if (!find_wasted) {
+            bits[0] = bits[1] = bits[2] = bits[3] = 0;  // scan_chunk() always collects them
+        }
+#endif
 
         // Wasted bits are found per candidate, mid from its own samples: when left
         // and right share k, mid may keep only k - 1, since the decoder rebuilds

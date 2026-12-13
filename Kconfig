@@ -56,6 +56,21 @@ menu "microFLAC"
             ESP32-S3 for significantly faster decoding. Only available
             on Xtensa-based targets.
 
+    config MICRO_FLAC_ENABLE_RISCV_PIE_ASM
+        bool "Enable ESP32-P4 PIE assembly optimizations"
+        depends on IDF_TARGET_ESP32P4 && !ESP32P4_SELECTS_REV_LESS_V3
+        default y
+        help
+            Enable assembly optimizations for the ESP32-P4's PIE vector
+            extension (Xespv) in the encoder, for chip revision 3.0 and
+            later. The encoder's output is the same either way.
+
+            A task that encodes uses the PIE coprocessor, so FreeRTOS
+            pins it to its core and keeps its PIE registers on its
+            stack, and encode() must not be called from an ISR. See
+            the README's memory usage table for the stack an encode
+            needs.
+
     config MICRO_FLAC_ENABLE_OGG
         bool "Enable Ogg FLAC container support"
         default y

@@ -3,7 +3,7 @@
 [![CI](https://github.com/esphome-libs/micro-flac/actions/workflows/ci.yml/badge.svg)](https://github.com/esphome-libs/micro-flac/actions/workflows/ci.yml)
 [![Component Registry](https://components.espressif.com/components/esphome/micro-flac/badge.svg)](https://components.espressif.com/components/esphome/micro-flac)
 
-A FLAC (Free Lossless Audio Codec) decoder and encoder optimized for ESP32 embedded devices. The decoder supports both native FLAC and Ogg FLAC containers with automatic format detection; the encoder produces native FLAC from 4-32 bit PCM in 1-8 channels. Designed as an ESP-IDF component with PSRAM support and Xtensa assembly optimizations for ESP32/ESP32-S3.
+A FLAC (Free Lossless Audio Codec) decoder and encoder optimized for ESP32 embedded devices. The decoder supports both native FLAC and Ogg FLAC containers with automatic format detection; the encoder produces native FLAC from 4-32 bit PCM in 1-8 channels. Designed as an ESP-IDF component with PSRAM support and assembly optimizations for ESP32, ESP32-S3 and ESP32-P4.
 
 [![A project from the Open Home Foundation](https://www.openhomefoundation.org/badges/ohf-project.png)](https://www.openhomefoundation.org/)
 
@@ -27,6 +27,7 @@ A FLAC (Free Lossless Audio Codec) decoder and encoder optimized for ESP32 embed
 - **Opt-in Rice partitioning and LPC stereo search**: With both and LPC order 8, output is within 0.01% of reference `flac -5`
 - **Stereo decorrelation**: Each frame takes the cheapest of the four channel assignments
 - **Wasted-bits detection**: 16-bit audio in a 24-bit stream codes nearly as small as a 16-bit stream
+- **ESP32-P4 vector assembly**: The encoder's loops run on the PIE extension, 1.7-2.3x faster on 16-bit input
 - **No buffering, no allocation**: `encode()` reads one block straight from the caller's buffer; all working memory is the ~2.1 KB object plus up to ~4.3 KB of task stack
 - **Finished stream header**: After `finish()`, a same-size header carrying the total sample count and frame-size range can overwrite the first
 
@@ -300,6 +301,7 @@ Configure via ESP-IDF menuconfig (`Component config → microFLAC`) or compile f
 | Format changes | Disabled | Runtime: `set_format_change_enabled(bool)` | Disabled, a frame in another format returns `FLAC_DECODER_ERROR_FRAME_MISMATCH`; enabled, `FLAC_DECODER_STREAM_INFO_CHANGED` |
 | Sync search limit | 0 | Runtime: `set_sync_search_limit(size_t)` | Bytes skipped before the first frame of a stream with no `fLaC` header |
 | Xtensa assembly | Enabled (ESP32/S3) | `CONFIG_MICRO_FLAC_ENABLE_XTENSA_ASM` | MAC16 and hardware loops for LPC |
+| ESP32-P4 PIE assembly | Enabled (ESP32-P4 rev 3.0+) | `CONFIG_MICRO_FLAC_ENABLE_RISCV_PIE_ASM` | Vector kernels for the encoder; same output, 1.7-2.3x faster on 16-bit input |
 | Ogg FLAC support | Enabled | `CONFIG_MICRO_FLAC_ENABLE_OGG` / `-DMICRO_FLAC_DISABLE_OGG` | Disabling saves ~3-5 KB flash |
 | Encoder LPC | Enabled | `CONFIG_MICRO_FLAC_ENCODER_ENABLE_LPC` / `-DMICRO_FLAC_ENCODER_DISABLE_LPC` | Disabling saves ~21 KB flash (ESP32-S3); the LPC options are then ignored. `FLACEncoder::LPC_AVAILABLE` reports it |
 | Encoder Rice partitioning | Enabled | `CONFIG_MICRO_FLAC_ENCODER_ENABLE_RICE_PARTITIONS` / `-DMICRO_FLAC_ENCODER_DISABLE_RICE_PARTITIONS` | Disabling saves ~7 KB flash (ESP32-S3); `max_rice_partition_order` is then ignored. `FLACEncoder::RICE_PARTITIONS_AVAILABLE` reports it |
@@ -334,6 +336,17 @@ Encoding the 30-second 48 kHz stereo clip on an ESP32-S3 at 240 MHz (`examples/e
 
 At 32 bits (the clip's first 20 seconds widened with 16 bits of noise; fixed predictors only), the defaults encode at 5.1x realtime and with `max_rice_partition_order` 6 at 4.7x: 25-32 bit streams are analyzed in 64-bit arithmetic.
 
+An ESP32-P4 of chip revision 3.0 or later, at 400 MHz, runs the encoder's loops in PIE vector assembly:
+
+| Settings | Stereo 16-bit | 8-channel 16-bit | Stereo 24-bit | 8-channel 24-bit |
+| -------- | ------------- | ---------------- | ------------- | ---------------- |
+| Defaults, block size 4096 | 68x realtime | 22x realtime | 56x realtime | 14x realtime |
+| `max_rice_partition_order` 6 | 52x realtime | 15x realtime | 42x realtime | n/a |
+| `lpc`, order 8 | 32x realtime | 9.7x realtime | 9.1x realtime | 2.1x realtime |
+| `lpc` order 8 + `lpc_stereo_search` | 19.5x realtime | n/a | n/a | n/a |
+
+That is 1.6-2.3x the same chip's C++ speed, except for LPC above 16 bits (1.1x).
+
 On a typical music corpus LPC gains more (7-9%) than on this clip. A desktop CPU encodes some 40-200 times faster. LPC on 24-bit audio needs more than 32-bit arithmetic, hence its lower speed.
 
 ### Memory Usage
@@ -345,7 +358,7 @@ On a typical music corpus LPC gains more (7-9%) than on this clip. A desktop CPU
 | Decoder working buffer | Up to 2.1 KB; 4.3 KB for 32-bit joint stereo | Prefers internal RAM, falls back to PSRAM; "PSRAM only" and "Internal RAM only" apply to it too |
 | Metadata blocks | Variable | Configurable per type |
 | Output buffer | `max_block_size × channels × bytes_per_sample` | Allocated by user |
-| Encoder object | ~2.1 KB | Stack or heap. `encode()` itself needs up to about 1.6 KB of task stack, 2.3 KB with partitioning, 3.4 KB with LPC, or 4.3 KB with the stereo search |
+| Encoder object | ~2.1 KB | Stack or heap. `encode()` itself needs up to about 1.6 KB of task stack, 2.3 KB with partitioning, 3.4 KB with LPC, or 4.3 KB with the stereo search (ESP32-S3). The ESP32-P4's PIE kernels add about 0.3 KB to the first figure. From a task's first encode FreeRTOS pins it to its core, and keeps its PIE registers (about 0.2 KB) on its stack once another task uses PIE too |
 | Encoder output buffer | `get_max_output_bytes()` | Allocated by user; fits one worst-case frame |
 | Encoder input | One block (`get_input_block_bytes()`) | The caller's buffer, unpacked a chunk at a time |
 
@@ -478,7 +491,7 @@ Override `FLAC_MALLOC` and `FLAC_FREE` at compile time (`-DFLAC_MALLOC=my_custom
 - **Streamable subset is up to the caller**: Block sizes above 16384, or above 4608 at 48 kHz or below, bit depths other than 8/12/16/20/24, and sample rates no frame header code can carry (above 65535 Hz, other than multiples of 10 up to 655350 Hz and whole kHz up to 255 kHz; these are read from STREAMINFO) fall outside RFC 9639's streamable subset (§7), which a strict subset-only decoder may refuse. The defaults are within it
 - **Encoder writes no MD5 signature**: STREAMINFO's MD5 is left zeroed ("unknown"). The caller can hash the input and patch the digest into the finished header, as `wav_to_flac` does
 - **Encoder output is native FLAC only**: No Ogg FLAC container, seektables, or Vorbis comments
-- **Encoder has no Xtensa assembly**: C implementation on all targets
+- **Encoder assembly is ESP32-P4 only**: PIE vector kernels on chip revision 3.0 and later, which cover LPC only for samples of up to 16 bits; a C++ implementation everywhere else
 
 ## License
 

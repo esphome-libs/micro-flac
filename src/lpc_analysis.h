@@ -31,6 +31,7 @@
 #pragma once
 
 #include "compiler.h"
+#include "riscv/pie_kernels.h"  // IWYU pragma: keep (contents only visible on ESP32-P4 builds)
 
 #include <cstdint>
 
@@ -44,6 +45,13 @@ constexpr uint32_t LPC_KERNEL_SAMPLES = 128;
 
 /// Kernel work buffer size: a piece plus the history before it
 constexpr uint32_t LPC_WORK_SAMPLES = LPC_MAX_ORDER + LPC_KERNEL_SAMPLES;
+/// Declares a kernel work buffer. On the ESP32-P4 it is 16-byte aligned, which puts the piece
+/// (LPC_MAX_ORDER samples in) on a vector boundary for the PIE kernels' stores.
+#if (FLAC_PIE_ENABLED == 1)
+#define FLAC_LPC_WORK_BUFFER(name) alignas(PIE_VECTOR_BYTES) int32_t name[LPC_WORK_SAMPLES]
+#else
+#define FLAC_LPC_WORK_BUFFER(name) int32_t name[LPC_WORK_SAMPLES]
+#endif
 
 /// Deepest subframe the 32-bit path takes: a 16-bit stream's side. Deeper
 /// would leave the residual dot product too little coefficient precision.
@@ -74,6 +82,10 @@ struct LpcAutocorrelation {
     uint32_t scale_shift;  // Right shift bringing windowed samples into the path's range
     bool wide;             // Whether this signal takes the wide path: bps > 17, or any
                            // subframe of a stream deeper than 16 bits
+#if (FLAC_PIE_ENABLED == 1)
+    bool keep_windowed;  // The caller reads the windowed piece back from the work buffer,
+                         // as the stereo pair's update does
+#endif
 };
 
 /// Begin the autocorrelation of an n-sample signal of subframe depth bps, on
@@ -100,6 +112,9 @@ struct LpcPredictor {
     bool wide;                            // Residuals need more than a 32-bit dot product
 #if FLAC_SPLIT_WIDE_LPC
     bool split;  // Predictions stay within 2^30, so 32-bit sums give exact residuals
+#endif
+#if (FLAC_PIE_ENABLED == 1)
+    bool samples16;  // The signal's samples fit 16 bits, as the PIE residual kernels need
 #endif
 };
 

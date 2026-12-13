@@ -170,8 +170,9 @@ struct EncodeBenchmarkStats {
     int64_t max_time_us = 0;
     double sum_squared = 0.0;  // For standard deviation calculation
 
-    uint64_t samples_encoded = 0;  // Per channel, summed across all passes
-    uint64_t output_bytes = 0;     // Total FLAC bytes produced (incl. stream header once)
+    uint64_t samples_encoded = 0;        // Per channel, summed across all passes
+    uint64_t output_bytes = 0;           // Total FLAC bytes produced (incl. stream header once)
+    uint32_t output_hash = 2166136261U;  // FNV-1a of every frame's bytes, to compare builds
 
     uint32_t assignment_independent = 0;
     uint32_t assignment_left_side = 0;
@@ -212,6 +213,19 @@ void widen_to_32bit(uint8_t* dst, const int16_t* src, size_t count) {
         dst[(4 * i) + 1] = static_cast<uint8_t>(v >> 8);
         dst[(4 * i) + 2] = static_cast<uint8_t>(v >> 16);
         dst[(4 * i) + 3] = static_cast<uint8_t>(v >> 24);
+    }
+}
+
+// Builds 8-channel audio from the stereo clip: frame f carries the stereo
+// frames at f, f + frames, f + 2 * frames and f + 3 * frames, so every
+// channel pair is a different quarter of the clip.
+void interleave_to_8ch(int16_t* dst, const int16_t* src, uint32_t frames) {
+    for (uint32_t f = 0; f < frames; f++) {
+        for (uint32_t pair = 0; pair < 4; pair++) {
+            const size_t from = (static_cast<size_t>(pair) * frames + f) * 2;
+            dst[(static_cast<size_t>(f) * 8) + (pair * 2)] = src[from];
+            dst[(static_cast<size_t>(f) * 8) + (pair * 2) + 1] = src[from + 1];
+        }
     }
 }
 
@@ -296,6 +310,9 @@ EncodeBenchmarkStats run_encode_benchmark(const uint8_t* input, uint32_t samples
 
             stats.samples_encoded += block_size;
             stats.output_bytes += bytes_written;
+            for (size_t b = 0; b < bytes_written; b++) {
+                stats.output_hash = (stats.output_hash ^ out_buffer[b]) * 16777619U;
+            }
 
             const uint8_t assignment_code = static_cast<uint8_t>(out_buffer[3] >> 4);
             switch (assignment_code) {
@@ -365,8 +382,8 @@ void print_benchmark_results(const EncodeBenchmarkStats& stats) {
     const double bytes_per_sample = total_samples_all_channels > 0
                                         ? (double)stats.output_bytes / total_samples_all_channels
                                         : 0.0;
-    printf("Output bytes: %llu (%.1f KB)\n", (unsigned long long)stats.output_bytes,
-           stats.output_bytes / 1024.0);
+    printf("Output bytes: %llu (%.1f KB), hash %08lx\n", (unsigned long long)stats.output_bytes,
+           stats.output_bytes / 1024.0, (unsigned long)stats.output_hash);
     printf("Bytes/sample: %.3f (%.3f bits/sample)\n", bytes_per_sample, bytes_per_sample * 8.0);
     const double pcm_bytes = stats.bits_per_sample / 8.0;
     printf("Compression ratio vs %lu-bit PCM: %.3f\n", (unsigned long)stats.bits_per_sample,
@@ -447,6 +464,9 @@ extern "C" void app_main(void) {
     // buffer's left channel in place, since PSRAM has no room for a third
     // copy. The 32-bit cases then replace it with the clip's first 20
     // seconds at 32 bits, since the whole clip does not fit.
+    //
+    // The 8-channel cases run last, on the clip's four quarters side by side
+    // (a quarter of its duration), which replaces the stereo clip in PSRAM.
     struct TestCase {
         const char* label;
         uint32_t bits_per_sample;
@@ -478,6 +498,13 @@ extern "C" void app_main(void) {
         {"24b mono 4096", 24, 1, 4096, 0, false, 0},
         {"32b 4096 (large)", 32, 2, 4096, 0, false, 0},
         {"32b 4096 r6", 32, 2, 4096, 0, false, 6},
+        {"8ch 4096", 16, 8, 4096, 0, false, 0},
+        {"8ch 1152", 16, 8, 1152, 0, false, 0},
+        {"8ch 4096 r6", 16, 8, 4096, 0, false, 6},
+        {"8ch LPC-8 4096", 16, 8, 4096, 8, false, 0},
+        {"8ch LPC-8 1152", 16, 8, 1152, 8, false, 0},
+        {"8ch 24b 4096", 24, 8, 4096, 0, false, 0},
+        {"8ch 24b LPC-8 4096", 24, 8, 4096, 8, false, 0},
     };
     constexpr size_t num_tests = sizeof(test_cases) / sizeof(test_cases[0]);
 
@@ -493,18 +520,65 @@ extern "C" void app_main(void) {
                total_samples * 3 / 1024.0);
     }
 
-    EncodeBenchmarkStats results[num_tests];
+    static EncodeBenchmarkStats
+        results[num_tests];  // Static: several KB the main task's stack need not hold
     size_t num_run = 0;
     bool mono24_ready = false;
     uint8_t* signal32 = nullptr;
     bool signal32_tried = false;
     const uint32_t samples32 =
         (samples_per_channel < g_sample_rate * 20) ? samples_per_channel : g_sample_rate * 20;
+    const uint32_t frames8 = samples_per_channel / 4;
+    int16_t* signal8 = nullptr;
+    bool signal8_tried = false;
+    uint8_t* signal8_24 = nullptr;
+    bool signal8_24_tried = false;
     for (size_t i = 0; i < num_tests; i++) {
         const TestCase& tc = test_cases[i];
         const uint8_t* input = reinterpret_cast<const uint8_t*>(signal);
         uint32_t case_samples = samples_per_channel;
-        if (tc.bits_per_sample == 32) {
+        if (tc.num_channels == 8) {
+            if (!signal8_tried) {
+                signal8_tried = true;
+                heap_caps_free(signal24);
+                signal24 = nullptr;
+                heap_caps_free(signal32);
+                signal32 = nullptr;
+                const size_t count = static_cast<size_t>(frames8) * 8;
+                signal8 = static_cast<int16_t*>(
+                    heap_caps_malloc(count * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+                if (g_num_channels == 2 && signal8 != nullptr) {
+                    interleave_to_8ch(signal8, signal, frames8);
+                    // The stereo clip is done: every case left reads signal8
+                    heap_caps_free(signal);
+                    signal = nullptr;
+                } else {
+                    printf("WARNING: no room for the 8-channel clip; skipping the 8-channel "
+                           "cases\n");
+                    heap_caps_free(signal8);
+                    signal8 = nullptr;
+                }
+            }
+            input = reinterpret_cast<const uint8_t*>(signal8);
+            case_samples = frames8;
+            if (tc.bits_per_sample == 24) {
+                if (!signal8_24_tried && signal8 != nullptr) {
+                    signal8_24_tried = true;
+                    const size_t count = static_cast<size_t>(frames8) * 8;
+                    signal8_24 = static_cast<uint8_t*>(
+                        heap_caps_malloc(count * 3, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+                    if (signal8_24 != nullptr) {
+                        widen_to_24bit(signal8_24, signal8, count);
+                    } else {
+                        printf("WARNING: no room for the 24-bit 8-channel clip; skipping its "
+                               "cases\n");
+                    }
+                }
+                input = signal8_24;
+            }
+        } else if (signal == nullptr) {
+            input = nullptr;  // A stereo case listed after the 8-channel ones
+        } else if (tc.bits_per_sample == 32) {
             if (!signal32_tried) {
                 signal32_tried = true;
                 heap_caps_free(signal24);
@@ -546,6 +620,8 @@ extern "C" void app_main(void) {
     print_summary(results, num_run);
     heap_caps_free(signal24);
     heap_caps_free(signal32);
+    heap_caps_free(signal8);
+    heap_caps_free(signal8_24);
 
     heap_caps_free(signal);
     printf("Benchmark complete.\n");

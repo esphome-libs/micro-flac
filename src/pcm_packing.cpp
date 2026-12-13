@@ -15,6 +15,7 @@
 #include "pcm_packing.h"
 
 #include "compiler.h"
+#include "riscv/pie_kernels.h"  // IWYU pragma: keep (contents only visible on ESP32-P4 builds)
 #include "wrapping_arithmetic.h"
 
 #include <algorithm>
@@ -647,9 +648,25 @@ void unpack_channel(int32_t* dst, const uint8_t* src, uint32_t n, uint32_t ch,
             fill_channel<1>(dst, src, n, ch, num_channels, bps);
             break;
         case 2:
+#if (FLAC_PIE_ENABLED == 1)
+            if (pie_enabled() && n != 0) {
+                // 16 - bps is fill_channel()'s shift, from the top of 16 bits
+                micro_flac_pie_unpack_16bit_channel(dst, src + (static_cast<size_t>(2) * ch), n,
+                                                    2 * num_channels, 16 - bps);
+                break;
+            }
+#endif
             fill_channel<2>(dst, src, n, ch, num_channels, bps);
             break;
         default:  // 3
+#if (FLAC_PIE_ENABLED == 1)
+            if (pie_enabled() && n != 0 && num_channels > 2) {
+                // Mono and stereo keep fill_channel()'s word-at-a-time reads
+                micro_flac_pie_unpack_24bit_channel(dst, src + (static_cast<size_t>(3) * ch), n,
+                                                    3 * num_channels, 24 - bps);
+                break;
+            }
+#endif
             fill_channel<3>(dst, src, n, ch, num_channels, bps);
             break;
     }

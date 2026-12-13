@@ -27,6 +27,7 @@
 #include "compiler.h"
 #include "flac_format.h"
 #include "pcm_packing.h"
+#include "riscv/pie_kernels.h"  // IWYU pragma: keep (contents only visible on ESP32-P4 builds)
 #include "wrapping_arithmetic.h"
 
 #include <cstddef>
@@ -224,6 +225,14 @@ FLAC_ALWAYS_INLINE Cascade seed_cascade(const int32_t* samples) {
     return c;
 }
 
+#if (FLAC_PIE_ENABLED == 1)
+// Turn m samples into their order-`order` (1-4) residuals in place over the
+// PIE kernel, one difference sweep per order, carrying cascade_step()'s state
+// for the levels below `order`. For streams of up to 24 bits, whose
+// differences never wrap.
+void pie_cascade(int32_t* samples, uint32_t m, uint32_t order, Cascade& c);
+#endif
+
 // One channel of the packed input, or one of the four stereo candidates. Each
 // chunk is unpacked into chunk_ and turned into residuals in place.
 // Wasted bits are shifted out as it is read: a channel is unpacked as a
@@ -319,8 +328,15 @@ struct PackedSignal {
                 j = ORDER;
             }
             if (ORDER != 0) {
-                for (uint32_t t = j; t < m; t++) {
-                    s[t] = cascade_step<ORDER>(s[t], c);
+#if (FLAC_PIE_ENABLED == 1)
+                if (FLAC_LIKELY(this->bytes != 4)) {
+                    pie_cascade(s + j, m - j, ORDER, c);
+                } else
+#endif
+                {
+                    for (uint32_t t = j; t < m; t++) {
+                        s[t] = cascade_step<ORDER>(s[t], c);
+                    }
                 }
             }
             if (m > j) {

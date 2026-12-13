@@ -68,7 +68,9 @@ EXCLUDE_SEGMENTS = {"build", ".pio", "managed_components", "cmake-build"}
 # Skip these repo-relative directories entirely.
 # test_lpc_asm refuses to build without the Xtensa assembly, which is gated on
 # XCHAL_* hardware macros -- unparseable without a real Xtensa toolchain.
-EXCLUDE_DIRS = ["examples/test_lpc_asm"]
+# test_pie_asm likewise calls PIE kernels declared only for the chips that
+# have them.
+EXCLUDE_DIRS = ["examples/test_lpc_asm", "examples/test_pie_asm"]
 # Skip files matching any of these basename regexes.
 EXCLUDE_BASENAMES = []
 
