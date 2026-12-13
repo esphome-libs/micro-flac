@@ -273,7 +273,7 @@ Every call returns `FLACEncoderResult`: non-negative values are success/informat
 
 ### Output Bound Guarantee
 
-`get_max_output_bytes()` is a hard upper bound on what any call can write. A call with a frame to write checks the output size first and returns `FLAC_ENCODER_ERROR_OUTPUT_BUFFER_TOO_SMALL` without touching `output` if it is smaller. The bound holds for every input because a FIXED or LPC subframe is written only when it is provably smaller than VERBATIM.
+`get_max_output_bytes()` is a hard upper bound on `bytes_written`: the size of the header or frame any call produces. A call may also change the rest of the `output_size_bytes` it was given, so only the first `bytes_written` bytes are meaningful. A call with a frame to write checks the output size first and returns `FLAC_ENCODER_ERROR_OUTPUT_BUFFER_TOO_SMALL` without touching `output` if it is smaller. The bound holds for every input because a FIXED or LPC subframe is written only when it is provably smaller than VERBATIM.
 
 ## Configuration
 

@@ -339,7 +339,9 @@ public:
     ///        input_len is 0). When bytes_per_sample() is 2 and input_len is
     ///        not 0, it must be 2-byte aligned
     /// @param input_len Bytes available at input
-    /// @param output Output buffer (must not be null)
+    /// @param output Output buffer (must not be null). The call may write
+    ///        anywhere in its output_size_bytes; only the first bytes_written
+    ///        are meaningful
     /// @param output_size_bytes Size of output; at least get_max_output_bytes()
     /// @param[out] bytes_consumed Input bytes consumed: get_input_block_bytes() or 0
     /// @param[out] bytes_written Output bytes written: the frame's size, or 0
@@ -361,7 +363,7 @@ public:
     ///        0). When bytes_per_sample() is 2 and input_len is not 0, it must
     ///        be 2-byte aligned
     /// @param input_len Remaining bytes, at most get_input_block_bytes()
-    /// @param output Output buffer (must not be null)
+    /// @param output Output buffer (must not be null), written as encode()'s is
     /// @param output_size_bytes Size of output; at least get_max_output_bytes()
     /// @param[out] bytes_written Output bytes written (0 when input_len is 0)
     /// @return FLAC_ENCODER_SUCCESS or a negative error code
