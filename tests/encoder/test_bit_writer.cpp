@@ -641,6 +641,62 @@ void test_rice_block_equivalence() {
     std::printf("  write_rice_block == per-code write_rice (2000 fuzz blocks): OK\n");
 }
 
+// A merged group of under a byte, with the bits already pending, leaves the
+// 64-bit writer's word where it was: the next store goes to the same place
+// and must keep those bits. Only k = 0 and residuals of 0 and -1 make codes
+// that short, which the fuzz above never draws four in a row of.
+void test_rice_block_short_groups() {
+    const int32_t patterns[][4] = {
+        {0, 0, 0, 0}, {0, 0, 0, -1}, {-1, 0, 0, 0}, {0, -1, 0, 0}, {0, 0, -1, -1},
+    };
+    constexpr size_t GUARD_BYTES = 16;
+    uint32_t blocks = 0;
+    for (const int32_t* const pattern : patterns) {
+        for (uint32_t count = 4; count <= 40; count += 3) {
+            for (uint32_t misalign_bits = 0; misalign_bits < 8; misalign_bits++) {
+                for (size_t slack = 0; slack <= 16; slack += 8) {
+                    std::vector<int32_t> residuals(count);
+                    uint64_t total_bits = misalign_bits;
+                    for (uint32_t i = 0; i < count; i++) {
+                        residuals[i] = pattern[i % 4];
+                        total_bits += (residuals[i] == 0) ? 1U : 2U;
+                    }
+                    const size_t cap = static_cast<size_t>((total_bits + 7) / 8) + slack;
+                    std::vector<uint8_t> buf_ref(cap + GUARD_BYTES, 0xAA);
+                    std::vector<uint8_t> buf_blk(cap + GUARD_BYTES, 0xAA);
+
+                    BitWriterLocal ref{};
+                    writer_init(ref, buf_ref.data(), cap);
+                    BitWriterLocal blk{};
+                    writer_init(blk, buf_blk.data(), cap);
+                    if (misalign_bits > 0) {
+                        write_uint(ref, 0x5A5A5A5AU, static_cast<uint8_t>(misalign_bits));
+                        write_uint(blk, 0x5A5A5A5AU, static_cast<uint8_t>(misalign_bits));
+                    }
+                    for (uint32_t i = 0; i < count; i++) {
+                        write_rice(ref, residuals[i], 0);
+                    }
+                    write_rice_block(blk, residuals.data(), count, 0);
+
+                    assert(!ref.overflow && !blk.overflow);
+                    assert(ref.nbits == blk.nbits);
+                    assert(ref.acc == blk.acc);
+                    const size_t ref_bytes = writer_flush(ref, buf_ref.data());
+                    const size_t blk_bytes = writer_flush(blk, buf_blk.data());
+                    assert(ref_bytes == blk_bytes);
+                    assert(std::memcmp(buf_ref.data(), buf_blk.data(), ref_bytes) == 0);
+                    for (size_t i = cap; i < cap + GUARD_BYTES; i++) {
+                        assert(buf_blk[i] == 0xAA);
+                    }
+                    blocks++;
+                }
+            }
+        }
+    }
+    std::printf("  write_rice_block == per-code write_rice (%u blocks of sub-byte groups): OK\n",
+                blocks);
+}
+
 }  // namespace
 
 // NOLINTEND(readability-magic-numbers)
@@ -654,6 +710,7 @@ int main() {  // NOLINT(bugprone-exception-escape)
     test_overflow_behavior();
     test_round_trip();
     test_rice_block_equivalence();
+    test_rice_block_short_groups();
 
     std::printf("test_bit_writer: all tests passed\n");
     return 0;
