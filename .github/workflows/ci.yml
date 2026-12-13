@@ -221,17 +221,24 @@ jobs:
 
       - name: Build and run unit tests
         run: |
-          # With and (as ESP-IDF builds by default) without the LPC window search
-          for windows in ON OFF; do
-            echo "::group::LPC_WINDOW_SEARCH=$windows"
-            dir="build-encoder-$windows"
+          # Everything on, (as ESP-IDF builds by default) without the LPC window search,
+          # and without the AVX2 kernels
+          for config in "ON ON" "OFF ON" "ON OFF"; do
+            read -r windows avx2 <<< "$config"
+            echo "::group::LPC_WINDOW_SEARCH=$windows X86_AVX2=$avx2"
+            dir="build-encoder-$windows-$avx2"
             cmake -B "$dir" -DENABLE_WERROR=ON \
               -DMICRO_FLAC_ENCODER_ENABLE_LPC=${{ matrix.lpc }} \
               -DMICRO_FLAC_ENCODER_ENABLE_RICE_PARTITIONS=${{ matrix.partitions }} \
               -DMICRO_FLAC_ENCODER_ENABLE_LPC_WINDOW_SEARCH="$windows" \
+              -DMICRO_FLAC_ENABLE_X86_AVX2="$avx2" \
               tests/encoder
             cmake --build "$dir" -j"$(nproc)"
             ctest --test-dir "$dir" --output-on-failure
+            if [ "$windows $avx2" = "ON ON" ]; then
+              # Fails on a runner without AVX2, where the kernels would go untested
+              "./$dir/test_vector_kernels" | grep 'encodes match$'
+            fi
             echo "::endgroup::"
           done
 
@@ -293,7 +300,7 @@ jobs:
       matrix:
         include:
           - name: soft clz (RISC-V without Zbb)
-            flags: -DFLAC_SOFT_CLZ=1 -DMICRO_FLAC_FORCE_32BIT_BUFFER
+            flags: -DFLAC_SOFT_CLZ=1 -DMICRO_FLAC_FORCE_32BIT_BUFFER -DMICRO_FLAC_DISABLE_X86_AVX2
             symbols: LEADING_ZEROS_8
           - name: Xtensa C++ paths
             flags: -DMICRO_FLAC_FORCE_32BIT_BUFFER -DFLAC_RICE_WINDOW=1 -DFLAC_SPLIT_WIDE_LPC=1

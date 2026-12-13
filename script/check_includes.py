@@ -69,8 +69,8 @@ EXCLUDE_SEGMENTS = {"build", ".pio", "managed_components", "cmake-build"}
 # test_lpc_asm refuses to build without the Xtensa assembly, which is gated on
 # XCHAL_* hardware macros -- unparseable without a real Xtensa toolchain.
 # test_pie_asm likewise calls PIE kernels declared only for the chips that
-# have them.
-EXCLUDE_DIRS = ["examples/test_lpc_asm", "examples/test_pie_asm"]
+# have them. src/x86 needs x86-64's intrinsics headers, in the ESP pass too.
+EXCLUDE_DIRS = ["examples/test_lpc_asm", "examples/test_pie_asm", "src/x86"]
 # Skip files matching any of these basename regexes.
 EXCLUDE_BASENAMES = []
 

@@ -47,7 +47,7 @@ constexpr uint32_t PHASE_FRAC_MASK = (1U << PHASE_INDEX_SHIFT) - 1;
 // The wide path keeps windowed samples within +/-(2^23 - 1): full precision
 // for a 24-bit stream (its 25-bit side channel gives up one bit). A product
 // is then under 2^46, and a signal of at most 65535 samples sums under 2^62
-// at every lag, so each product takes a plain 64-bit multiply-add.
+// at every lag: int64_t holds it without scaling.
 constexpr int32_t WIDE_WINDOWED_MAX = (int32_t{1} << 23) - 1;
 constexpr uint32_t WIDE_WINDOWED_BPS = 24;
 

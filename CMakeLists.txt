@@ -128,6 +128,12 @@ else()
     if(NOT MICRO_FLAC_ENCODER_ENABLE_LPC_WINDOW_SEARCH)
         target_compile_definitions(micro_flac PUBLIC MICRO_FLAC_ENCODER_DISABLE_LPC_WINDOW_SEARCH)
     endif()
+    option(MICRO_FLAC_ENABLE_X86_AVX2
+           "Build the encoder's AVX2 kernels on x86-64, used where the processor has AVX2" ON)
+    if(NOT MICRO_FLAC_ENABLE_X86_AVX2)
+        # PUBLIC: tests/encoder reads src/x86/avx2_kernels.h to find out whether they exist
+        target_compile_definitions(micro_flac PUBLIC MICRO_FLAC_DISABLE_X86_AVX2)
+    endif()
     option(MICRO_FLAC_ENCODER_ENABLE_RICE_PARTITIONS
            "Enable encoder Rice partitioning (FLACEncoderOptions::max_rice_partition_order)" ON)
     if(NOT MICRO_FLAC_ENCODER_ENABLE_RICE_PARTITIONS)

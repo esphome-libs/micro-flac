@@ -32,6 +32,7 @@
 
 #include "compiler.h"
 #include "riscv/pie_kernels.h"  // IWYU pragma: keep (contents only visible on ESP32-P4 builds)
+#include "x86/avx2_kernels.h"   // IWYU pragma: keep (contents only visible on x86-64 builds)
 #include "xtensa/pie_kernels_xtensa.h"  // IWYU pragma: keep (contents only visible on ESP32-S3 builds)
 
 #include <cstdint>
@@ -114,8 +115,8 @@ struct LpcPredictor {
 #if FLAC_SPLIT_WIDE_LPC
     bool split;  // Predictions stay within 2^30, so 32-bit sums give exact residuals
 #endif
-#if (FLAC_PIE_ENABLED == 1)
-    bool samples16;  // The signal's samples fit 16 bits, as the PIE residual kernels need
+#if (FLAC_PIE_ENABLED == 1) || (FLAC_AVX2 == 1)
+    bool samples16;  // The signal's samples fit 16 bits, as the faster vector residual kernels need
 #endif
 };
 

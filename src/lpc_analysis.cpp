@@ -19,6 +19,7 @@
 #include "compiler.h"
 #include "flac_format.h"
 #include "lpc_window.h"
+#include "x86/avx2_kernels.h"  // IWYU pragma: keep (contents only visible on x86-64 builds)
 
 #include <cstring>
 
@@ -82,6 +83,13 @@ void window_piece(const LpcAutocorrelation& ac, const int32_t* x, uint32_t len, 
         fall_begin = (fall_begin < rise_end) ? rise_end : fall_begin;
     }
     uint32_t i = 0;
+#if (FLAC_AVX2 == 1)
+    if (avx2_enabled()) {
+        const uint32_t vectors = (rise_end - i) / AVX2_VECTOR_SAMPLES;
+        avx2_taper(x + i, w + i, vectors, t0 + i, 1, step, shift);
+        i += vectors * AVX2_VECTOR_SAMPLES;
+    }
+#endif
     for (; i < rise_end; i++) {
         w[i] = ((x[i] * taper_weight(t0 + i, step)) + round) >> shift;
     }
@@ -95,6 +103,13 @@ void window_piece(const LpcAutocorrelation& ac, const int32_t* x, uint32_t len, 
             w[i] = clamp_windowed((x[i] + flat_round) >> scale_shift);
         }
     }
+#if (FLAC_AVX2 == 1)
+    if (avx2_enabled()) {
+        const uint32_t vectors = (len - i) / AVX2_VECTOR_SAMPLES;
+        avx2_taper(x + i, w + i, vectors, n - 1 - (t0 + i), -1, step, shift);
+        i += vectors * AVX2_VECTOR_SAMPLES;
+    }
+#endif
     for (; i < len; i++) {
         w[i] = ((x[i] * taper_weight(n - 1 - (t0 + i), step)) + round) >> shift;
     }
@@ -200,6 +215,13 @@ void window_piece_wide(const LpcAutocorrelation& ac, const int32_t* x, uint32_t 
         fall_begin = (fall_begin < rise_end) ? rise_end : fall_begin;
     }
     uint32_t i = 0;
+#if (FLAC_AVX2 == 1)
+    if (avx2_enabled()) {
+        const uint32_t vectors = (rise_end - i) / AVX2_WIDE_VECTOR_SAMPLES;
+        avx2_taper_wide(x + i, w + i, vectors, t0 + i, 1, taper, step, shift);
+        i += vectors * AVX2_WIDE_VECTOR_SAMPLES;
+    }
+#endif
     for (; i < rise_end; i++) {
         const int64_t weight = wide_taper_weight(t0 + i, taper, step);
         w[i] = clamp_wide(((int64_t{x[i]} * weight) + round) >> shift);
@@ -207,6 +229,13 @@ void window_piece_wide(const LpcAutocorrelation& ac, const int32_t* x, uint32_t 
     for (; i < fall_begin; i++) {
         w[i] = clamp_wide((int64_t{x[i]} + flat_round) >> scale_shift);
     }
+#if (FLAC_AVX2 == 1)
+    if (avx2_enabled()) {
+        const uint32_t vectors = (len - i) / AVX2_WIDE_VECTOR_SAMPLES;
+        avx2_taper_wide(x + i, w + i, vectors, n - 1 - (t0 + i), -1, taper, step, shift);
+        i += vectors * AVX2_WIDE_VECTOR_SAMPLES;
+    }
+#endif
     for (; i < len; i++) {
         const int64_t weight = wide_taper_weight(n - 1 - (t0 + i), taper, step);
         w[i] = clamp_wide(((int64_t{x[i]} * weight) + round) >> shift);
@@ -266,10 +295,18 @@ void correlate_wide(const int32_t* w, uint32_t len, uint32_t lags, int64_t* sums
 #else
 // Every lag's sum over a windowed piece, in 64 bits (see WIDE_WINDOWED_MAX).
 void correlate_wide(const int32_t* w, uint32_t len, uint32_t lags, int64_t* sums) {
+    uint32_t first = 0;
+#if (FLAC_AVX2 == 1)
+    if (avx2_enabled()) {
+        const uint32_t vectors = len / AVX2_VECTOR_SAMPLES;
+        avx2_correlate_wide(w, vectors, lags, sums);
+        first = vectors * AVX2_VECTOR_SAMPLES;
+    }
+#endif
     for (uint32_t l = 0; l <= lags; l++) {
         const int32_t* partner = w - l;
         int64_t acc = 0;
-        for (uint32_t i = 0; i < len; i++) {
+        for (uint32_t i = first; i < len; i++) {
             acc += static_cast<int64_t>(w[i]) * partner[i];
         }
         sums[l] += acc;
@@ -659,6 +696,12 @@ void lpc_autocorrelation_update(LpcAutocorrelation& ac, const int32_t* samples, 
 #endif
         {
             uint32_t l = 0;
+#if (FLAC_AVX2 == 1)
+            if (avx2_enabled()) {
+                avx2_correlate_narrow(w, len, lags, ac.sum);
+                l = lags + 1;
+            }
+#endif
             for (; l + 1 <= lags; l += 2) {
                 correlate_pair(w, len, l, ac.sum[l], ac.sum[l + 1]);
             }
@@ -709,6 +752,12 @@ void lpc_stereo_autocorrelation_update(LpcStereoAutocorrelation& st, const int32
             work_left[i] += work_right[i];
         }
         uint32_t l = 0;
+#if (FLAC_AVX2 == 1)
+        if (avx2_enabled()) {
+            correlate_wide(sum, len, lags, st.sum_lr);
+            l = lags + 1;
+        }
+#endif
         for (; l + 1 <= lags; l += 2) {
             correlate_pair_64(sum, len, l, st.sum_lr[l], st.sum_lr[l + 1]);
         }
@@ -927,6 +976,8 @@ bool lpc_design(const LpcAutocorrelation& ac, uint32_t bps, uint32_t precision, 
 #endif
 #if (FLAC_PIE_ENABLED == 1)
     out.samples16 = !wide && bps <= PIE_LPC_SAMPLE_BITS;
+#elif (FLAC_AVX2 == 1)
+    out.samples16 = !wide && bps <= AVX2_LPC_SAMPLE_BITS;
 #endif
     return true;
 }
@@ -1119,6 +1170,45 @@ FLAC_NOINLINE void split_residuals(const LpcPredictor& predictor, const int32_t*
 }
 #endif  // FLAC_SPLIT_WIDE_LPC
 
+#if (FLAC_AVX2 == 1)
+
+// sum_terms() and its wide form over the kernels, which take the whole vectors
+uint64_t avx2_sum_terms(const LpcPredictor& predictor, const int32_t* x, uint32_t first, uint32_t m,
+                        bool& in_range) {
+    if (predictor.wide) {
+        const uint32_t vectors = (m - first) / AVX2_WIDE_VECTOR_SAMPLES;
+        uint64_t seen = 0;
+        const uint64_t total = avx2_lpc_residual_sum_wide(predictor, x + first, vectors, &seen);
+        in_range = in_range && (seen < static_cast<uint64_t>(LPC_WIDE_RESIDUAL_LIMIT));
+        return total + sum_terms_wide<LPC_MAX_ORDER>(
+                           predictor, x, first + (vectors * AVX2_WIDE_VECTOR_SAMPLES), m, in_range);
+    }
+    const uint32_t vectors = (m - first) / AVX2_VECTOR_SAMPLES;
+    uint32_t seen = 0;
+    uint32_t total = avx2_lpc_residual_sum(predictor, x + first, vectors, &seen);
+    in_range = in_range && (seen < static_cast<uint32_t>(LPC_RESIDUAL_LIMIT));
+    total += sum_terms<LPC_MAX_ORDER>(predictor, x, first + (vectors * AVX2_VECTOR_SAMPLES), m,
+                                      in_range);
+    return total;
+}
+
+// residuals_in_place() and its wide form over the kernels: the whole vectors at the top
+// first, then the samples below them, so that every residual still reads samples
+void avx2_residuals_in_place(const LpcPredictor& predictor, int32_t* x, uint32_t first,
+                             uint32_t m) {
+    if (predictor.wide) {
+        const uint32_t below = first + ((m - first) % AVX2_WIDE_VECTOR_SAMPLES);
+        avx2_lpc_residuals_wide(predictor, x + below, (m - below) / AVX2_WIDE_VECTOR_SAMPLES);
+        residuals_in_place_wide<LPC_MAX_ORDER>(predictor, x, first, below);
+        return;
+    }
+    const uint32_t below = first + ((m - first) % AVX2_VECTOR_SAMPLES);
+    avx2_lpc_residuals(predictor, x + below, (m - below) / AVX2_VECTOR_SAMPLES);
+    residuals_in_place<LPC_MAX_ORDER>(predictor, x, first, below);
+}
+
+#endif  // FLAC_AVX2
+
 // Load a piece behind the walk's history: work = [the previous
 // LPC_MAX_ORDER samples, the piece]. Returns how many of the piece's samples
 // are warmup (the signal's first `order`), which have no residuals, and
@@ -1263,6 +1353,11 @@ uint64_t lpc_residual_sum(const LpcPredictor& predictor, LpcResidualState& state
         return total;
     }
 #endif
+#if (FLAC_AVX2 == 1)
+    if (avx2_enabled()) {
+        return avx2_sum_terms(predictor, x, first, m, state.in_range);
+    }
+#endif
     if (predictor.wide) {
         if (predictor.order <= 4) {
             return sum_terms_wide<4>(predictor, x, first, m, state.in_range);
@@ -1296,6 +1391,13 @@ const int32_t* lpc_residuals(const LpcPredictor& predictor, LpcResidualState& st
 #if FLAC_SPLIT_WIDE_LPC
     if (predictor.split) {
         split_residuals(predictor, samples, work, first, m);
+        count = m - first;
+        return x + first;
+    }
+#endif
+#if (FLAC_AVX2 == 1)
+    if (avx2_enabled()) {
+        avx2_residuals_in_place(predictor, x, first, m);
         count = m - first;
         return x + first;
     }

@@ -15,9 +15,14 @@ add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../.. micro-flac-build)
 
 # Check the encoder's Pass A overflow proof at run time: its partial sums
 # widen to 64 bits and trap if any passes 32 (sum_chunk_samples() in
-# src/subframe_coding.h). An overflow there would not change the encoded
-# bytes, so no output comparison can catch it.
+# src/subframe_coding.h), and the AVX2 scan traps if its sums differ. An
+# overflow there would not change the encoded bytes, so no output comparison
+# can catch it.
 target_compile_definitions(micro_flac PRIVATE MICRO_FLAC_CHECK_SCAN_SUMS)
+
+# Lets test_vector_kernels turn the x86-64 AVX2 kernels off, to compare whole
+# encodes through them with the code they replace (src/x86/avx2_kernels.h).
+target_compile_definitions(micro_flac PUBLIC MICRO_FLAC_AVX2_TEST_SWITCH)
 
 set(TEST_WARNINGS
     -Wall
@@ -56,7 +61,14 @@ target_link_libraries(test_crc PRIVATE micro_flac)
 target_include_directories(test_crc PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../src)
 target_compile_options(test_crc PRIVATE -O2 ${TEST_WARNINGS})
 
+# x86/avx2_kernels.h is an internal header under src/.
+add_executable(test_vector_kernels test_vector_kernels.cpp)
+target_link_libraries(test_vector_kernels PRIVATE micro_flac)
+target_include_directories(test_vector_kernels PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../src)
+target_compile_options(test_vector_kernels PRIVATE -O2 ${TEST_WARNINGS})
+
 enable_testing()
 add_test(NAME bit_writer COMMAND test_bit_writer)
 add_test(NAME encoder_config COMMAND test_encoder_config)
 add_test(NAME crc COMMAND test_crc)
+add_test(NAME vector_kernels COMMAND test_vector_kernels)

@@ -21,6 +21,9 @@ function(flac_get_sources SOURCE_DIR)
         ${SOURCE_DIR}/src/lpc_analysis.cpp
         ${SOURCE_DIR}/src/rice_partitions.cpp
         ${SOURCE_DIR}/src/subframe_coding.cpp
+        # The encoder's x86-64 AVX2 kernels, empty on other processors
+        ${SOURCE_DIR}/src/x86/fixed_predictor_avx2.cpp
+        ${SOURCE_DIR}/src/x86/lpc_analysis_avx2.cpp
         PARENT_SCOPE
     )
 

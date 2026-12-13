@@ -37,8 +37,11 @@ Files are named for the FLAC concept they handle. A concept both directions touc
 - `subframe_coding.h` / `subframe_coding.cpp` - What the subframe coders share: `PackedSignal` (a subframe's signal, read from the packed input a chunk at a time), Pass A's `ChannelAnalysis`, the fixed predictors' difference cascade, Rice code estimation and emission, Pass B's size bound, and the subframe header writers
 - `rice_partitions.h` / `rice_partitions.cpp` - Rice partitioning (see [Rice partitioning](#rice-partitioning) below); compiled out with `MICRO_FLAC_ENCODER_DISABLE_RICE_PARTITIONS`
 - `lpc_analysis.h` / `lpc_analysis.cpp` - LPC analysis on `int32_t` sample arrays: windowed autocorrelation, predictor design, and the residual kernel, all in integer arithmetic (see [LPC Subframes](#lpc-subframes) below). Nothing here knows about `PackedSignal` or the bitstream
+- `lpc_window.h` - The LPC analysis window's table and fixed-point formats, shared with the kernels that reproduce it
 - `riscv/pie_kernels.h`, `riscv/fixed_predictor_pie.S`, `riscv/lpc_analysis_pie.S`, `riscv/rice_coding_pie.S`, `riscv/pcm_unpacking_pie.S` - The encoder's loops in ESP32-P4 PIE assembly (see [PIE Kernels](#pie-kernels) below)
 - `xtensa/pie_kernels_xtensa.h`, `xtensa/fixed_predictor_pie_xtensa.S`, `xtensa/lpc_analysis_pie_xtensa.S`, `xtensa/rice_coding_pie_xtensa.S` - The same for the ESP32-S3, without unpacking kernels
+- `x86/avx2_kernels.h` - The x86-64 AVX2 kernels' declarations and switches (see [AVX2 Kernels](#avx2-kernels) below)
+- `x86/fixed_predictor_avx2.cpp`, `x86/lpc_analysis_avx2.cpp`, `x86/avx2_intrinsics.h` - The AVX2 kernels for x86-64 and the helpers they share
 
 ### Utilities
 
@@ -218,6 +221,19 @@ What shapes the C++ around them:
 - **Early P4 chips**: before revision 3.0 the vector instructions have other encodings, the hardware loop can drop iterations, and shifts round by a mode in the CFG register, which ESP-IDF does not save per task. The same source covers both: `pie_loop` (`riscv/pie_macros.inc`) becomes a counted branch, and shifts only drop bits already cleared, so the mode cannot matter. That costs the LPC residual kernels 4 to 8 instructions per eight samples. Turning interrupts off around them instead was no faster and kept them off for up to 50 us; suspending the scheduler made LPC encodes up to 15% slower.
 
 `examples/test_pie_asm` checks each kernel against a C++ reference on the chip and compares whole encodes with the kernels switched off and on, while a second task that uses PIE preempts it. Its "off" still runs this C++, with every kernel call skipped; that the result also matches a build without the kernels is what `encode_benchmark`'s output hashes show.
+
+### AVX2 Kernels
+
+On x86-64 (GCC or Clang), the scan and the LPC loops have AVX2 kernels in `src/x86/`, declared in `x86/avx2_kernels.h` and laid out as the PIE kernels are: a kernel takes a count of whole vectors, and the C++ beside the scalar loop it replaces (behind `#if (FLAC_AVX2 == 1)`) calls it and runs the scalar loop over what is left. Each kernel is compiled for AVX2 on its own (`FLAC_AVX2_TARGET`), so the build's `-march` does not matter, and is called only where `avx2_enabled()` finds the instructions at run time. `MICRO_FLAC_DISABLE_X86_AVX2` (host CMake `-DMICRO_FLAC_ENABLE_X86_AVX2=OFF`) compiles them out. GCC vectorizes almost none of these loops itself.
+
+Every kernel computes exactly what its scalar loop does, so the output is unchanged:
+
+- **Scan** (`avx2_scan()`): eight samples' differences come from five loads of the chunk, one sample apart, rather than from the running `prev` state. `scan_chunk_avx2()` therefore starts it at chunk index 4, rebuilds `prev` from the last four samples it took, and bounds each call so its 32-bit sums cannot overflow, as the scalar partial sums are bounded.
+- **Window tapers** (`avx2_taper()`, `avx2_taper_wide()`): the weights come from the same table and polynomial as the scalar window's, which is why those live in `lpc_window.h`. The table lookup is one gather that reads an entry and the next, 16 bits each; the wide path's Q31 sine polynomial runs in 64-bit lanes, each product a signed 32x32 multiply of the lanes' low halves.
+- **Autocorrelation**: narrow windowed samples fit 16 bits, so a piece is packed to 16 bits and each lag takes sixteen products per multiply-add (`avx2_correlate_narrow()`); a pair of them reaches almost 2^31, so each result is widened before it is added. The wide path and the stereo pair's windowed sum multiply 32x32 into 64-bit lanes (`avx2_correlate_wide()`).
+- **Residuals** (`avx2_lpc_residual_sum()`, `avx2_lpc_residuals()` and their wide forms): eight predictions at a time on the narrow path, with a 16-bit multiply-add per coefficient where the samples fit 16 bits (`LpcPredictor::samples16`) and a 32-bit multiply for a 17-bit side channel; four at a time in 64 bits on the wide path, whose arithmetic 64-bit shift AVX2 lacks and a biased logical shift replaces. In place, the kernel takes the whole vectors at the top, last first, before the scalar loop takes the samples below them: a residual reads only samples below it.
+
+`tests/encoder/test_vector_kernels` encodes the same input with the kernels off and on (`MICRO_FLAC_AVX2_TEST_SWITCH`, which only that build defines) and requires identical bytes, and that both reject the same out-of-range predictors, which no whole encode reaches.
 
 ### Bit Writer Design
 

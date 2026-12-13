@@ -24,10 +24,15 @@
 #include "rice_partitions.h"
 #include "riscv/pie_kernels.h"  // IWYU pragma: keep (contents only visible on ESP32-P4 builds)
 #include "subframe_coding.h"
+#include "x86/avx2_kernels.h"  // IWYU pragma: keep (contents only visible on x86-64 builds)
 #include "xtensa/pie_kernels_xtensa.h"  // IWYU pragma: keep (contents only visible on ESP32-S3 builds)
 
 #include <cstdint>
 #include <cstring>
+
+#ifdef MICRO_FLAC_CHECK_SCAN_SUMS
+#include <cstdlib>
+#endif
 
 // The window search (FLACEncoderOptions::lpc_window_subdivisions) is part of LPC
 #if !defined(MICRO_FLAC_ENCODER_DISABLE_LPC_WINDOW_SEARCH) && \
@@ -403,10 +408,69 @@ FLAC_NOINLINE void left_right_to_mid_side_pie(int32_t* left_to_mid, int32_t* rig
 
 #else  // FLAC_PIE_ENABLED
 
+#if (FLAC_AVX2 == 1)
+
+// scan_range() over the AVX2 kernel. The kernel takes each difference from the chunk's own
+// samples rather than from scan.prev, so it starts at chunk index MAX_FIXED_ORDER, and the
+// state is rebuilt from the last samples it took. scan_range() takes the rest.
+FLAC_NOINLINE void scan_chunk_avx2(SignalScan& scan, const int32_t* chunk, uint32_t begin,
+                                   uint32_t end, uint32_t sum_chunk) {
+#ifdef MICRO_FLAC_CHECK_SCAN_SUMS
+    SignalScan checked = scan;
+    scan_range(checked, chunk, begin, end, sum_chunk);
+#endif
+    uint32_t i = begin;
+    if (i < MAX_FIXED_ORDER) {
+        const uint32_t head_end = (end < MAX_FIXED_ORDER) ? end : MAX_FIXED_ORDER;
+        scan_range(scan, chunk, i, head_end, sum_chunk);
+        i = head_end;
+    }
+    if (end - i >= AVX2_VECTOR_SAMPLES) {
+        // The kernel's sums are 32 bits, as scan_range()'s partial sums are
+        const uint32_t vectors_max = sum_chunk / AVX2_VECTOR_SAMPLES;
+        while (end - i >= AVX2_VECTOR_SAMPLES) {
+            uint32_t vectors = (end - i) / AVX2_VECTOR_SAMPLES;
+            vectors = (vectors > vectors_max) ? vectors_max : vectors;
+            uint32_t sums[MAX_FIXED_ORDER + 1];
+            avx2_scan(chunk + i, vectors, sums);
+            for (uint32_t order = 0; order <= MAX_FIXED_ORDER; order++) {
+                scan.sum[order] += sums[order];
+            }
+            i += vectors * AVX2_VECTOR_SAMPLES;
+        }
+        // e_o at the last sample, from Pascal's triangle, wrapping as the cascade does
+        const uint32_t s0 = static_cast<uint32_t>(chunk[i - 1]);
+        const uint32_t s1 = static_cast<uint32_t>(chunk[i - 2]);
+        const uint32_t s2 = static_cast<uint32_t>(chunk[i - 3]);
+        const uint32_t s3 = static_cast<uint32_t>(chunk[i - 4]);
+        scan.prev[0] = static_cast<int32_t>(s0);
+        scan.prev[1] = static_cast<int32_t>(s0 - s1);
+        scan.prev[2] = static_cast<int32_t>(s0 - (2 * s1) + s2);
+        scan.prev[3] = static_cast<int32_t>(s0 - (3 * s1) + (3 * s2) - s3);
+    }
+    scan_range(scan, chunk, i, end, sum_chunk);
+#ifdef MICRO_FLAC_CHECK_SCAN_SUMS
+    // The kernel's sums cannot be widened, but a wrapped one differs
+    for (uint32_t order = 0; order <= MAX_FIXED_ORDER; order++) {
+        if (scan.sum[order] != checked.sum[order]) {
+            std::abort();
+        }
+    }
+#endif
+}
+
+#endif  // FLAC_AVX2
+
 // Continue a scan over [begin, end) of an unpacked chunk, out of line so its
 // several call sites share one copy
 FLAC_NOINLINE void scan_chunk(SignalScan& scan, const int32_t* chunk, uint32_t begin, uint32_t end,
                               uint32_t bps) {
+#if (FLAC_AVX2 == 1)
+    if (avx2_enabled()) {
+        scan_chunk_avx2(scan, chunk, begin, end, sum_chunk_samples(bps));
+        return;
+    }
+#endif
     scan_range(scan, chunk, begin, end, sum_chunk_samples(bps));
 }
 
