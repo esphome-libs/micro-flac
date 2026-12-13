@@ -32,6 +32,7 @@
 
 #include "compiler.h"
 #include "riscv/pie_kernels.h"  // IWYU pragma: keep (contents only visible on ESP32-P4 builds)
+#include "xtensa/pie_kernels_xtensa.h"  // IWYU pragma: keep (contents only visible on ESP32-S3 builds)
 
 #include <cstdint>
 
@@ -45,8 +46,8 @@ constexpr uint32_t LPC_KERNEL_SAMPLES = 128;
 
 /// Kernel work buffer size: a piece plus the history before it
 constexpr uint32_t LPC_WORK_SAMPLES = LPC_MAX_ORDER + LPC_KERNEL_SAMPLES;
-/// Declares a kernel work buffer. On the ESP32-P4 it is 16-byte aligned, which puts the piece
-/// (LPC_MAX_ORDER samples in) on a vector boundary for the PIE kernels' stores.
+/// Declares a kernel work buffer. For the PIE kernels it is 16-byte aligned, which puts the piece
+/// (LPC_MAX_ORDER samples in) on a vector boundary for their stores.
 #if (FLAC_PIE_ENABLED == 1)
 #define FLAC_LPC_WORK_BUFFER(name) alignas(PIE_VECTOR_BYTES) int32_t name[LPC_WORK_SAMPLES]
 #else

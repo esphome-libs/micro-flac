@@ -67,7 +67,7 @@ uint64_t estimate_rice_bits(uint64_t abs_sum, uint32_t count, uint8_t& k_out) {
 
 #if (FLAC_PIE_RICE_ENABLED == 1)
 
-// rice_coding_pie.S reads the writer's fields at these offsets
+// The PIE Rice writers read the writer's fields at these offsets
 static_assert(offsetof(BitWriterLocal, acc) == 0 && sizeof(bit_writer_acc_t) == 4 &&
                   offsetof(BitWriterLocal, nbits) == 4 && offsetof(BitWriterLocal, pos) == 8,
               "micro_flac_pie_write_rice() must match BitWriterLocal's layout");
@@ -94,14 +94,14 @@ void write_rice_run(BitWriterLocal& bw, const int32_t* residuals, uint32_t count
 }  // namespace
 
 // The residuals before the first 16-byte boundary and after the last whole
-// vector go one at a time. Between them, at k <= 15, the vector kernel
-// computes a batch of codes and lengths, which the writer then only places.
+// vector go one at a time. Between them, up to FLAC_PIE_RICE_K_MAX, the vector
+// kernel computes a batch of codes and lengths, which the writer then only
+// places.
 void pie_write_rice_block(BitWriterLocal& bw, const int32_t* residuals, uint32_t count,
                           uint32_t k) {
-    constexpr uint32_t VECTOR_K_MAX = 15;  // micro_flac_pie_rice_codes()'s limit
     const uint32_t head = pie_head_samples(residuals, count);
     const uint32_t vectors = (count - head) / PIE_VECTOR_SAMPLES;
-    if (k > VECTOR_K_MAX || vectors == 0) {
+    if (k > FLAC_PIE_RICE_K_MAX || vectors == 0) {
         write_rice_run(bw, residuals, count, k);
         return;
     }
@@ -109,7 +109,7 @@ void pie_write_rice_block(BitWriterLocal& bw, const int32_t* residuals, uint32_t
     if (FLAC_UNLIKELY(bw.overflow)) {
         return;
     }
-    // Codes, then lengths, then the entry the writer loads past the last
+    // Codes, then lengths, then the entry the ESP32-P4's writer loads past the last
     alignas(PIE_VECTOR_BYTES) uint32_t codes[(2 * FLAC_PIE_RICE_BATCH) + PIE_VECTOR_SAMPLES];
     const int32_t* r = residuals + head;
     uint32_t left = vectors * PIE_VECTOR_SAMPLES;

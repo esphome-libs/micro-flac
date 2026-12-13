@@ -23,6 +23,7 @@
 
 #include "compiler.h"
 #include "riscv/pie_kernels.h"  // IWYU pragma: keep (contents only visible on ESP32-P4 builds)
+#include "xtensa/pie_kernels_xtensa.h"  // IWYU pragma: keep (contents only visible on ESP32-S3 builds)
 
 #include <cstddef>
 #include <cstdint>
@@ -408,7 +409,7 @@ static FLAC_ALWAYS_INLINE void write_rice_block(BitWriterLocal& bw, const int32_
 static FLAC_ALWAYS_INLINE void write_rice_block(BitWriterLocal& bw, const int32_t* residuals,
                                                 uint32_t count, uint8_t k) {
 #if (FLAC_PIE_RICE_ENABLED == 1)
-    // The ESP32-P4's assembly loops. k = 0 stays with the scalar loop: its
+    // The PIE assembly loops. k = 0 stays with the scalar loop: its
     // code lengths can wrap.
     if (k != 0 && count != 0 && !bw.overflow && pie_enabled()) {
         pie_write_rice_block(bw, residuals, count, k);

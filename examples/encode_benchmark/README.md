@@ -35,6 +35,8 @@ idf.py -B build/esp32p4_rev1 -DSDKCONFIG=build/esp32p4_rev1/sdkconfig \
     -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.esp32p4_rev1" set-target esp32p4 build
 ```
 
+On a module with 8 MB of PSRAM, `-DBENCHMARK_SECONDS=10` keeps only the clip's first 10 seconds, so that every case fits.
+
 ESP-IDF adds the target's `sdkconfig.defaults.<target>` on its own. Each build keeps its `sdkconfig` in its build directory, so targets build side by side; after the first build, `-B` alone finds the right one.
 
 ESP-IDF builds ESP32-P4 images for chip revision 3.0 or later by default, at 400 MHz, and supports older revisions only in separate images: the default build refuses to flash on an older chip ("requires chip revision in range [v3.1 - v3.99]"), and a `_rev1` build refuses to boot on a 3.x one. `esptool.py --port <port> chip_id`, run from the ESP-IDF environment, reports the revision. The `_rev1` build layers `sdkconfig.defaults.esp32p4_rev1` (revisions 0.0-1.99, 360 MHz) on the usual files; ESP-IDF still adds `sdkconfig.defaults.esp32p4` on its own.
@@ -44,6 +46,8 @@ ESP-IDF builds ESP32-P4 images for chip revision 3.0 or later by default, at 400
 The benchmark runs each test case in turn and prints a combined summary table at the end. The 16-bit cases encode the 30-second 48 kHz stereo clip; the 24-bit cases encode the same clip widened to 24 bits, and the 32-bit cases its first 20 seconds widened to 32 bits. Each case encodes its clip 8 times: Time (ms) is the total across all 8 passes (240 s of audio, 160 s for the 32-bit cases), while Real-time is per pass.
 
 ### ESP32-S3 @ 240 MHz
+
+Without the PIE assembly kernels (`CONFIG_MICRO_FLAC_ENABLE_XTENSA_PIE_ASM=n`):
 
 ```text
 ================================================================
@@ -75,6 +79,50 @@ The benchmark runs each test case in turn and prints a combined summary table at
   32b 4096 r6             33686.50          4.7x       2.793      1.432x
 ```
 
+With the kernels (on by default), on a module with 8 MB of PSRAM, which holds only the 16-bit stereo cases:
+
+```text
+  Test Case              Time (ms)     Real-time   Bytes/smp       Ratio
+  --------------------  ----------  ------------  ----------  ----------
+  4096 (large)             5073.31         47.2x       0.879      2.276x
+  1152 (typical)           5360.48         44.8x       0.878      2.277x
+  576 (small)              5787.70         41.5x       0.887      2.255x
+  192 (tiny)               7075.97         33.9x       0.925      2.163x
+  LPC-4 4096              10784.86         22.2x       0.838      2.386x
+  LPC-8 4096              11805.55         20.3x       0.836      2.392x
+  LPC-8 1152              13188.07         18.2x       0.841      2.379x
+  LPC-12 4096             12370.66         19.4x       0.836      2.392x
+  LPC-8 search 4096       21304.93         11.2x       0.833      2.401x
+  LPC-8 search 1152       22620.65         10.6x       0.838      2.387x
+  4096 r6                  6586.15         36.4x       0.874      2.290x
+  1152 r6                  7650.09         31.4x       0.878      2.278x
+  LPC-8 r6 4096           14525.81         16.5x       0.830      2.411x
+  LPC-8 search r6 4096    24618.24          9.7x       0.828      2.417x
+```
+
+The other cases on the same module, built with `-DBENCHMARK_SECONDS=10` (the clip's first 10 seconds, whose Bytes/smp differ from the whole clip's):
+
+```text
+  Test Case              Time (ms)     Real-time   Bytes/smp       Ratio
+  --------------------  ----------  ------------  ----------  ----------
+  24b 4096 (large)         2470.04         32.3x       1.736      1.728x
+  24b 1152 (typical)       2574.11         31.0x       1.740      1.724x
+  24b 4096 r6              3147.46         25.4x       1.734      1.730x
+  24b LPC-8 4096          14426.50          5.5x       1.698      1.767x
+  24b mono 4096             915.43         87.3x       1.745      1.719x
+  32b 4096 (large)        15451.57          5.2x       2.736      1.462x
+  32b 4096 r6             16666.89          4.8x       2.734      1.463x
+  8ch 4096                 1388.70         14.3x       0.735      2.722x
+  8ch 1152                 1437.71         13.9x       0.737      2.712x
+  8ch 4096 r6              1861.95         10.6x       0.732      2.731x
+  8ch LPC-8 4096           3187.61          6.2x       0.697      2.871x
+  8ch LPC-8 1152           3404.34          5.9x       0.707      2.828x
+  8ch 24b 4096             5417.66          3.7x       1.737      1.727x
+  8ch 24b LPC-8 4096      20805.50          1.0x       1.697      1.767x
+```
+
+LPC above 16 bits and the 32-bit cases have no kernels: only their Rice coding, and at 24 bits the fixed predictors, are faster. The 8-channel 24-bit case at block size 4096 is slow because its 98 KB block of input no longer fits the 64 KB data cache and every channel walks the whole block in PSRAM.
+
 ### ESP32-P4 @ 400 MHz
 
 Measured on a revision 3.2 chip, whose builds use the PIE assembly kernels (`CONFIG_MICRO_FLAC_ENABLE_RISCV_PIE_ASM`, on by default).
@@ -86,34 +134,34 @@ Measured on a revision 3.2 chip, whose builds use the PIE assembly kernels (`CON
 
   Test Case              Time (ms)     Real-time   Bytes/smp       Ratio
   --------------------  ----------  ------------  ----------  ----------
-  4096 (large)             3509.14         68.3x       0.879      2.276x
-  1152 (typical)           3704.64         64.8x       0.878      2.277x
-  576 (small)              3984.72         60.2x       0.887      2.255x
-  192 (tiny)               4753.47         50.5x       0.925      2.163x
-  LPC-4 4096               6908.36         34.7x       0.838      2.386x
-  LPC-8 4096               7454.95         32.1x       0.836      2.392x
-  LPC-8 1152               8052.09         29.8x       0.841      2.379x
-  LPC-12 4096              7751.66         30.9x       0.836      2.392x
-  LPC-8 search 4096       12264.97         19.5x       0.833      2.401x
-  LPC-8 search 1152       12896.33         18.6x       0.838      2.387x
-  4096 r6                  4624.24         51.8x       0.874      2.290x
-  1152 r6                  5380.73         44.6x       0.878      2.278x
-  LPC-8 r6 4096            9150.41         26.2x       0.830      2.411x
-  LPC-8 search r6 4096    14338.67         16.7x       0.828      2.417x
-  24b 4096 (large)         4319.28         55.5x       1.880      1.596x
-  24b 1152 (typical)       4522.00         53.1x       1.879      1.596x
-  24b 4096 r6              5754.15         41.6x       1.874      1.601x
-  24b LPC-8 4096          26210.67          9.1x       1.836      1.634x
-  24b mono 4096            1660.13        144.3x       1.882      1.594x
-  32b 4096 (large)        16465.03          9.7x       2.797      1.430x
-  32b 4096 r6             18044.74          8.9x       2.793      1.432x
-  8ch 4096                 2732.52         21.7x       0.880      2.272x
-  8ch 1152                 2752.88         21.8x       0.877      2.280x
-  8ch 4096 r6              3911.57         15.2x       0.874      2.288x
-  8ch LPC-8 4096           6126.93          9.7x       0.834      2.398x
-  8ch LPC-8 1152           6437.15          9.3x       0.837      2.391x
-  8ch 24b 4096             4232.22         14.0x       1.881      1.595x
-  8ch 24b LPC-8 4096      27880.55          2.1x       1.835      1.635x
+  4096 (large)             3193.85         75.0x       0.879      2.276x
+  1152 (typical)           3382.81         70.9x       0.878      2.277x
+  576 (small)              3670.59         65.4x       0.887      2.255x
+  192 (tiny)               4487.94         53.5x       0.925      2.163x
+  LPC-4 4096               6589.95         36.4x       0.838      2.386x
+  LPC-8 4096               7137.30         33.6x       0.836      2.392x
+  LPC-8 1152               7733.59         31.0x       0.841      2.379x
+  LPC-12 4096              7435.76         32.2x       0.836      2.392x
+  LPC-8 search 4096       11955.32         20.0x       0.833      2.401x
+  LPC-8 search 1152       12572.11         19.1x       0.838      2.387x
+  4096 r6                  4305.04         55.7x       0.874      2.290x
+  1152 r6                  5053.28         47.5x       0.878      2.278x
+  LPC-8 r6 4096            8826.05         27.1x       0.830      2.411x
+  LPC-8 search r6 4096    14035.47         17.1x       0.828      2.417x
+  24b 4096 (large)         4137.75         57.9x       1.880      1.596x
+  24b 1152 (typical)       4339.12         55.3x       1.879      1.596x
+  24b 4096 r6              5591.52         42.9x       1.874      1.601x
+  24b LPC-8 4096          25900.29          9.3x       1.836      1.634x
+  24b mono 4096            1609.78        148.9x       1.882      1.594x
+  32b 4096 (large)        16504.45          9.7x       2.797      1.430x
+  32b 4096 r6             18082.72          8.8x       2.793      1.432x
+  8ch 4096                 2552.39         23.3x       0.880      2.272x
+  8ch 1152                 2580.32         23.2x       0.877      2.280x
+  8ch 4096 r6              3715.13         16.0x       0.874      2.288x
+  8ch LPC-8 4096           5936.32         10.0x       0.834      2.398x
+  8ch LPC-8 1152           6294.24          9.5x       0.837      2.391x
+  8ch 24b 4096             3931.55         15.1x       1.881      1.595x
+  8ch 24b LPC-8 4096      27682.95          2.1x       1.835      1.635x
 ```
 
 Without the kernels (`CONFIG_MICRO_FLAC_ENABLE_RISCV_PIE_ASM=n`) the same chip encodes the 16-bit stereo cases at 30-35x realtime without LPC and 15x with LPC-8, the 8-channel ones at 12x and 4.2x, and 24-bit stereo at 31x. LPC above 16 bits has no kernels of its own, so only the fixed-predictor scan, mid/side and Rice coding around it are faster, and of the 32-bit cases' loops only Rice coding has one.
@@ -129,34 +177,34 @@ Measured on a revision 1.3 chip with the `_rev1` build, which runs at 360 MHz an
 
   Test Case              Time (ms)     Real-time   Bytes/smp       Ratio
   --------------------  ----------  ------------  ----------  ----------
-  4096 (large)             4405.32         54.4x       0.879      2.276x
-  1152 (typical)           4617.08         52.0x       0.878      2.277x
-  576 (small)              4928.97         48.7x       0.887      2.255x
-  192 (tiny)               5769.94         41.6x       0.925      2.163x
-  LPC-4 4096               8260.08         29.0x       0.838      2.386x
-  LPC-8 4096               8916.98         26.9x       0.836      2.392x
-  LPC-8 1152               9552.13         25.1x       0.841      2.379x
-  LPC-12 4096              9268.73         25.9x       0.836      2.392x
-  LPC-8 search 4096       14611.11         16.4x       0.833      2.401x
-  LPC-8 search 1152       15295.54         15.7x       0.838      2.387x
-  4096 r6                  5791.70         41.4x       0.874      2.290x
-  1152 r6                  6604.31         36.3x       0.878      2.278x
-  LPC-8 r6 4096           10881.91         22.0x       0.830      2.411x
-  LPC-8 search r6 4096    17038.03         14.1x       0.828      2.417x
-  24b 4096 (large)         5305.97         45.2x       1.880      1.596x
-  24b 1152 (typical)       5476.28         43.8x       1.879      1.596x
-  24b 4096 r6              7014.45         34.2x       1.874      1.601x
-  24b LPC-8 4096          29487.79          8.1x       1.836      1.634x
-  24b mono 4096            2093.36        114.5x       1.882      1.594x
-  32b 4096 (large)        18653.48          8.6x       2.797      1.430x
-  32b 4096 r6             20459.46          7.8x       2.793      1.432x
-  8ch 4096                 3593.87         16.5x       0.880      2.272x
-  8ch 1152                 3605.20         16.6x       0.877      2.280x
-  8ch 4096 r6              5051.23         11.8x       0.874      2.288x
-  8ch LPC-8 4096           7512.90          7.9x       0.834      2.398x
-  8ch LPC-8 1152           7757.62          7.7x       0.837      2.391x
-  8ch 24b 4096             5193.16         11.4x       1.881      1.595x
-  8ch 24b LPC-8 4096      32314.37          1.8x       1.835      1.635x
+  4096 (large)             4055.52         59.1x       0.879      2.276x
+  1152 (typical)           4253.85         56.4x       0.878      2.277x
+  576 (small)              4570.80         52.5x       0.887      2.255x
+  192 (tiny)               5474.57         43.8x       0.925      2.163x
+  LPC-4 4096               7902.84         30.3x       0.838      2.386x
+  LPC-8 4096               8550.31         28.0x       0.836      2.392x
+  LPC-8 1152               9167.50         26.2x       0.841      2.379x
+  LPC-12 4096              8895.82         26.9x       0.836      2.392x
+  LPC-8 search 4096       14244.29         16.8x       0.833      2.401x
+  LPC-8 search 1152       14918.38         16.1x       0.838      2.387x
+  4096 r6                  5380.31         44.5x       0.874      2.290x
+  1152 r6                  6207.74         38.7x       0.878      2.278x
+  LPC-8 r6 4096           10512.09         22.8x       0.830      2.411x
+  LPC-8 search r6 4096    16671.08         14.4x       0.828      2.417x
+  24b 4096 (large)         5067.24         47.3x       1.880      1.596x
+  24b 1152 (typical)       5278.40         45.5x       1.879      1.596x
+  24b 4096 r6              6738.66         35.6x       1.874      1.601x
+  24b LPC-8 4096          29405.23          8.1x       1.836      1.634x
+  24b mono 4096            1986.29        120.6x       1.882      1.594x
+  32b 4096 (large)        18568.85          8.6x       2.797      1.430x
+  32b 4096 r6             20367.69          7.8x       2.793      1.432x
+  8ch 4096                 3328.59         17.8x       0.880      2.272x
+  8ch 1152                 3373.93         17.8x       0.877      2.280x
+  8ch 4096 r6              4714.31         12.6x       0.874      2.288x
+  8ch LPC-8 4096           7167.76          8.3x       0.834      2.398x
+  8ch LPC-8 1152           7573.23          7.9x       0.837      2.391x
+  8ch 24b 4096             4989.19         11.9x       1.881      1.595x
+  8ch 24b LPC-8 4096      31033.82          1.9x       1.835      1.635x
 ```
 
 Without the kernels the same chip encodes the 16-bit stereo cases at 27-31x realtime without LPC and 13x with LPC-8, the 8-channel ones at 10.8x and 3.9x, and 24-bit stereo at 27x. The 32-bit cases have no kernels here.
@@ -177,24 +225,26 @@ RTF = encode_time / audio_duration, per pass (Time (ms) / 8 / 30 s; 20 s for the
 
 | Device | Clock | Test cases | Expected RTF | Real-time |
 |--------|-------|------------|--------------|-----------|
-| ESP32-S3 | 240 MHz | 16-bit no LPC, blocks 192-4096 | 0.039-0.046 | 22-26x |
-| ESP32-S3 | 240 MHz | 16-bit LPC-8, blocks 1152/4096 | 0.101-0.103 | 10x |
-| ESP32-S3 | 240 MHz | 24-bit no LPC, blocks 1152/4096 | 0.048-0.049 | 20-21x |
-| ESP32-S3 | 240 MHz | 32-bit, block 4096 | 0.20-0.21 | 4.7-5.1x |
-| ESP32-P4 | 400 MHz | 16-bit no LPC, blocks 192-4096 | 0.015-0.020 | 50-68x |
-| ESP32-P4 | 400 MHz | 16-bit LPC-8, blocks 1152/4096 | 0.031-0.034 | 30-32x |
-| ESP32-P4 | 400 MHz | 24-bit no LPC, blocks 1152/4096 | 0.018-0.019 | 53-56x |
-| ESP32-P4 | 400 MHz | 8-channel 16-bit no LPC, blocks 1152/4096 | 0.046 | 22x |
-| ESP32-P4 | 400 MHz | 8-channel 16-bit LPC-8, blocks 1152/4096 | 0.102-0.107 | 9.3-9.7x |
-| ESP32-P4 | 400 MHz | 32-bit, block 4096 | 0.10-0.11 | 8.9-9.7x |
-| ESP32-P4 | 360 MHz | 16-bit no LPC, blocks 192-4096 | 0.018-0.024 | 42-54x |
-| ESP32-P4 | 360 MHz | 16-bit LPC-8, blocks 1152/4096 | 0.037-0.040 | 25-27x |
-| ESP32-P4 | 360 MHz | 24-bit no LPC, blocks 1152/4096 | 0.022-0.023 | 44-45x |
-| ESP32-P4 | 360 MHz | 8-channel 16-bit no LPC, blocks 1152/4096 | 0.060 | 17x |
-| ESP32-P4 | 360 MHz | 8-channel 16-bit LPC-8, blocks 1152/4096 | 0.125-0.129 | 7.7-7.9x |
+| ESP32-S3 | 240 MHz | 16-bit no LPC, blocks 192-4096 | 0.021-0.030 | 34-47x |
+| ESP32-S3 | 240 MHz | 16-bit LPC-8, blocks 1152/4096 | 0.049-0.055 | 18-20x |
+| ESP32-S3 | 240 MHz | 24-bit no LPC, blocks 1152/4096 | 0.031-0.032 | 31-32x |
+| ESP32-S3 | 240 MHz | 8-channel 16-bit no LPC, blocks 1152/4096 | 0.070-0.072 | 14x |
+| ESP32-S3 | 240 MHz | 8-channel 16-bit LPC-8, blocks 1152/4096 | 0.16-0.17 | 5.9-6.2x |
+| ESP32-S3 | 240 MHz | 32-bit, block 4096 | 0.19-0.21 | 4.8-5.2x |
+| ESP32-P4 | 400 MHz | 16-bit no LPC, blocks 192-4096 | 0.013-0.019 | 53-75x |
+| ESP32-P4 | 400 MHz | 16-bit LPC-8, blocks 1152/4096 | 0.030-0.032 | 31-34x |
+| ESP32-P4 | 400 MHz | 24-bit no LPC, blocks 1152/4096 | 0.017-0.018 | 55-58x |
+| ESP32-P4 | 400 MHz | 8-channel 16-bit no LPC, blocks 1152/4096 | 0.043 | 23x |
+| ESP32-P4 | 400 MHz | 8-channel 16-bit LPC-8, blocks 1152/4096 | 0.100-0.105 | 9.5-10x |
+| ESP32-P4 | 400 MHz | 32-bit, block 4096 | 0.10-0.11 | 8.8-9.7x |
+| ESP32-P4 | 360 MHz | 16-bit no LPC, blocks 192-4096 | 0.017-0.023 | 44-59x |
+| ESP32-P4 | 360 MHz | 16-bit LPC-8, blocks 1152/4096 | 0.036-0.038 | 26-28x |
+| ESP32-P4 | 360 MHz | 24-bit no LPC, blocks 1152/4096 | 0.021-0.022 | 45-47x |
+| ESP32-P4 | 360 MHz | 8-channel 16-bit no LPC, blocks 1152/4096 | 0.056 | 18x |
+| ESP32-P4 | 360 MHz | 8-channel 16-bit LPC-8, blocks 1152/4096 | 0.120-0.126 | 7.9-8.3x |
 | ESP32-P4 | 360 MHz | 32-bit, block 4096 | 0.12-0.13 | 7.8-8.6x |
 
-The 360 MHz rows are a chip before revision 3.0. Its 1.5x clock advantage and the PIE kernels give about twice the S3's throughput on the 16- and 24-bit cases without LPC and 2.3-3x on 16-bit LPC. Where the kernels do little or nothing it is 1.6x on 24-bit LPC-8 and 1.7x on the 32-bit cases (64-bit analysis).
+The 360 MHz rows are a chip before revision 3.0. With 1.5x the S3's clock, it has 1.3x the throughput on 16-bit input without LPC, 1.4x on 16-bit LPC-8, 1.5x on 24-bit input without LPC, and 1.7x on the 32-bit cases (64-bit analysis).
 
 ### Bytes/Sample and Compression Ratio
 

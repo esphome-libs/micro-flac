@@ -47,6 +47,11 @@ if(ESP_IDF_BUILD)
         list(APPEND ESP_FLAC_SOURCES ${FLAC_XTENSA_SOURCES})
     endif()
 
+    # Add assembly sources for the ESP32-S3's PIE vector extension
+    if(CONFIG_MICRO_FLAC_ENABLE_XTENSA_PIE_ASM)
+        list(APPEND ESP_FLAC_SOURCES ${FLAC_XTENSA_PIE_SOURCES})
+    endif()
+
     # Add assembly sources for the ESP32-P4's PIE vector extension
     if(CONFIG_MICRO_FLAC_ENABLE_RISCV_PIE_ASM)
         list(APPEND ESP_FLAC_SOURCES ${FLAC_RISCV_PIE_SOURCES})

@@ -448,6 +448,19 @@ extern "C" void app_main(void) {
     g_sample_rate = sample_rate;
     g_num_channels = channels;
 
+#ifdef BENCHMARK_SECONDS
+    // Keep only the clip's first seconds, so that every case fits in less PSRAM
+    if (samples_per_channel > BENCHMARK_SECONDS * sample_rate) {
+        samples_per_channel = BENCHMARK_SECONDS * sample_rate;
+        void* const shrunk = heap_caps_realloc(
+            signal, static_cast<size_t>(samples_per_channel) * channels * sizeof(int16_t),
+            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (shrunk != nullptr) {
+            signal = static_cast<int16_t*>(shrunk);
+        }
+    }
+#endif
+
     const size_t signal_bytes =
         static_cast<size_t>(samples_per_channel) * g_num_channels * sizeof(int16_t);
     printf("Decoded %lu samples/channel, %lu channel(s), %lu Hz (%.1f KB, %.2f s)\n",

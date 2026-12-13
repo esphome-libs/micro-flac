@@ -422,6 +422,7 @@ jobs:
           - { idf: v5.5.6, example: test_lpc_asm, build: esp32s3 }
           - { idf: v5.5.6, example: test_pie_asm, build: esp32p4 }
           - { idf: v5.5.6, example: test_pie_asm, build: esp32p4_rev1 }
+          - { idf: v5.5.6, example: test_pie_asm, build: esp32s3 }
           - { idf: v6.1.1, example: decode_benchmark, build: esp32 }
           - { idf: v6.1.1, example: decode_benchmark, build: esp32s3 }
           - { idf: v6.1.1, example: decode_benchmark, build: esp32p4 }

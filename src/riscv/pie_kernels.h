@@ -15,6 +15,9 @@
 /// @file pie_kernels.h
 /// @brief The encoder's assembly kernels for the ESP32-P4's PIE vector extension
 /// (src/riscv/)
+///
+/// The ESP32-S3's kernels (xtensa/pie_kernels_xtensa.h) keep the same contracts and share
+/// the C++ that calls them, so a contract changes in both headers.
 
 #pragma once
 
@@ -47,7 +50,13 @@
 // The plain add, subtract and shift mnemonics saturate.
 #if (defined(__riscv_xespv) || defined(__riscv_xesppie)) && \
     !defined(MICRO_FLAC_DISABLE_RISCV_PIE_ASM)
+#define FLAC_PIE_RISCV 1
 #define FLAC_PIE_ENABLED 1
+#define FLAC_PIE_UNPACK 1  // The unpacking kernels
+// Bits a lane of the scan's sums holds
+#define FLAC_PIE_LANE_BITS 32
+// Vectors scan_chunk() takes per kernel call, whose differences go on its stack
+#define FLAC_PIE_SCAN_VECTORS 16
 #if defined(__riscv_xesppie) || defined(CONFIG_ESP32P4_SELECTS_REV_LESS_V3)
 #define FLAC_PIE_EARLY_CHIP 1
 #else
@@ -58,20 +67,26 @@
 #endif
 #endif
 
+#if (FLAC_PIE_RISCV == 1)
 // Residuals micro_flac_pie_rice_codes() prepares at a time: its lengths go this many
 // entries after its codes
 #define FLAC_PIE_RICE_BATCH 32
+// Largest parameter micro_flac_pie_rice_codes() takes
+#define FLAC_PIE_RICE_K_MAX 15
+#endif
 
 #ifndef __ASSEMBLER__
 
 #include <cstdint>  // IWYU pragma: keep (used by declarations guarded to PIE builds)
 
-#if (FLAC_PIE_ENABLED == 1)
+#if (FLAC_PIE_RISCV == 1)
 
 #ifdef MICRO_FLAC_PIE_TEST_SWITCH
 // examples/test_pie_asm builds with this switch, to encode the same input
 // through the kernels and through the code they replace
 extern "C" bool micro_flac_pie_off;
+// Set when a lane of the scan's sums reached its ceiling, so may have lost some
+extern "C" bool micro_flac_pie_lane_full;
 #endif
 
 namespace micro_flac {
@@ -219,6 +234,6 @@ void pie_write_rice_block(BitWriterLocal& bw, const int32_t* residuals, uint32_t
 
 #endif  // FLAC_PIE_RICE_ENABLED
 
-#endif  // FLAC_PIE_ENABLED
+#endif  // FLAC_PIE_RISCV
 
 #endif  // __ASSEMBLER__

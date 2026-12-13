@@ -29,6 +29,7 @@
 #include "pcm_packing.h"
 #include "riscv/pie_kernels.h"  // IWYU pragma: keep (contents only visible on ESP32-P4 builds)
 #include "wrapping_arithmetic.h"
+#include "xtensa/pie_kernels_xtensa.h"  // IWYU pragma: keep (contents only visible on ESP32-S3 builds)
 
 #include <cstddef>
 #include <cstdint>

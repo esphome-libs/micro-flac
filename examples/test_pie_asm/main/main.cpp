@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// PIE Assembly Correctness Test (ESP32-P4)
+// PIE Assembly Correctness Test (ESP32-S3 or ESP32-P4)
 //
 // The encoder's PIE kernels must produce exactly the bytes the code they
 // replace does. This test:
@@ -33,6 +33,7 @@
 #include "micro_flac/flac_encoder.h"
 #include "micro_flac/pcm_format.h"
 #include "riscv/pie_kernels.h"
+#include "xtensa/pie_kernels_xtensa.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -41,12 +42,14 @@
 
 using namespace micro_flac;
 
-// The library's own switch is private to it, so the Kconfig option is checked here too
-#if (FLAC_PIE_ENABLED == 1) && defined(CONFIG_MICRO_FLAC_ENABLE_RISCV_PIE_ASM)
+// The library's own switches are private to it, so the Kconfig options are checked here too
+#if (FLAC_PIE_ENABLED == 1) && (defined(CONFIG_MICRO_FLAC_ENABLE_RISCV_PIE_ASM) || \
+                                defined(CONFIG_MICRO_FLAC_ENABLE_XTENSA_PIE_ASM))
 
-// The switch src/riscv/pie_kernels.h reads in this build
+// The switch the kernel headers read in this build
 extern "C" {
 bool micro_flac_pie_off = false;
+bool micro_flac_pie_lane_full = false;
 void test_pie_clobber(const uint8_t* bytes, uint32_t value);  // pie_clobber.S
 }
 
@@ -99,9 +102,9 @@ void test_fixed_predictor_kernels() {
     constexpr int32_t SENTINEL = 0x5A5A5A5A;
     for (uint32_t bits = 8; bits <= 28; bits += 4) {
         for (uint32_t vectors = 1; vectors <= MAX_VECTORS; vectors++) {
-            // The scan sums one magnitude per vector in each 32-bit lane, and a
+            // The scan sums one magnitude per vector in each lane, and a
             // fourth difference of `bits`-bit samples is below 2^(bits + 3)
-            if (vectors > (1U << (29 - bits))) {
+            if (vectors > (1U << (FLAC_PIE_LANE_BITS - 3 - bits))) {
                 break;
             }
             const uint32_t n = vectors * PIE_VECTOR_SAMPLES;
@@ -188,9 +191,10 @@ void test_fixed_predictor_kernels() {
 }
 
 // The scan's lanes at their limit: full-scale 25-bit samples (a side channel's)
-// alternating in sign, whose fourth differences sum to 2^32 - 256 in a lane
+// alternating in sign, whose fourth differences sum to just under 2^32 in a lane,
+// or 2^31 where that is what it holds
 void test_scan_lane_limit() {
-    constexpr uint32_t VECTORS = 16;
+    constexpr uint32_t VECTORS = 1U << (FLAC_PIE_LANE_BITS - 28);
     constexpr int32_t PEAK = (1 << 24) - 1;
     for (uint32_t i = 0; i < VECTORS * PIE_VECTOR_SAMPLES; i++) {
         g_a[i] = ((i % 2) == 0) ? PEAK : -PEAK;
@@ -208,6 +212,8 @@ void test_scan_lane_limit() {
         }
     }
 }
+
+#if (FLAC_PIE_UNPACK == 1)
 
 // Packed input for the unpacking kernels: up to 37 frames of 8 channels
 alignas(16) int16_t g_pcm[512];
@@ -262,6 +268,8 @@ void test_channel_unpack_24bit_kernel() {
         }
     }
 }
+
+#endif  // FLAC_PIE_UNPACK
 
 #if (FLAC_PIE_RICE_ENABLED == 1)
 
@@ -477,10 +485,12 @@ void time_kernels() {
     time_kernel("cascade order 2", 256, [] { micro_flac_pie_cascade(g_out, 64, prev, 2); });
     time_kernel("cascade order 4", 256, [] { micro_flac_pie_cascade(g_out, 64, prev, 4); });
     time_kernel("mid_side", 512, [] { micro_flac_pie_mid_side(g_out, g_b, 64); });
+#if (FLAC_PIE_UNPACK == 1)
     time_kernel("unpack_16bit_channel", 256, [] {
         micro_flac_pie_unpack_16bit_channel(g_out, reinterpret_cast<const uint8_t*>(g_pcm), 256, 4,
                                             0);
     });
+#endif
 #if (FLAC_PIE_RICE_ENABLED == 1)
     {
         static int32_t residuals[256];
@@ -534,7 +544,8 @@ constexpr uint32_t SIGNAL_FRAMES = 9000;
 // triangle wave of its own period and amplitude plus noise, so the
 // predictors and the stereo candidates all have something to find. `kind`
 // varies it: 1 leaves two low bits zero (wasted bits), 2 makes channel 0
-// constant, 3 is full-scale noise.
+// constant, 3 is full-scale noise, 4 alternates between the extremes, opposite
+// ways in neighboring channels, for the largest differences there are.
 void make_signal(uint8_t* pcm, uint32_t channels, uint32_t bps, uint32_t kind) {
     const uint32_t bytes = (bps + 7) / 8;
     const uint32_t pad = (bytes * 8) - bps;  // Odd depths are left-justified
@@ -561,6 +572,8 @@ void make_signal(uint8_t* pcm, uint32_t channels, uint32_t bps, uint32_t kind) {
                 v = full / 3;
             } else if (kind == 3) {
                 v = random_sample(bps);
+            } else if (kind == 4) {
+                v = (((f + ch) & 1) != 0) ? full : (-full - 1);
             }
             const uint32_t u = static_cast<uint32_t>(v) << pad;
             uint8_t* dst = pcm + ((static_cast<size_t>(f) * channels + ch) * bytes);
@@ -671,7 +684,7 @@ void test_encodes() {
     size_t stack_on[NUM_OPTIONS] = {};
     for (uint32_t channels : CHANNELS) {
         for (uint32_t bps : DEPTHS) {
-            for (uint32_t kind = 0; kind < 4; kind++) {
+            for (uint32_t kind = 0; kind < 5; kind++) {
                 make_signal(pcm, channels, bps, kind);
                 for (uint32_t block : BLOCKS) {
                     // Every option set on the plain signal, and one each, in turn, on its
@@ -703,6 +716,7 @@ void test_encodes() {
                         stack_off[option_index] =
                             (used > stack_off[option_index]) ? used : stack_off[option_index];
                         micro_flac_pie_off = false;
+                        micro_flac_pie_lane_full = false;
                         paint_stack();
                         const uint32_t hash_on =
                             encode_hash(pcm, format, options, out, out_capacity, bytes_on);
@@ -719,6 +733,12 @@ void test_encodes() {
                                 (unsigned long)channels, (unsigned long)bps, (unsigned long)block,
                                 o.name, (unsigned long)kind, bytes_off, (unsigned long)hash_off,
                                 bytes_on, (unsigned long)hash_on);
+                            g_fail++;
+                        } else if (micro_flac_pie_lane_full) {
+                            printf("FAIL: encode %luch %lu-bit block %lu %s kind %lu: a lane of "
+                                   "the scan's sums is full\n",
+                                   (unsigned long)channels, (unsigned long)bps,
+                                   (unsigned long)block, o.name, (unsigned long)kind);
                             g_fail++;
                         } else {
                             g_pass++;
@@ -778,8 +798,10 @@ extern "C" void app_main(void) {
     printf("\nKernels against their references...\n");
     test_fixed_predictor_kernels();
     test_scan_lane_limit();
+#if (FLAC_PIE_UNPACK == 1)
     test_channel_unpack_kernel();
     test_channel_unpack_24bit_kernel();
+#endif
 #if (FLAC_PIE_RICE_ENABLED == 1)
     test_rice_writer();
 #endif
@@ -803,8 +825,8 @@ extern "C" void app_main(void) {
 #else  // FLAC_PIE_ENABLED
 
 extern "C" void app_main(void) {
-    printf("The PIE kernels are not part of this build: they need an ESP32-P4 and "
-           "CONFIG_MICRO_FLAC_ENABLE_RISCV_PIE_ASM.\n");
+    printf("The PIE kernels are not part of this build: they need an ESP32-S3 or ESP32-P4 with "
+           "the PIE assembly option on.\n");
     printf("Benchmark complete.\n");
 }
 
