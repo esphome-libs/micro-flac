@@ -347,34 +347,40 @@ jobs:
   # One job per build: each compiles all of ESP-IDF for its target, so builds share nothing.
   # The target is the build name up to its first underscore. A name containing _rev1 adds
   # sdkconfig.defaults.esp32p4_rev1 (ESP32-P4 chips before revision 3.0); one containing
-  # _24bit also compiles decode_benchmark's 24-bit clip.
+  # _24bit also compiles decode_benchmark's 24-bit clip. Every build turns on
+  # MICRO_FLAC_STRICT_WARNINGS (ESP-IDF's own -Werror makes it fatal), the only place the ESP-only
+  # code paths compile under it; consumers never get it. The ESP-IDF 6.x entries catch new IDF
+  # headers that trip it.
   esp-idf:
-    name: ESP-IDF Build (${{ matrix.example }}, ${{ matrix.build }})
+    name: ESP-IDF ${{ matrix.idf }} Build (${{ matrix.example }}, ${{ matrix.build }})
     runs-on: ubuntu-26.04
     timeout-minutes: 30
-    # Keep the version in the ccache key below in step with this image.
-    container: espressif/idf:v5.5.6
+    container: espressif/idf:${{ matrix.idf }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { example: decode_benchmark, build: esp32 }
-          - { example: decode_benchmark, build: esp32s3 }
-          - { example: decode_benchmark, build: esp32s3_24bit }
-          - { example: decode_benchmark, build: esp32p4 }
-          - { example: decode_benchmark, build: esp32p4_rev1 }
-          - { example: encode_benchmark, build: esp32s3 }
-          - { example: encode_benchmark, build: esp32p4 }
-          - { example: encode_benchmark, build: esp32p4_rev1 }
-          - { example: test_lpc_asm, build: esp32 }
-          - { example: test_lpc_asm, build: esp32s3 }
+          - { idf: v5.5.6, example: decode_benchmark, build: esp32 }
+          - { idf: v5.5.6, example: decode_benchmark, build: esp32s3 }
+          - { idf: v5.5.6, example: decode_benchmark, build: esp32s3_24bit }
+          - { idf: v5.5.6, example: decode_benchmark, build: esp32p4 }
+          - { idf: v5.5.6, example: decode_benchmark, build: esp32p4_rev1 }
+          - { idf: v5.5.6, example: encode_benchmark, build: esp32s3 }
+          - { idf: v5.5.6, example: encode_benchmark, build: esp32p4 }
+          - { idf: v5.5.6, example: encode_benchmark, build: esp32p4_rev1 }
+          - { idf: v5.5.6, example: test_lpc_asm, build: esp32 }
+          - { idf: v5.5.6, example: test_lpc_asm, build: esp32s3 }
+          - { idf: v6.1.1, example: decode_benchmark, build: esp32 }
+          - { idf: v6.1.1, example: decode_benchmark, build: esp32s3 }
+          - { idf: v6.1.1, example: decode_benchmark, build: esp32p4 }
+          - { idf: v6.1.1, example: encode_benchmark, build: esp32s3 }
     env:
       # Relative to the workspace, so the cache action and the build agree on it: inside a job
       # container, github.workspace names the host's path rather than the container's.
       CCACHE_REL_DIR: .ccache
       # Keyed on the full build name: variants of one target (_24bit, _rev1) configure ESP-IDF
       # differently, so they keep their own entries.
-      CCACHE_KEY_PREFIX: ccache-idf-v5.5.6-${{ matrix.example }}-${{ matrix.build }}-
+      CCACHE_KEY_PREFIX: ccache-idf-${{ matrix.idf }}-${{ matrix.example }}-${{ matrix.build }}-
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -408,7 +414,7 @@ jobs:
           extra=()
           if [[ "$BUILD" == *_24bit* ]]; then extra+=(-DBENCHMARK_INCLUDE_24BIT=ON); fi
           if [[ "$BUILD" == *_rev1* ]]; then extra+=("-DSDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.defaults.esp32p4_rev1"); fi
-          idf.py -B "build/$BUILD" -DSDKCONFIG="build/$BUILD/sdkconfig" "${extra[@]}" set-target "${BUILD%%_*}" build
+          idf.py -B "build/$BUILD" -DSDKCONFIG="build/$BUILD/sdkconfig" -DMICRO_FLAC_STRICT_WARNINGS=ON "${extra[@]}" set-target "${BUILD%%_*}" build
           ccache --show-stats
           # ccache refreshes an entry's timestamp on every hit, so this drops what the build no
           # longer uses, keeping the saved entry from growing with each ESP-IDF or source change.

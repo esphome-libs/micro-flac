@@ -6,29 +6,38 @@ if(__flac_esp_idf_defined)
 endif()
 set(__flac_esp_idf_defined TRUE)
 
+option(MICRO_FLAC_STRICT_WARNINGS "Apply microFLAC's warning set to its own sources" OFF)
+
 function(flac_configure_esp_idf COMPONENT_LIB COMPONENT_DIR)
     # Disable assert() in production builds to avoid overhead in hot paths
     target_compile_definitions(${COMPONENT_LIB} PRIVATE NDEBUG)
 
-    # Set optimization and warning flags
-    target_compile_options(${COMPONENT_LIB} PRIVATE
-        -O2
-        -Wall
-        -Wextra
-        -Wshadow
-        -Wconversion
-        -Wsign-conversion
-        -Wdouble-promotion
-        -Wimplicit-fallthrough
-        # Any function not declared in a header must be static; keeps
-        # -Wunused-function able to see dead internal functions. Clang and GCC
-        # spell the C++ variant of this check differently.
-        $<$<CXX_COMPILER_ID:Clang,AppleClang>:-Wmissing-prototypes>
-        $<$<CXX_COMPILER_ID:GNU>:-Wmissing-declarations>
-        # C++-only (guards against ever mixing in a C source): require
-        # static_cast/reinterpret_cast over C-style casts
-        $<$<COMPILE_LANGUAGE:CXX>:-Wold-style-cast>
-    )
+    target_compile_options(${COMPONENT_LIB} PRIVATE -O2)
+
+    # Strict warnings, opt-in: ESP-IDF compiles every component with a bare
+    # -Werror, so any warning flag added here is fatal in a consumer's build
+    # against whatever IDF headers they have. CI's examples/ builds turn it on.
+    # -Wpedantic stays host-only: IDF's include directories are plain -I, and
+    # IDF 6's assert.h wrapper uses #include_next.
+    if(MICRO_FLAC_STRICT_WARNINGS)
+        target_compile_options(${COMPONENT_LIB} PRIVATE
+            -Wall
+            -Wextra
+            -Wshadow
+            -Wconversion
+            -Wsign-conversion
+            -Wdouble-promotion
+            -Wimplicit-fallthrough
+            # Any function not declared in a header must be static; keeps
+            # -Wunused-function able to see dead internal functions. Clang and GCC
+            # spell the C++ variant of this check differently.
+            $<$<CXX_COMPILER_ID:Clang,AppleClang>:-Wmissing-prototypes>
+            $<$<CXX_COMPILER_ID:GNU>:-Wmissing-declarations>
+            # C++-only (guards against ever mixing in a C source): require
+            # static_cast/reinterpret_cast over C-style casts
+            $<$<COMPILE_LANGUAGE:CXX>:-Wold-style-cast>
+        )
+    endif()
 
     # Configure memory allocation preference based on Kconfig
     if(CONFIG_MICRO_FLAC_PREFER_PSRAM)

@@ -22,7 +22,7 @@ The benchmark reuses the `decode_benchmark` example's 16-bit/48 kHz clip of publ
 
 ## Building and Running
 
-The project takes the library from this repository through `EXTRA_COMPONENT_DIRS` in `CMakeLists.txt`. ESP-IDF names a component after its directory, so the repository checkout must be named micro-flac, the default git clone name. CI builds it with ESP-IDF v5.5. From this directory, with one build directory per target:
+The project takes the library from this repository through `EXTRA_COMPONENT_DIRS` in `CMakeLists.txt`. ESP-IDF names a component after its directory, so the repository checkout must be named micro-flac, the default git clone name. CI builds it with ESP-IDF v5.5 and v6.1. From this directory, with one build directory per target:
 
 ```bash
 # ESP32-S3 or ESP32-P4
