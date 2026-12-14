@@ -30,7 +30,7 @@ cmake -DENABLE_SANITIZERS=ON -B build && cmake --build build
 
 ### ESP32 Build (ESP-IDF)
 
-The ESP32 apps in `examples/` build with `idf.py` (CI: ESP-IDF v5.5), one build directory per target with its `sdkconfig` inside. ESP-IDF names a component after its directory, so the checkout must be named `micro-flac`.
+The ESP32 apps in `examples/` build with `idf.py` (CI: ESP-IDF v5.5 and v6.1), one build directory per target with its `sdkconfig` inside. ESP-IDF names a component after its directory, so the checkout must be named `micro-flac`.
 
 ```bash
 cd examples/decode_benchmark                # or encode_benchmark, test_lpc_asm
@@ -39,6 +39,9 @@ idf.py -B build/esp32s3 -p /dev/ttyUSB0 flash monitor                           
 
 # decode_benchmark's 24-bit clip (ESP32-S3/P4 only: needs the 16 MB partition table)
 idf.py -B build/esp32s3_24bit -DSDKCONFIG=build/esp32s3_24bit/sdkconfig -DBENCHMARK_INCLUDE_24BIT=ON set-target esp32s3 build
+
+# microFLAC's warning set (as CI builds): opt-in, since ESP-IDF's bare -Werror would make it fatal for consumers
+idf.py -B build/esp32s3 -DSDKCONFIG=build/esp32s3/sdkconfig -DMICRO_FLAC_STRICT_WARNINGS=ON set-target esp32s3 build
 
 # ESP32-P4 chips before revision 3.0 (such as the early eval boards) need their own image; see the benchmark READMEs
 idf.py -B build/esp32p4_rev1 -DSDKCONFIG=build/esp32p4_rev1/sdkconfig -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.esp32p4_rev1" set-target esp32p4 build
