@@ -34,7 +34,8 @@
 //   5. A change at the first frame (a wrong STREAMINFO) is reported like any other.
 //   6. reset() drops a held frame.
 //   7. With CRC checking off, a header whose format fields are corrupt (CRC-8 mismatch)
-//      is rejected instead of changing the format.
+//      is rejected with CRC_MISMATCH instead of changing the format, whether format
+//      changes are enabled or not (the CRC-8 check comes before FRAME_MISMATCH).
 //   8. Header fields coded as "see STREAMINFO" keep meaning the STREAMINFO block's rate
 //      and depth after a change, so returning to them through code 0 is a change too.
 //   9. With format changes disabled (the default), a frame in another
@@ -155,21 +156,24 @@ void test_first_frame_correction(const RunConfig& cfg) {
     expect_frames(run, stream, {0, 1, 2}, cfg);
 }
 
-// With CRC checking off, a flipped channel bit in a header must not change the format
-void test_corrupt_header_crc_off(const RunConfig& cfg) {
+// With CRC checking off, a flipped channel bit in a header must not change the format, and
+// fails its CRC-8 before a disabled change could reject it
+void test_corrupt_header_crc_off(const RunConfig& cfg, bool format_change) {
     const std::vector<Format> formats = {MONO_16_44K, MONO_16_44K, MONO_16_44K, MONO_16_44K};
     SyntheticStream stream = build_stream(MONO_16_44K, formats);
     const size_t frame1 = stream.frame_ends[0];
     stream.bytes[frame1 + 3] ^= 0x10;  // Channel assignment 0 (mono) -> 1 (stereo)
 
-    DecodeRun run = run_decoder(stream, cfg, false);
+    DecodeRun run = run_decoder(stream, cfg, false, 0, format_change);
     EXPECT(!run.invariant_violated, "decode contract violated (chunk %zu, frames %u)",
            cfg.chunk_size, cfg.output_frames);
     EXPECT(run.change_positions.empty(),
            "a corrupt header changed the format (chunk %zu, frames %u)", cfg.chunk_size,
            cfg.output_frames);
     EXPECT(!run.errors.empty() && run.errors[0] == micro_flac::FLAC_DECODER_ERROR_CRC_MISMATCH,
-           "expected CRC_MISMATCH first (chunk %zu, frames %u)", cfg.chunk_size, cfg.output_frames);
+           "expected CRC_MISMATCH first, got %d (chunk %zu, frames %u, changes %s)",
+           run.errors.empty() ? 0 : static_cast<int>(run.errors[0]), cfg.chunk_size,
+           cfg.output_frames, format_change ? "enabled" : "disabled");
     expect_frames(run, stream, {0, 2, 3}, cfg);
 }
 
@@ -387,7 +391,8 @@ int main() {
                 test_format_changes(cfg);
                 test_corrupt_changed_frame(cfg);
                 test_first_frame_correction(cfg);
-                test_corrupt_header_crc_off(cfg);
+                test_corrupt_header_crc_off(cfg, true);
+                test_corrupt_header_crc_off(cfg, false);
                 test_streaminfo_coded_fields(cfg);
                 test_change_rejected(cfg);
                 test_first_frame_rejected(cfg);

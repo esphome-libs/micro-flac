@@ -256,6 +256,8 @@ public:
  *         // Feed more input data
  *     } else if (result == FLAC_DECODER_END_OF_STREAM) {
  *         break;
+ *     } else {
+ *         break;  // Negative values are errors
  *     }
  * }
  * @endcode
