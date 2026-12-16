@@ -94,14 +94,15 @@ enum FLACDecoderResult : int8_t {
     FLAC_DECODER_ERROR_OGG_BAD_HEADER = -15,
     FLAC_DECODER_ERROR_INPUT_INVALID = -16,
     FLAC_DECODER_ERROR_OUTPUT_TOO_SMALL = -17,
-    FLAC_DECODER_ERROR_FRAME_MISMATCH = -18,  // No longer returned: a frame whose format differs
-                                              // from the stream's reports
-                                              // FLAC_DECODER_STREAM_INFO_CHANGED
+    FLAC_DECODER_ERROR_FRAME_MISMATCH = -18,  // A frame's format differs from the stream's
+                                              // and format changes are disabled (the
+                                              // default; see set_format_change_enabled())
     FLAC_DECODER_ERROR_INTERNAL = -19,
     FLAC_DECODER_ERROR_BAD_RICE_PARTITION = -20,
     FLAC_DECODER_ERROR_INVALID_ARGUMENT = -21,  // Null input with bytes, or null output
     FLAC_DECODER_STREAM_INFO_CHANGED = -22,     // Recoverable: the sample rate, channel count, or
-                                                // bit depth changed mid-stream. See decode()
+                                                // bit depth changed mid-stream, with format
+                                                // changes enabled. See decode()
 };
 
 /// @brief FLAC metadata block types as defined in the FLAC specification
@@ -247,13 +248,16 @@ public:
  *         output_size = info.max_block_size() * info.num_channels()
  *                     * info.bytes_per_sample();
  *         output = new uint8_t[output_size];
- *         // After STREAM_INFO_CHANGED, the next calls output the new-format frame
+ *         // After STREAM_INFO_CHANGED (only with set_format_change_enabled(true)), the next
+ *         // calls output the new-format frame
  *     } else if (result == FLAC_DECODER_SUCCESS) {
  *         // Process 'samples' decoded samples in output buffer
  *     } else if (result == FLAC_DECODER_NEED_MORE_DATA) {
  *         // Feed more input data
  *     } else if (result == FLAC_DECODER_END_OF_STREAM) {
  *         break;
+ *     } else {
+ *         break;  // Negative values are errors
  *     }
  * }
  * @endcode
@@ -285,6 +289,7 @@ public:
     /// - CRC checking enable/disable (set via set_crc_check_enabled())
     /// - Per-type metadata size limits (set via set_max_metadata_size())
     /// - The sync search limit (set via set_sync_search_limit())
+    /// - Mid-stream format changes enable/disable (set via set_format_change_enabled())
     ///
     /// After this call the decoder is in the same state as a freshly constructed
     /// FLACDecoder, except that the preserved configuration above is retained.
@@ -330,10 +335,13 @@ public:
     ///         FLAC_DECODER_NEED_MORE_DATA when more input is needed
     ///         FLAC_DECODER_END_OF_STREAM when decoding is complete
     ///         FLAC_DECODER_STREAM_INFO_CHANGED when a frame's sample rate, channel count, or
-    ///         bit depth differs from the stream's (recoverable, see the note below)
+    ///         bit depth differs from the stream's and format changes are enabled
+    ///         (recoverable, see the note below); FLAC_DECODER_ERROR_FRAME_MISMATCH when they
+    ///         are disabled (the default, see set_format_change_enabled())
     ///         Negative error code on failure (call reset() before decoding a new stream)
     ///
-    /// @note Mid-stream format change: FLAC_DECODER_STREAM_INFO_CHANGED means the frame just
+    /// @note Mid-stream format change, with set_format_change_enabled(true):
+    ///       FLAC_DECODER_STREAM_INFO_CHANGED means the frame just
     ///       consumed (bytes_consumed covers it) decoded correctly in a new format, but none
     ///       of it was output (samples_decoded is 0). get_stream_info() now reports the new
     ///       format, and the whole frame is pending (get_pending_samples()). Reconfigure for
@@ -344,10 +352,10 @@ public:
     ///       adopted only after the frame passes its CRC, so a corrupt header can't change
     ///       the format. When the channel count grows, the decoder's own sample buffer grows
     ///       to max_block_size * num_channels 32-bit samples (at most 2 MB for 65535-sample
-    ///       blocks and 8 channels); if that allocation fails, each frame in the new format
-    ///       returns FLAC_DECODER_ERROR_MEMORY_ALLOCATION. A change at the first frame
-    ///       (FLAC_DECODER_HEADER_READY, then FLAC_DECODER_STREAM_INFO_CHANGED before any
-    ///       audio) means STREAMINFO's format was wrong.
+    ///       blocks and 8 channels) before the frame decodes; if that allocation fails, each
+    ///       frame in the new format returns FLAC_DECODER_ERROR_MEMORY_ALLOCATION. A change at
+    ///       the first frame (FLAC_DECODER_HEADER_READY, then FLAC_DECODER_STREAM_INFO_CHANGED
+    ///       before any audio) means STREAMINFO's format was wrong.
     ///
     /// @note Streams with no STREAMINFO: a native stream that doesn't start with "fLaC" has
     ///       no metadata, like a multicast stream picked up mid-way. The decoder decodes its
@@ -368,15 +376,21 @@ public:
     ///       HEADER_READY), the decoder resets its internal frame state so that the next
     ///       call begins parsing a new frame header from the current input position.
     ///       The caller is responsible for advancing the input pointer past corrupted
-    ///       data before retrying. Two negative codes are not errors in the stream and
-    ///       keep a frame pending instead: FLAC_DECODER_STREAM_INFO_CHANGED (reconfigure
-    ///       for the new format) and FLAC_DECODER_ERROR_OUTPUT_TOO_SMALL (enlarge the
-    ///       buffer). After them, advance by bytes_consumed as always but skip no further
-    ///       input, or the start of the next frame is lost. However, errors during container
-    ///       detection or header parsing (before HEADER_READY) are fatal. The decoder
-    ///       enters an error state and will return the same error code on every subsequent
-    ///       call until reset() is called. To decode a different stream, always call
-    ///       reset() first.
+    ///       data before retrying. An error found in a frame's header (such as
+    ///       FLAC_DECODER_ERROR_FRAME_MISMATCH or FLAC_DECODER_ERROR_BAD_BLOCK_SIZE) leaves
+    ///       bytes_consumed at the end of that header, and the resync that follows steps
+    ///       through the frame's remaining bytes 5 at a time, so it can step over the next
+    ///       frame's start and lose that frame too. An error found later in the frame (a
+    ///       CRC-16 mismatch) leaves bytes_consumed at the next frame. In Ogg FLAC,
+    ///       FLAC_DECODER_ERROR_FRAME_MISMATCH is fatal, as below. Two negative codes are not
+    ///       errors in the stream and keep a frame pending instead:
+    ///       FLAC_DECODER_STREAM_INFO_CHANGED (reconfigure for the new format) and
+    ///       FLAC_DECODER_ERROR_OUTPUT_TOO_SMALL (enlarge the buffer). After them, advance by
+    ///       bytes_consumed as always but skip no further input, or the start of the next frame is
+    ///       lost. However, errors during container detection or header parsing (before
+    ///       HEADER_READY) are fatal. The decoder enters an error state and will return the same
+    ///       error code on every subsequent call until reset() is called. To decode a different
+    ///       stream, always call reset() first.
     MICRO_FLAC_NODISCARD
     FLACDecoderResult decode(const uint8_t* input, size_t input_len, uint8_t* output,
                              size_t output_size_bytes, size_t& bytes_consumed,
@@ -506,6 +520,42 @@ public:
     // cppcheck-suppress unusedFunction
     bool is_crc_check_enabled() const {
         return this->enable_crc_check_;
+    }
+
+    /// @brief Enable or disable decoding mid-stream format changes
+    ///
+    /// Disabled (the default), a frame whose sample rate, channel count, or bit depth differs
+    /// from the stream's returns FLAC_DECODER_ERROR_FRAME_MISMATCH as soon as its header is
+    /// read, before the decoder sizes its sample buffer for the frame. In a native stream the
+    /// error is a frame error (see decode()): bytes_consumed ends at the frame's header, so its
+    /// subframes are still ahead in the input, and the resync that follows can lose the next
+    /// frame as well; a caller that can't use another format usually ends the stream here. In
+    /// Ogg FLAC it is fatal, since the rest of the frame's packet can't be skipped. A STREAMINFO
+    /// whose format is wrong rejects every frame. With CRC checking off, a header whose format
+    /// fields fail its CRC-8 returns FLAC_DECODER_ERROR_CRC_MISMATCH instead.
+    ///
+    /// Enabled, such a frame decodes and returns FLAC_DECODER_STREAM_INFO_CHANGED (see
+    /// decode()). Enable it only where the caller handles that result and can afford the new
+    /// format: a frame with more channels than the stream's grows the decoder's sample buffer
+    /// to its channel count times max_block_size() (up to 2 MB) before the change is reported.
+    ///
+    /// Either way, the first frame of a stream with no STREAMINFO sets the stream's format.
+    ///
+    /// A change applies from the next frame header the decoder completes; it is kept across
+    /// reset().
+    ///
+    /// @param enabled true to decode format changes, false to reject them (default)
+    void set_format_change_enabled(bool enabled) {
+        this->enable_format_change_ = enabled;
+    }
+
+    /// @brief Get whether mid-stream format changes are decoded (see set_format_change_enabled())
+    /// @return true if format changes are decoded, false if they are rejected
+    // Public API accessor mirroring set_format_change_enabled(); the library itself never reads
+    // the flag back, but consumers and tests do.
+    // cppcheck-suppress unusedFunction
+    bool is_format_change_enabled() const {
+        return this->enable_format_change_;
     }
 
     /// @brief Set how many bytes may precede the first frame of a stream with no STREAMINFO
@@ -856,9 +906,10 @@ private:
     uint8_t bit_buffer_length_{0};  // Number of valid bits in bit_buffer_
 
     // Decoder flags
-    bool out_of_data_{false};      // Flag indicating end of input data reached
-    bool enable_crc_check_{true};  // Flag to enable/disable CRC validation
-    bool headerless_{false};       // The stream has no "fLaC" marker and no STREAMINFO
+    bool out_of_data_{false};           // Flag indicating end of input data reached
+    bool enable_crc_check_{true};       // Flag to enable/disable CRC validation
+    bool enable_format_change_{false};  // Decode mid-stream format changes (else reject them)
+    bool headerless_{false};            // The stream has no "fLaC" marker and no STREAMINFO
 
     // First-frame search for a stream with no STREAMINFO (see find_first_frame())
     size_t sync_search_limit_{0};     // User configuration: bytes that may precede the first frame

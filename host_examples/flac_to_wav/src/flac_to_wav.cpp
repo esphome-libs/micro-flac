@@ -413,6 +413,7 @@ int main(int argc, char* argv[]) {  // NOLINT(bugprone-exception-escape)
     FLACDecoder decoder;
     decoder.set_crc_check_enabled(true);
     decoder.set_sync_search_limit(args.sync_search_limit);
+    decoder.set_format_change_enabled(true);  // Handled below (STREAM_INFO_CHANGED)
 
     // State for WAV output. A mid-stream format change (with --split-on-format-change)
     // closes the current WAV file and opens the next segment's.

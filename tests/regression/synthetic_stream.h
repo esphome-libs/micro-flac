@@ -57,7 +57,7 @@ constexpr uint64_t STREAMINFO_TOTAL_SAMPLES = 1000;
 
 struct Format {
     uint32_t sample_rate;
-    uint32_t channels;         // 1 or 2 (independent)
+    uint32_t channels;         // 1-8 (independent)
     uint32_t bits_per_sample;  // 8, 16, or 24: whole bytes, so frames need no padding
 
     bool operator==(const Format& other) const {
@@ -232,6 +232,71 @@ inline SyntheticStream build_headerless(const std::vector<Format>& frames,
     return stream;
 }
 
+#ifndef MICRO_FLAC_DISABLE_OGG
+// Ogg page CRC-32: polynomial 0x04C11DB7, no reflection, zero init, computed with the
+// CRC field zeroed
+inline uint32_t ogg_crc(const std::vector<uint8_t>& data) {
+    uint32_t crc = 0;
+    for (uint8_t byte : data) {
+        crc ^= static_cast<uint32_t>(byte) << 24;
+        for (int bit = 0; bit < 8; ++bit) {
+            crc = (crc & 0x80000000U) ? (crc << 1) ^ 0x04C11DB7U : crc << 1;
+        }
+    }
+    return crc;
+}
+
+// One packet (under 255 bytes: one lacing value) per page, granule position 0
+inline void append_ogg_page(std::vector<uint8_t>& out, const std::vector<uint8_t>& packet,
+                            uint32_t sequence, bool first) {
+    if (packet.size() >= 255) {
+        std::printf("FAIL: a %zu-byte Ogg packet needs more than one lacing value\n",
+                    packet.size());
+        ++g_failures;
+        return;
+    }
+    std::vector<uint8_t> page = {'O', 'g', 'g', 'S', 0x00, static_cast<uint8_t>(first ? 0x02 : 0)};
+    page.insert(page.end(), 8, 0x00);                 // granule position
+    for (uint32_t field : {0x1234U, sequence, 0U}) {  // serial, sequence, CRC placeholder
+        for (int i = 0; i < 4; ++i) {
+            page.push_back(static_cast<uint8_t>(field >> (8 * i)));
+        }
+    }
+    page.push_back(1);  // one segment
+    page.push_back(static_cast<uint8_t>(packet.size()));
+    page.insert(page.end(), packet.begin(), packet.end());
+
+    const uint32_t crc = ogg_crc(page);
+    for (int i = 0; i < 4; ++i) {
+        page[22 + i] = static_cast<uint8_t>(crc >> (8 * i));
+    }
+    out.insert(out.end(), page.begin(), page.end());
+}
+
+// A build_stream() stream in Ogg FLAC: the mapping's first packet carries "fLaC" and the
+// STREAMINFO block, then each frame takes a packet and page of its own. Each frame ends at
+// its page's end; frame_payload is cleared, since no frame header error is expected in it.
+inline SyntheticStream to_ogg(const SyntheticStream& native) {
+    constexpr size_t STREAMINFO_END = 4 + 4 + 34;  // "fLaC", block header, STREAMINFO
+    std::vector<uint8_t> first = {0x7F, 'F', 'L', 'A', 'C', 0x01, 0x00, 0x00, 0x00};
+    first.insert(first.end(), native.bytes.begin(), native.bytes.begin() + STREAMINFO_END);
+
+    SyntheticStream ogg = native;
+    ogg.bytes.clear();
+    ogg.frame_payload.clear();
+    append_ogg_page(ogg.bytes, first, 0, true);
+    size_t start = STREAMINFO_END;
+    for (size_t i = 0; i < native.frame_ends.size(); ++i) {
+        const std::vector<uint8_t> frame(native.bytes.begin() + start,
+                                         native.bytes.begin() + native.frame_ends[i]);
+        append_ogg_page(ogg.bytes, frame, static_cast<uint32_t>(i + 1), false);
+        start = native.frame_ends[i];
+        ogg.frame_ends[i] = ogg.bytes.size();
+    }
+    return ogg;
+}
+#endif  // MICRO_FLAC_DISABLE_OGG
+
 inline bool md5_is(const FLACStreamInfo& info, uint8_t byte) {
     for (size_t i = 0; i < 16; ++i) {
         if (info.md5_signature()[i] != byte) {
@@ -262,6 +327,7 @@ struct RunConfig {
 struct DecodeRun {
     std::vector<DecodedFrame> frames;
     std::vector<FLACDecoderResult> errors;
+    std::vector<size_t> error_positions;         // Stream position after each error
     std::vector<size_t> header_ready_positions;  // Stream position after each HEADER_READY
     FLACStreamInfo header_ready_info{};          // get_stream_info() at the last HEADER_READY
     std::vector<size_t> change_positions;        // Stream position after each STREAM_INFO_CHANGED
@@ -436,16 +502,21 @@ inline DecodeRun run_decoder(FLACDecoder& decoder, const SyntheticStream& stream
             break;
         } else if (result < 0) {
             run.errors.push_back(result);
+            run.error_positions.push_back(pos);
         }
     }
     return run;
 }
 
+// Format changes are enabled unless `format_change` is false (the library's default): most
+// rows exercise them
 inline DecodeRun run_decoder(const SyntheticStream& stream, const RunConfig& cfg,
-                             bool crc_check = true, size_t sync_search_limit = 0) {
+                             bool crc_check = true, size_t sync_search_limit = 0,
+                             bool format_change = true) {
     FLACDecoder decoder;
     decoder.set_crc_check_enabled(crc_check);
     decoder.set_sync_search_limit(sync_search_limit);
+    decoder.set_format_change_enabled(format_change);
     return run_decoder(decoder, stream, cfg);
 }
 

@@ -306,7 +306,8 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     //   bit 2      store metadata blocks; also reads one size-limit byte per
     //              configurable block type from the tail (see ctrl_to_meta_size).
     //              Clear skips metadata and reads no per-type bytes
-    //   bit 3      replay the whole stream a second time across a reset()
+    //   bit 3      replay the whole stream a second time across a reset(), with
+    //              format changes enabled (decoded, returning STREAM_INFO_CHANGED)
     //   bits 4-5   native output-buffer base alignment offset (0..3 bytes)
     //   bits 6-7   sync search limit for a stream with no "fLaC" marker: 0, 64 bytes,
     //              4 KiB, or unlimited (the search then ends with the input)
@@ -366,8 +367,11 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     if (replay) {
         // Replay the same payload across a reset() to drive the re-stream path. CRC
         // and metadata configuration are preserved across reset(); the block buffer
-        // and any Ogg demuxer are freed and re-allocated.
+        // and any Ogg demuxer are freed and re-allocated. Decoding format changes
+        // (off by default, rejected with FRAME_MISMATCH) drives that path on the same
+        // inputs.
         decoder.reset();
+        decoder.set_format_change_enabled(true);
         run_decode_pass(decoder, payload, ctrl, output_32bit, out_align, out8, out32);
     }
 

@@ -42,7 +42,8 @@
 //      doesn't raise it, nor (with CRC checking off) one whose header fails its CRC-8, and a
 //      65536-sample block (more than the field holds) is rejected.
 //   8. Stray sync bytes just before the first frame can cost that frame, never more.
-//   9. A format change after the first frame is reported as in any stream.
+//   9. With format changes enabled, a change after the first frame is reported as in any
+//      stream.
 //  10. reset() keeps the sync search limit and clears the stream's state.
 //  11. With a limit, a "fLaC" stream behind other data (an ID3v2 tag) decodes from its first
 //      frame like a stream with no STREAMINFO; without one it is rejected.
@@ -549,7 +550,8 @@ void test_32bit_side_channel(const RunConfig& cfg) {
     }
 }
 
-// A format change in a stream with no STREAMINFO is reported as in any other
+// With format changes enabled, a change in a stream with no STREAMINFO is reported as in any
+// other
 void test_format_change(const RunConfig& cfg) {
     SyntheticStream stream =
         build_headerless({MONO_16_44K, MONO_16_44K, STEREO_24_44K, STEREO_24_44K}, junk(10));

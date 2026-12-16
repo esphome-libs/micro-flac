@@ -207,8 +207,9 @@ void FLACDecoder::reset() {
     this->rice_ = RiceState{};
     this->header_parse_ = HeaderParseState{};
 
-    // NOTE: enable_crc_check_, max_metadata_sizes_ and sync_search_limit_ are intentionally
-    // NOT reset here; they represent user configuration that should persist across resets.
+    // NOTE: enable_crc_check_, enable_format_change_, max_metadata_sizes_ and
+    // sync_search_limit_ are intentionally NOT reset here; they represent user configuration
+    // that should persist across resets.
 }
 
 // ============================================================================
@@ -739,6 +740,11 @@ FLACDecoderResult FLACDecoder::decode_ogg(const uint8_t* input, size_t input_len
         if (this->decode_phase_ == DecodePhase::ERROR) {
             return result;
         }
+        // A rejected format change stops at the frame's header, mid-packet, and the rest of the
+        // packet can't be skipped: latch it under its own code rather than as a demux error
+        if (result == FLAC_DECODER_ERROR_FRAME_MISMATCH) {
+            return this->set_fatal_error(result);
+        }
 
         // The demuxer assumes all offered data is consumed (it auto-advances).
         // Each Ogg FLAC packet contains exactly one FLAC frame, so decode_native
@@ -1219,6 +1225,16 @@ FLAC_HOT FLACDecoderResult FLACDecoder::decode_frame_header_phase(const uint8_t*
             this->reset_frame_state();
             return FLAC_DECODER_ERROR_CRC_MISMATCH;
         }
+    }
+
+    // With format changes disabled (the default), reject the frame before sizing a buffer for
+    // it. The first
+    // frame of a stream with no STREAMINFO (the HEADER phase's search) sets the format.
+    if (FLAC_UNLIKELY(this->frame_.format_changed) && !this->enable_format_change_ &&
+        this->decode_phase_ == DecodePhase::AUDIO) {
+        this->buffer_index_ = buf_offset;  // this call's consumed count
+        this->reset_frame_state();
+        return FLAC_DECODER_ERROR_FRAME_MISMATCH;
     }
 
     // Size block_samples_ for this frame's channels, which exceed the stream's after a change,
