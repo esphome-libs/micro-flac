@@ -19,7 +19,8 @@ seed stays intact.
 - One config byte: bit 0 enables CRC validation; bit 1 selects the 32-bit
   `int32_t*` output overload (left-justified) over the native byte-packed
   `uint8_t*` overload; bit 2 stores metadata blocks (else they are skipped); bit 3
-  replays the whole stream a second time across a `reset()`; bits 4-5 set the
+  replays the whole stream a second time across a `reset()`, with mid-stream format
+  changes enabled (the first pass rejects them, the default); bits 4-5 set the
   native output buffer's base alignment offset (0..3 bytes); bits 6-7 set the sync
   search limit for a stream with no `fLaC` marker (0, 64 bytes, 4 KiB, or unlimited).
 - When bit 2 is set, seven more tail bytes follow, one per configurable block type
@@ -36,12 +37,13 @@ seed stays intact.
   abort decoding, letting the decoder reach deeper into the prediction/residual
   paths. The `cfg_crc_on.*` seed and bit 0 cover the validation path itself.
 
-The replay bit covers the re-stream path a looping caller hits: `reset()` frees
-and re-allocates the decoded-block buffer (and any Ogg demuxer), then a second
-`HEADER_READY` fires. The decoded output matches the first pass, so it adds little
-line coverage; the point is the free/realloc/decode ordering under ASan, which a
-single pass never reaches. Gating it on a bit keeps non-replay inputs at full
-throughput.
+The replay bit covers the re-stream path a looping caller hits: `reset()` keeps
+the decoder's sample buffers and frees any Ogg demuxer, then a second `HEADER_READY`
+fires on buffers sized by the first stream. The replay also enables format changes,
+so a stream that changes format is rejected (`FRAME_MISMATCH`) in the first pass and
+decoded (`STREAM_INFO_CHANGED`, buffer growth) in the second; the
+`cfg_format_change*` seeds start there. Gating it on a bit keeps non-replay inputs
+at full throughput.
 
 On every decode the harness asserts a set of **Tier 1 structural invariants**
 (single-decode, no reference needed): `bytes_consumed` never exceeds the input

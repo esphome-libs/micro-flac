@@ -37,7 +37,7 @@ Add via the ESP Component Registry by listing it in your project's `idf_componen
 
 ```yaml
 dependencies:
-  esphome/micro-flac: "^0.3.0"
+  esphome/micro-flac: "^0.5.0"
 ```
 
 Then configure via `idf.py menuconfig` (Component config → microFLAC), and include and use it:
@@ -52,6 +52,9 @@ FLACDecoder decoder;
 // Optional: configure metadata limits before first decode() call
 decoder.set_max_metadata_size(FLAC_METADATA_TYPE_PICTURE, 50 * 1024);  // 50KB album art
 decoder.set_max_metadata_size(FLAC_METADATA_TYPE_VORBIS_COMMENT, 4096);
+// Optional: decode mid-stream format changes (STREAM_INFO_CHANGED below) instead of
+// rejecting them; see Mid-Stream Format Changes
+decoder.set_format_change_enabled(true);
 
 // Decode in a loop (works with both .flac and .oga files automatically)
 uint8_t* output = nullptr;
@@ -151,7 +154,7 @@ Add to `platformio.ini`:
 platform = espressif32
 framework = espidf
 lib_deps =
-    esphome/micro-flac@^0.3.0
+    esphome/micro-flac@^0.5.0
 
 # Configure memory preference
 build_flags =
@@ -184,6 +187,7 @@ cmake -B build && cmake --build build
 | `get_pending_samples()` | Get the decoded interleaved samples not yet output (nonzero only with a buffer smaller than a frame) |
 | `reset()` | Reset decoder state for decoding a new stream (preserves configuration) |
 | `set_crc_check_enabled(bool)` | Enable/disable CRC validation |
+| `set_format_change_enabled(bool)` | Decode mid-stream format changes (`FLAC_DECODER_STREAM_INFO_CHANGED`), or reject them with `FLAC_DECODER_ERROR_FRAME_MISMATCH` before allocating for them (default). See [Mid-Stream Format Changes](#mid-stream-format-changes) |
 | `set_sync_search_limit(bytes)` | Bytes that may precede the first frame of a stream with no `fLaC` header (default 0: it must start with a frame; call before first `decode()`). See [Streams With No STREAMINFO](#streams-with-no-streaminfo) |
 | `set_max_metadata_size(type, size)` | Set max stored size for a metadata type (call before first `decode()`) |
 | `get_metadata_block(type)` | Get a specific metadata block by type (album art, tags, etc.) |
@@ -208,6 +212,14 @@ Available after `decode()` returns `FLAC_DECODER_HEADER_READY` via `decoder.get_
 
 After `FLAC_DECODER_STREAM_INFO_CHANGED`, `sample_rate()`, `num_channels()` and `bits_per_sample()` report the new format. `total_samples_per_channel()` and `md5_signature()` keep the file's values: both describe the whole stream (RFC 9639 Section 8.2), and the MD5 covers every frame's samples at that frame's own channel count and bit depth, so a caller can verify it by hashing straight through the changes. A change reported for the very first frame, before any audio, means STREAMINFO stated the wrong format.
 
+#### Mid-Stream Format Changes
+
+By default, a frame whose sample rate, channel count, or bit depth differs from the stream's returns `FLAC_DECODER_ERROR_FRAME_MISMATCH` as soon as its header is read, before anything is allocated for it. In a native stream it is a frame error: `bytes_consumed` ends at the frame's header, and the resync after a header error steps through the frame 5 bytes at a time, so it can lose the next frame too (see the error recovery note on `decode()` in `flac_decoder.h`). A caller that can't take another format usually ends the stream there. In Ogg FLAC it is fatal, since the rest of the frame's packet can't be skipped. A STREAMINFO with the wrong format rejects every frame. With CRC checking off, a header whose format fields fail its CRC-8 returns `FLAC_DECODER_ERROR_CRC_MISMATCH` instead. A stream with no STREAMINFO still takes its first frame's format.
+
+`set_format_change_enabled(true)` decodes such a frame instead and returns `FLAC_DECODER_STREAM_INFO_CHANGED`, as described above. Enable it only in a caller that reconfigures for the new format and can afford it: a frame with more channels than the stream's grows the decoder's sample buffer to its channel count times `max_block_size()` before the change is reported, up to 2 MB for 8 channels and 65535-sample blocks, and `reset()` keeps that buffer. The setting is kept across `reset()`.
+
+> **Upgrading from 0.4.x:** 0.4.x decoded format changes by default. Since 0.5.0 they are rejected unless enabled, as before 0.4.0. A caller that handles `FLAC_DECODER_STREAM_INFO_CHANGED` calls `set_format_change_enabled(true)`.
+
 #### Streams With No STREAMINFO
 
 A native stream that doesn't start with `fLaC` has no metadata, like a multicast stream picked up mid-way. The decoder decodes its first frame and returns `FLAC_DECODER_HEADER_READY` once that frame passes its CRC-16, which is checked even with CRC checking off. Data that only starts like a frame header, such as an AAC ADTS frame (`FF F9`), fails that check; a false match passes both CRCs about once in 16 million candidates. The frame is then pending output, as after `FLAC_DECODER_STREAM_INFO_CHANGED`: allocate the output buffer and keep calling `decode()`. `get_stream_info()` reports the first frame's format, and its block size as `min_block_size()` and `max_block_size()`; `total_samples_per_channel()` and `md5_signature()` are 0 (unknown). `max_block_size()` grows when a longer frame decodes (up to 65535; with CRC checking off, its header must still pass its CRC-8), which an output buffer sized at `HEADER_READY` takes across several calls. Input that ends before `HEADER_READY`, with `FLAC_DECODER_NEED_MORE_DATA`, held no stream.
@@ -218,7 +230,7 @@ With a nonzero limit, a `fLaC` stream behind other data (such as an ID3v2 tag) i
 
 ### Decoder Result Codes
 
-`decode()` returns `FLACDecoderResult`: non-negative values indicate success/informational states, negative values indicate errors, with one recoverable exception, `FLAC_DECODER_STREAM_INFO_CHANGED`, to handle before a generic `result < 0` check. See `flac_decoder.h` for the full enum.
+`decode()` returns `FLACDecoderResult`: non-negative values indicate success/informational states, negative values indicate errors, with one recoverable exception, `FLAC_DECODER_STREAM_INFO_CHANGED` (returned only with `set_format_change_enabled(true)`), to handle before a generic `result < 0` check. See `flac_decoder.h` for the full enum.
 
 | Code | Value | Description |
 | ---- | ----- | ----------- |
@@ -226,8 +238,9 @@ With a nonzero limit, a `fLaC` stream behind other data (such as an ID3v2 tag) i
 | `FLAC_DECODER_HEADER_READY` | 1 | Header parsed, stream info available (allocate output buffer now) |
 | `FLAC_DECODER_END_OF_STREAM` | 2 | No more frames to decode |
 | `FLAC_DECODER_NEED_MORE_DATA` | 3 | Not enough input data; feed more and call `decode()` again |
+| `FLAC_DECODER_ERROR_FRAME_MISMATCH` | -18 | A frame's sample rate, channel count, or bit depth differs from the stream's, with format changes disabled (the default). Rejected at the frame's header; fatal in Ogg FLAC |
 | `FLAC_DECODER_ERROR_INVALID_ARGUMENT` | -21 | `input` is null with a nonzero `input_len`, or `output` is null after `HEADER_READY`. Fix the argument and retry; the decoder's state is unchanged. A null `input` with `input_len` 0 is valid: it supplies no new bytes |
-| `FLAC_DECODER_STREAM_INFO_CHANGED` | -22 | Recoverable: a frame's sample rate, channel count, or bit depth differs from the stream's. The frame is consumed and decoded but none of it is output yet, and `get_stream_info()` reports the new format. Reconfigure and keep calling `decode()` (even with no input left): the frame comes out like any pending output (`get_pending_samples()`), consuming no input. Negative so a caller that doesn't handle it stops rather than reading the new format as the old |
+| `FLAC_DECODER_STREAM_INFO_CHANGED` | -22 | Recoverable, with `set_format_change_enabled(true)`: a frame's sample rate, channel count, or bit depth differs from the stream's. The frame is consumed and decoded but none of it is output yet, and `get_stream_info()` reports the new format. Reconfigure and keep calling `decode()` (even with no input left): the frame comes out like any pending output (`get_pending_samples()`), consuming no input. Negative so a caller that doesn't handle it stops rather than reading the new format as the old |
 
 ### Encoder Methods
 
@@ -283,6 +296,7 @@ Configure via ESP-IDF menuconfig (`Component config → microFLAC`) or compile f
 | ------ | ------- | ---------------------- | ----- |
 | Memory preference | Prefer PSRAM | `CONFIG_MICRO_FLAC_PREFER_PSRAM` / `-DMICRO_FLAC_MEMORY_PREFER_PSRAM` | Also: prefer internal, PSRAM-only, internal-only |
 | CRC checking | Enabled | Runtime: `set_crc_check_enabled(bool)` | CRC-8 (header) and CRC-16 (data) |
+| Format changes | Disabled | Runtime: `set_format_change_enabled(bool)` | Disabled, a frame in another format returns `FLAC_DECODER_ERROR_FRAME_MISMATCH`; enabled, `FLAC_DECODER_STREAM_INFO_CHANGED` |
 | Sync search limit | 0 | Runtime: `set_sync_search_limit(size_t)` | Bytes skipped before the first frame of a stream with no `fLaC` header |
 | Xtensa assembly | Enabled (ESP32/S3) | `CONFIG_MICRO_FLAC_ENABLE_XTENSA_ASM` | MULL/MULSH and hardware loops for LPC |
 | Ogg FLAC support | Enabled | `CONFIG_MICRO_FLAC_ENABLE_OGG` / `-DMICRO_FLAC_DISABLE_OGG` | Disabling saves ~3-5 KB flash |

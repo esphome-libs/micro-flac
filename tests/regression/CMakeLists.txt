@@ -25,6 +25,8 @@ add_test(NAME error_recovery COMMAND test_error_recovery)
 add_executable(test_format_change test_format_change.cpp)
 target_link_libraries(test_format_change PRIVATE micro_flac)
 target_include_directories(test_format_change PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../src)
+# Reads the decoder's sample buffer capacity to pin that a rejected change allocates nothing
+target_compile_options(test_format_change PRIVATE -fno-access-control)
 add_test(NAME format_change COMMAND test_format_change)
 
 add_executable(test_lpc_overflow test_lpc_overflow.cpp)

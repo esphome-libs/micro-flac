@@ -37,11 +37,20 @@
 //      is rejected instead of changing the format.
 //   8. Header fields coded as "see STREAMINFO" keep meaning the STREAMINFO block's rate
 //      and depth after a change, so returning to them through code 0 is a change too.
+//   9. With format changes disabled (the default), a frame in another
+//      format returns FRAME_MISMATCH with bytes_consumed ending at its header, before its
+//      subframes are read; a STREAMINFO with the wrong format rejects the first frame; a
+//      stream with no STREAMINFO still takes its first frame's format; Ogg FLAC latches the
+//      error; and a stream with no change decodes as with changes enabled. The setting is
+//      kept across reset().
+//  10. A rejected change leaves the decoder's sample buffer at the stream's size (the test
+//      is built with -fno-access-control to read it).
 //
 // Exits 0 on success; prints each failure and exits 1 otherwise.
 
 #include "synthetic_stream.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <vector>
@@ -193,12 +202,159 @@ void test_streaminfo_coded_fields(const RunConfig& cfg) {
     }
 }
 
+// The first error a run with format changes disabled reports: FRAME_MISMATCH, with the
+// stream position at the end of frame `frame`'s header, so none of its subframes was read
+void expect_rejected_at(const DecodeRun& run, const SyntheticStream& stream, size_t frame,
+                        const RunConfig& cfg) {
+    EXPECT(!run.invariant_violated, "decode contract violated (chunk %zu, frames %u)",
+           cfg.chunk_size, cfg.output_frames);
+    EXPECT(run.change_positions.empty(), "a rejected change was reported (chunk %zu, frames %u)",
+           cfg.chunk_size, cfg.output_frames);
+    EXPECT(!run.errors.empty() && run.errors[0] == micro_flac::FLAC_DECODER_ERROR_FRAME_MISMATCH,
+           "expected FRAME_MISMATCH first, got %d (chunk %zu, frames %u)",
+           run.errors.empty() ? 0 : static_cast<int>(run.errors[0]), cfg.chunk_size,
+           cfg.output_frames);
+    // frame_payload is one byte past the subframe header, which follows the frame header
+    const size_t header_end = stream.frame_payload[frame] - 1;
+    EXPECT(!run.error_positions.empty() && run.error_positions[0] == header_end,
+           "FRAME_MISMATCH at %zu, frame %zu's header ends at %zu (chunk %zu, frames %u)",
+           run.error_positions.empty() ? 0 : run.error_positions[0], frame, header_end,
+           cfg.chunk_size, cfg.output_frames);
+}
+
+// Format changes disabled: a mono stream's stereo frame is rejected at its header, and the
+// frames before it decode in the stream's format
+void test_change_rejected(const RunConfig& cfg) {
+    SyntheticStream stream = build_stream(MONO_16_44K, {MONO_16_44K, MONO_16_44K, STEREO_16_44K});
+    DecodeRun run = run_decoder(stream, cfg, true, 0, false);
+    expect_rejected_at(run, stream, 2, cfg);
+    expect_frames(run, stream, {0, 1}, cfg);
+
+    // Rate and depth changes too, with CRC checking off
+    for (const Format& other : {MONO_8_48K, Format{44100, 1, 24}, Format{32000, 1, 16}}) {
+        SyntheticStream changed = build_stream(MONO_16_44K, {MONO_16_44K, other});
+        DecodeRun changed_run = run_decoder(changed, cfg, false, 0, false);
+        expect_rejected_at(changed_run, changed, 1, cfg);
+        expect_frames(changed_run, changed, {0}, cfg);
+    }
+}
+
+// Format changes disabled: a STREAMINFO whose format is wrong rejects the first frame
+void test_first_frame_rejected(const RunConfig& cfg) {
+    SyntheticStream stream = build_stream(STEREO_24_44K, {MONO_16_44K, MONO_16_44K});
+    DecodeRun run = run_decoder(stream, cfg, true, 0, false);
+    EXPECT(run.header_ready_positions.size() == 1, "expected HEADER_READY (chunk %zu, frames %u)",
+           cfg.chunk_size, cfg.output_frames);
+    expect_rejected_at(run, stream, 0, cfg);
+    expect_frames(run, stream, {}, cfg);
+}
+
+// Format changes disabled: a stream with no STREAMINFO takes its first frame's format, and
+// rejects a later frame in another
+void test_headerless_change_rejected(const RunConfig& cfg) {
+    SyntheticStream stream = build_headerless({STEREO_16_44K, STEREO_16_44K, MONO_16_44K});
+    DecodeRun run = run_decoder(stream, cfg, true, 0, false);
+    EXPECT(run.header_ready_positions.size() == 1 &&
+               run.header_ready_positions[0] == stream.frame_ends[0],
+           "expected HEADER_READY at the first frame's end (chunk %zu, frames %u)", cfg.chunk_size,
+           cfg.output_frames);
+    expect_rejected_at(run, stream, 2, cfg);
+    expect_frames(run, stream, {0, 1}, cfg);
+}
+
+// Format changes disabled: a stream that never changes decodes as with them enabled
+void test_unchanged_stream_with_changes_disabled(const RunConfig& cfg) {
+    SyntheticStream stream = build_stream(STEREO_16_44K, {STEREO_16_44K, STEREO_16_44K});
+    DecodeRun run = run_decoder(stream, cfg, true, 0, false);
+    EXPECT(!run.invariant_violated, "decode contract violated (chunk %zu, frames %u)",
+           cfg.chunk_size, cfg.output_frames);
+    EXPECT(run.errors.empty() && run.change_positions.empty(),
+           "%zu errors, %zu changes (chunk %zu, frames %u)", run.errors.size(),
+           run.change_positions.size(), cfg.chunk_size, cfg.output_frames);
+    expect_frames(run, stream, all_frames(stream), cfg);
+}
+
+#ifndef MICRO_FLAC_DISABLE_OGG
+// In Ogg FLAC a change is reported as in a native stream, and with changes disabled it is
+// rejected under its own code and latched: the rest of its packet can't be skipped
+void test_ogg_change(const RunConfig& cfg) {
+    const SyntheticStream ogg =
+        to_ogg(build_stream(MONO_16_44K, {MONO_16_44K, STEREO_16_44K, STEREO_16_44K}));
+
+    DecodeRun enabled = run_decoder(ogg, cfg);
+    EXPECT(!enabled.invariant_violated && enabled.errors.empty(),
+           "Ogg decode failed: %zu errors (chunk %zu, frames %u)", enabled.errors.size(),
+           cfg.chunk_size, cfg.output_frames);
+    EXPECT(enabled.change_positions.size() == 1 && enabled.change_formats[0] == STEREO_16_44K,
+           "expected one change in Ogg (chunk %zu, frames %u)", cfg.chunk_size, cfg.output_frames);
+    expect_frames(enabled, ogg, all_frames(ogg), cfg);
+
+    DecodeRun disabled = run_decoder(ogg, cfg, true, 0, false);
+    EXPECT(!disabled.invariant_violated && disabled.change_positions.empty(),
+           "a rejected Ogg change was reported (chunk %zu, frames %u)", cfg.chunk_size,
+           cfg.output_frames);
+    EXPECT(disabled.errors.size() >= 2 &&
+               std::all_of(disabled.errors.begin(), disabled.errors.end(),
+                           [](FLACDecoderResult r) {
+                               return r == micro_flac::FLAC_DECODER_ERROR_FRAME_MISMATCH;
+                           }),
+           "expected FRAME_MISMATCH, latched (chunk %zu, frames %u)", cfg.chunk_size,
+           cfg.output_frames);
+    expect_frames(disabled, ogg, {0}, cfg);
+}
+#endif
+
+// A rejected 8-channel frame in a mono stream allocates nothing: the sample buffer keeps the
+// stream's one channel of BLOCK_SIZE samples. Enabled, the same frame grows it to 8 channels.
+void test_rejected_change_allocates_nothing() {
+    const Format octo{44100, 8, 16};
+    SyntheticStream stream = build_stream(MONO_16_44K, {MONO_16_44K, octo});
+    for (size_t chunk_size : {SIZE_MAX, size_t{1}}) {
+        const RunConfig cfg{chunk_size, 0, false};
+        FLACDecoder rejecting;
+        DecodeRun run = run_decoder(rejecting, stream, cfg);
+        expect_rejected_at(run, stream, 1, cfg);
+        EXPECT(rejecting.block_samples_capacity_ == BLOCK_SIZE,
+               "a rejected frame grew the sample buffer to %zu samples (chunk %zu)",
+               rejecting.block_samples_capacity_, chunk_size);
+
+        FLACDecoder decoding;
+        decoding.set_format_change_enabled(true);
+        DecodeRun decoded = run_decoder(decoding, stream, cfg);
+        expect_frames(decoded, stream, all_frames(stream), cfg);
+        EXPECT(decoding.block_samples_capacity_ == BLOCK_SIZE * octo.channels,
+               "a decoded 8-channel frame left the sample buffer at %zu samples (chunk %zu)",
+               decoding.block_samples_capacity_, chunk_size);
+    }
+}
+
+// The setting defaults to disabled, rejecting a change, and is kept across reset()
+void test_format_change_setting() {
+    SyntheticStream stream = build_stream(MONO_16_44K, {MONO_16_44K, STEREO_16_44K});
+    const RunConfig cfg{SIZE_MAX, 0, false};
+
+    FLACDecoder decoder;
+    EXPECT(!decoder.is_format_change_enabled(), "format changes enabled by default");
+    DecodeRun run = run_decoder(decoder, stream, cfg);
+    expect_rejected_at(run, stream, 1, cfg);
+
+    decoder.reset();
+    decoder.set_format_change_enabled(true);
+    decoder.reset();
+    EXPECT(decoder.is_format_change_enabled(), "reset() disabled format changes");
+    DecodeRun enabled = run_decoder(decoder, stream, cfg);
+    EXPECT(enabled.errors.empty() && enabled.change_positions.size() == 1,
+           "expected the change decoded once enabled");
+    expect_frames(enabled, stream, all_frames(stream), cfg);
+}
+
 // reset() while a frame is held must not hand it out for the next stream
 void test_reset_drops_held_frame() {
     SyntheticStream first = build_stream(MONO_16_44K, {MONO_16_44K, STEREO_16_44K});
     SyntheticStream second = build_stream(MONO_8_48K, {MONO_8_48K});
 
     FLACDecoder decoder;
+    decoder.set_format_change_enabled(true);
     std::vector<uint8_t> output(BLOCK_SIZE * 2 * 3);
     size_t pos = 0;
     FLACDecoderResult result = micro_flac::FLAC_DECODER_SUCCESS;
@@ -233,10 +389,19 @@ int main() {
                 test_first_frame_correction(cfg);
                 test_corrupt_header_crc_off(cfg);
                 test_streaminfo_coded_fields(cfg);
+                test_change_rejected(cfg);
+                test_first_frame_rejected(cfg);
+                test_headerless_change_rejected(cfg);
+                test_unchanged_stream_with_changes_disabled(cfg);
+#ifndef MICRO_FLAC_DISABLE_OGG
+                test_ogg_change(cfg);
+#endif
             }
         }
     }
     test_reset_drops_held_frame();
+    test_format_change_setting();
+    test_rejected_change_allocates_nothing();
 
     if (synthetic::g_failures == 0) {
         std::printf("All format-change regression tests passed\n");

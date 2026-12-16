@@ -85,7 +85,8 @@ echo "[seeds] $native_count native + $ogg_count Ogg FLAC base seeds"
 # seeded directly rather than found by mutation.
 #
 # cfg layout (matches the harness): bit0 = enable CRC, bit1 = 32-bit output,
-#   bit2 = store metadata, bit3 = replay across reset(), bits4-5 = native output
+#   bit2 = store metadata, bit3 = replay across reset() with format changes
+#   enabled, bits4-5 = native output
 #   alignment offset, bits6-7 = sync search limit (0, 64, 4 KiB, unlimited) for a
 #   stream with no fLaC marker. When bit2 is set the harness also reads 7 per-type metadata
 #   size-limit bytes from the tail (one per block type); the tails below emit them
@@ -140,6 +141,12 @@ mkvariant "$st" cfg_all.flac      31     # CRC + 32-bit + metadata + replay
 mkvariant seeds_flac/uncommon11.flac cfg_sync_search.flac 128
 # Same flag spread on an Ogg FLAC base, when ffmpeg produced one.
 mkvariant seeds_flac/subset01.oga  cfg_ogg_all.oga 31
+# Mid-stream rate, channel and depth changes: format changes are off by default (the
+# first pass rejects them), and the replay pass enables them
+for idx in 01 02 03 04; do
+    mkvariant "seeds_flac/uncommon${idx}.flac" "cfg_format_change${idx}.flac" 8
+    mkvariant "seeds_flac/uncommon${idx}.oga"  "cfg_format_change${idx}.oga"  8
+done
 
 # Every pristine base: neutral tail (cfg=0) so the full seed survives as payload
 # while libFuzzer still gets a mutable control region.
