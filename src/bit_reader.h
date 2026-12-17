@@ -28,6 +28,41 @@ static FLAC_ALWAYS_INLINE uint32_t uint_mask(uint32_t num_bits) {
     return (num_bits >= 32) ? UINT32_MAX : ((1U << num_bits) - 1);
 }
 
+#if FLAC_SOFT_CLZ
+// Leading zeros of a byte, with kLeadingZeros8[0] = 8.
+alignas(4) static const uint8_t kLeadingZeros8[256] FLAC_DRAM_DATA = {
+    8, 7, 6, 6, 5, 5, 5, 5, 4, 4, 4, 4, 4, 4, 4, 4, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+#endif
+
+// Leading zeros of a nonzero bit buffer value: the unary part of a Rice code.
+//
+// Without a native clz (FLAC_SOFT_CLZ), look up the top byte. Encoders pick
+// the Rice parameter to keep quotients small: on the decode_benchmark clips,
+// 99.97% of unary runs are shorter than 8 bits, so the common path is a
+// shift, a branch, an add and a byte load (srli/beqz/add/lbu on RV32), with
+// the table address hoisted out of the partition loop. Longer runs skip zero
+// bytes first. Testing the top bit before the lookup would be a near coin
+// flip (42-44% of runs are empty) and mispredict often.
+static FLAC_ALWAYS_INLINE uint32_t rice_unary_clz(bit_buffer_t x) {
+#if FLAC_SOFT_CLZ
+    uint32_t lz = 0;
+    while (FLAC_UNLIKELY((x >> (BIT_BUFFER_BITS - 8)) == 0)) {
+        x <<= 8;
+        lz += 8;
+    }
+    return lz + kLeadingZeros8[static_cast<uint32_t>(x >> (BIT_BUFFER_BITS - 8))];
+#else
+    return static_cast<uint32_t>(FLAC_CLZ(x));
+#endif
+}
+
 // Mask for bit buffer width (used to mask shift amounts)
 static constexpr uint32_t BIT_BUFFER_SHIFT_MASK = BIT_BUFFER_BITS - 1;
 
@@ -241,7 +276,7 @@ static FLAC_ALWAYS_INLINE int32_t read_rice_sint_local(
                 s.bit_buffer_length = 0;
                 continue;
             }
-            uint32_t leading_zeros = static_cast<uint32_t>(FLAC_CLZ(shifted));
+            uint32_t leading_zeros = rice_unary_clz(shifted);
             unary_count += leading_zeros;
             s.bit_buffer_length = s.bit_buffer_length - (leading_zeros + 1);
             break;

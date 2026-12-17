@@ -119,6 +119,30 @@
 #error "Cannot determine the target's byte order"
 #endif
 
+// 1 when a leading-zero count has no native instruction and __builtin_clz
+// becomes an out-of-line libgcc __clzsi2 call: RISC-V cores without Zbb
+// (ESP32-C2/C3/C5/C6/C61/H2, ESP32-P4 before v3.0). Rice decoding then counts
+// leading zeros with a byte lookup table instead (see bit_reader.h). Xtensa
+// (NSAU), Zbb, x86 and ARM keep __builtin_clz. Define FLAC_SOFT_CLZ=1 to force
+// the table path, such as to test it on a host build.
+#ifndef FLAC_SOFT_CLZ
+#if defined(__riscv) && !defined(__riscv_zbb)
+#define FLAC_SOFT_CLZ 1
+#else
+#define FLAC_SOFT_CLZ 0
+#endif
+#endif
+
+// Read-only data the hot path reads every sample. On ESP-IDF, place it in
+// internal RAM: .rodata is in flash behind the cache, where other tasks can
+// evict it.
+#if defined(ESP_PLATFORM)
+#include "esp_attr.h"
+#define FLAC_DRAM_DATA DRAM_ATTR
+#else
+#define FLAC_DRAM_DATA
+#endif
+
 // 64-bit little-endian hosts with cheap unaligned loads and stores. Xtensa
 // faults on them and RISC-V may trap, so embedded targets leave this undefined.
 #if (defined(__x86_64__) || defined(_M_X64) || defined(__aarch64__) || defined(_M_ARM64)) && \
