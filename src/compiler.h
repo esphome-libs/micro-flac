@@ -120,11 +120,13 @@
 #endif
 
 // 1 when a leading-zero count has no native instruction and __builtin_clz
-// becomes an out-of-line libgcc __clzsi2 call: RISC-V cores without Zbb
-// (ESP32-C2/C3/C5/C6/C61/H2, ESP32-P4 before v3.0). Rice decoding then counts
-// leading zeros with a byte lookup table instead (see bit_reader.h). Xtensa
-// (NSAU), Zbb, x86 and ARM keep __builtin_clz. Define FLAC_SOFT_CLZ=1 to force
-// the table path, such as to test it on a host build.
+// becomes an out-of-line libgcc __clzsi2 call: RISC-V builds without Zbb
+// (ESP32-C2/C3/C5/C6/C61/H2, and ESP32-P4, whose ESP-IDF builds leave Zbb off
+// even for v3.x chips). Rice decoding then counts leading zeros with a byte
+// lookup table instead (see bit_reader.h), and clz32()/clz64()/ctz32() below
+// with ALU sequences. Xtensa (NSAU), Zbb, x86 and ARM keep the builtins.
+// Define FLAC_SOFT_CLZ=1 to force the soft paths, such as to test them on a
+// host build.
 #ifndef FLAC_SOFT_CLZ
 #if defined(__riscv) && !defined(__riscv_zbb)
 #define FLAC_SOFT_CLZ 1
@@ -177,5 +179,46 @@ typedef uint32_t FLAC_MAY_ALIAS aliased_uint32_t;
 
 // Number of bytes that fill the bit buffer completely
 #define BIT_BUFFER_BYTES (BIT_BUFFER_BITS / 8)
+
+// Leading zeros of a nonzero value, for the encoder's per-partition and
+// per-predictor estimates. With FLAC_SOFT_CLZ, a branchless binary search
+// (sltu/sll/add on RV32) replaces the libgcc __clzsi2/__clzdi2 calls.
+FLAC_ALWAYS_INLINE uint32_t clz32(uint32_t x) {
+#if FLAC_SOFT_CLZ
+    uint32_t n = static_cast<uint32_t>(x < (1U << 16)) << 4;
+    x <<= n;
+    uint32_t t = static_cast<uint32_t>(x < (1U << 24)) << 3;
+    x <<= t;
+    n += t;
+    t = static_cast<uint32_t>(x < (1U << 28)) << 2;
+    x <<= t;
+    n += t;
+    t = static_cast<uint32_t>(x < (1U << 30)) << 1;
+    x <<= t;
+    n += t;
+    return n + static_cast<uint32_t>(x < (1U << 31));
+#else
+    return static_cast<uint32_t>(__builtin_clz(x));
+#endif
+}
+
+FLAC_ALWAYS_INLINE uint32_t clz64(uint64_t x) {
+#if FLAC_SOFT_CLZ
+    const uint32_t hi = static_cast<uint32_t>(x >> 32);
+    return (hi != 0) ? clz32(hi) : 32U + clz32(static_cast<uint32_t>(x));
+#else
+    return static_cast<uint32_t>(__builtin_clzll(x));
+#endif
+}
+
+// Trailing zeros of a nonzero value: 31 - clz32() of its lowest set bit
+// instead of a __ctzsi2 call with FLAC_SOFT_CLZ.
+FLAC_ALWAYS_INLINE uint32_t ctz32(uint32_t x) {
+#if FLAC_SOFT_CLZ
+    return 31U - clz32(x & (0U - x));
+#else
+    return static_cast<uint32_t>(__builtin_ctz(x));
+#endif
+}
 
 }  // namespace micro_flac

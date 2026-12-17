@@ -289,7 +289,7 @@ FLAC_NOINLINE void autocorrelation_update_wide(LpcAutocorrelation& ac, const int
 // ============================================================================
 
 uint32_t floor_log2(uint64_t v) {
-    return 63U - static_cast<uint32_t>(__builtin_clzll(v));  // NOLINT(readability-magic-numbers)
+    return 63U - clz64(v);  // NOLINT(readability-magic-numbers)
 }
 
 // log2(v) in Q16 for v > 0: the MSB position plus a quadratic fit of

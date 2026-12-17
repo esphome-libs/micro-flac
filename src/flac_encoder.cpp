@@ -336,7 +336,7 @@ FLAC_NOINLINE ChannelAnalysis finish_wasted_analysis(SignalScan scan, uint32_t n
                                                      uint32_t bits, uint32_t& wasted) {
     wasted = 0;
     if (bits != 0 && scan.sum[1] != 0) {
-        wasted = static_cast<uint32_t>(__builtin_ctz(bits));
+        wasted = ctz32(bits);
         for (uint64_t& sum : scan.sum) {
             sum >>= wasted;
         }
@@ -405,7 +405,7 @@ FLAC_COLD_SECTION FLAC_NOINLINE ChannelAnalysis finish_analysis64(const Scan64& 
     uint64_t sums[MAX_FIXED_ORDER + 1];
     wasted = 0;
     if (find_wasted && scan.bits != 0 && scan.sum[1] != 0) {
-        wasted = static_cast<uint32_t>(__builtin_ctz(scan.bits));
+        wasted = ctz32(scan.bits);
     }
     uint32_t orders = 0;
     for (uint32_t o = 0; o <= MAX_FIXED_ORDER; o++) {
