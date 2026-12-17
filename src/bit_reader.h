@@ -47,19 +47,34 @@ alignas(4) static const uint8_t kLeadingZeros8[256] FLAC_DRAM_DATA = {
 // the Rice parameter to keep quotients small: on the decode_benchmark clips,
 // 99.97% of unary runs are shorter than 8 bits, so the common path is a
 // shift, a branch, an add and a byte load (srli/beqz/add/lbu on RV32), with
-// the table address hoisted out of the partition loop. Longer runs skip zero
+// the table address held in a register (rice_clz_table()). Longer runs skip zero
 // bytes first. Testing the top bit before the lookup would be a near coin
 // flip (42-44% of runs are empty) and mispredict often.
-static FLAC_ALWAYS_INLINE uint32_t rice_unary_clz(bit_buffer_t x) {
+static FLAC_ALWAYS_INLINE uint32_t rice_unary_clz(bit_buffer_t x, const uint8_t* table) {
 #if FLAC_SOFT_CLZ
     uint32_t lz = 0;
     while (FLAC_UNLIKELY((x >> (BIT_BUFFER_BITS - 8)) == 0)) {
         x <<= 8;
         lz += 8;
     }
-    return lz + kLeadingZeros8[static_cast<uint32_t>(x >> (BIT_BUFFER_BITS - 8))];
+    return lz + table[static_cast<uint32_t>(x >> (BIT_BUFFER_BITS - 8))];
 #else
+    (void)table;
     return static_cast<uint32_t>(FLAC_CLZ(x));
+#endif
+}
+
+// The table argument for rice_unary_clz(), taken once before a partition
+// loop. Opaque to GCC, so the address stays in one register; otherwise GCC
+// hoists only its lui and rebuilds the low half with an addi every sample.
+// nullptr without FLAC_SOFT_CLZ.
+static FLAC_ALWAYS_INLINE const uint8_t* rice_clz_table() {
+#if FLAC_SOFT_CLZ
+    const uint8_t* table = kLeadingZeros8;
+    __asm__("" : "+r"(table));
+    return table;
+#else
+    return nullptr;
 #endif
 }
 
@@ -242,7 +257,8 @@ static FLAC_ALWAYS_INLINE uint32_t read_uint_local(BitReaderLocal& s, uint8_t nu
 // Read a Rice-coded signed integer using only the local state struct.
 // `mask` must equal `(1U << param) - 1` and is passed explicitly so the
 // caller can pin it to a register across the partition loop (the inlined
-// uint_mask otherwise tends to spill to the stack).
+// uint_mask otherwise tends to spill to the stack). `clz_table` comes from
+// rice_clz_table().
 // On out-of-data, sets *out_of_data=true and writes partial-progress info
 // into *unary_count_out and *binary_pending_out so the caller can persist
 // it into the decoder's RiceState for resume.
@@ -256,9 +272,12 @@ static FLAC_ALWAYS_INLINE uint32_t read_uint_local(BitReaderLocal& s, uint8_t nu
 // sites, so the hot-path instruction sequence is identical to the previous
 // non-templated helper.
 template <bool Resuming = false>
-static FLAC_ALWAYS_INLINE int32_t read_rice_sint_local(
-    BitReaderLocal& s, uint8_t param, uint32_t mask, bool* out_of_data, uint32_t* unary_count_out,
-    bool* binary_pending_out, uint32_t unary_count_in = 0, bool binary_pending_in = false) {
+static FLAC_ALWAYS_INLINE int32_t read_rice_sint_local(BitReaderLocal& s, uint8_t param,
+                                                       uint32_t mask, const uint8_t* clz_table,
+                                                       bool* out_of_data, uint32_t* unary_count_out,
+                                                       bool* binary_pending_out,
+                                                       uint32_t unary_count_in = 0,
+                                                       bool binary_pending_in = false) {
     uint32_t unary_count = Resuming ? unary_count_in : 0;
     if (!Resuming || !binary_pending_in) {
         while (true) {
@@ -276,7 +295,7 @@ static FLAC_ALWAYS_INLINE int32_t read_rice_sint_local(
                 s.bit_buffer_length = 0;
                 continue;
             }
-            uint32_t leading_zeros = rice_unary_clz(shifted);
+            uint32_t leading_zeros = rice_unary_clz(shifted, clz_table);
             unary_count += leading_zeros;
             s.bit_buffer_length = s.bit_buffer_length - (leading_zeros + 1);
             break;

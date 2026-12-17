@@ -537,8 +537,8 @@ void test_round_trip() {
             const uint32_t mask = (op.k >= 32) ? 0xFFFFFFFFU : ((1U << op.k) - 1U);
             uint32_t unary_out = 0;
             bool binary_pending_out = false;
-            const int32_t value =
-                read_rice_sint_local(br, op.k, mask, &out_of_data, &unary_out, &binary_pending_out);
+            const int32_t value = read_rice_sint_local(
+                br, op.k, mask, rice_clz_table(), &out_of_data, &unary_out, &binary_pending_out);
             assert(!out_of_data);
             assert(value == op.residual);
         }

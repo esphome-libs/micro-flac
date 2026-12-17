@@ -1800,6 +1800,7 @@ FLACDecoder::decode_rice_partition(OutputT* out_ptr, uint8_t rice_param, uint32_
 #else
     const uint32_t rice_mask = (static_cast<uint32_t>(1) << rice_param) - 1;
 #endif
+    const uint8_t* clz_table = rice_clz_table();
 
     // If resuming mid-rice-read, finish that one sample on the resume path
     // before entering the non-resuming hot loop. Rice parameter is < 32
@@ -1807,9 +1808,9 @@ FLACDecoder::decode_rice_partition(OutputT* out_ptr, uint8_t rice_param, uint32_
     // invariant locally.
     if (FLAC_UNLIKELY(this->rice_.pending)) {
         assert(rice_param < 32);
-        int32_t val = read_rice_sint_local<true>(st, rice_param, rice_mask, &oo_d, &unary_pending,
-                                                 &binary_pending, this->rice_.unary_count,
-                                                 this->rice_.binary_pending);
+        int32_t val = read_rice_sint_local<true>(
+            st, rice_param, rice_mask, clz_table, &oo_d, &unary_pending, &binary_pending,
+            this->rice_.unary_count, this->rice_.binary_pending);
         if (FLAC_UNLIKELY(oo_d)) {
             this->bit_buffer_ = st.bit_buffer;
             this->bit_buffer_length_ = static_cast<uint8_t>(st.bit_buffer_length);
@@ -1827,8 +1828,8 @@ FLACDecoder::decode_rice_partition(OutputT* out_ptr, uint8_t rice_param, uint32_
     }
 
     for (; sample_idx < partition_count; sample_idx++) {
-        int32_t val =
-            read_rice_sint_local(st, rice_param, rice_mask, &oo_d, &unary_pending, &binary_pending);
+        int32_t val = read_rice_sint_local(st, rice_param, rice_mask, clz_table, &oo_d,
+                                           &unary_pending, &binary_pending);
         if (FLAC_UNLIKELY(oo_d)) {
             this->bit_buffer_ = st.bit_buffer;
             this->bit_buffer_length_ = static_cast<uint8_t>(st.bit_buffer_length);
