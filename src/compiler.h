@@ -183,6 +183,10 @@ typedef uint32_t FLAC_MAY_ALIAS aliased_uint32_t;
 // Leading zeros of a nonzero value, for the encoder's per-partition and
 // per-predictor estimates. With FLAC_SOFT_CLZ, a branchless binary search
 // (sltu/sll/add on RV32) replaces the libgcc __clzsi2/__clzdi2 calls.
+// Callers guarantee a nonzero argument, as the builtins require: for 0 the
+// builtins are undefined and the soft versions return 31 (clz32), 63 (clz64)
+// and 0 (ctz32). No assert, to keep the check out of ESP-IDF builds, which
+// leave assertions on.
 FLAC_ALWAYS_INLINE uint32_t clz32(uint32_t x) {
 #if FLAC_SOFT_CLZ
     uint32_t n = static_cast<uint32_t>(x < (1U << 16)) << 4;

@@ -186,6 +186,15 @@ The bit-stream primitives live in `bit_reader.h` as header-only `FLAC_ALWAYS_INL
 
 The decoder uses a platform-sized bit buffer: 64-bit on host/64-bit platforms (refilled 8 bytes at a time) and 32-bit on ESP32/32-bit platforms (refilled 4 bytes at a time). This avoids unnecessary 64-bit arithmetic on embedded targets while reducing refill frequency on desktop.
 
+### Leading-Zero Counts Without Zbb
+
+RISC-V chips without the Zbb extension have no count-leading-zeros instruction: the ESP32-C2/C3/C5/C6/C61/H2, and the ESP32-P4, whose ESP-IDF `-march` leaves Zbb off. There, GCC turns `__builtin_clz` into a call to libgcc's `__clzsi2`. `compiler.h` defines `FLAC_SOFT_CLZ` for these builds (`__riscv` without `__riscv_zbb`), and the code counts zeros without the call:
+
+- **Rice decoding** (`rice_unary_clz()` in `bit_reader.h`) looks up the bit buffer's top byte in `kLeadingZeros8`, a 256-byte table in internal RAM (`FLAC_DRAM_DATA`), so other tasks can't evict it from the flash cache. On the benchmark clips 99.97% of unary runs are shorter than 8 bits, so the common case is `srli`/`beqz`/`add`/`lbu`. Longer runs skip zero bytes first. `rice_clz_table()` passes the table address through an empty `asm`, so GCC keeps it in one register across the partition loop; otherwise it rebuilds the address's low half every sample.
+- **The encoder's estimates** call `clz32()`, `clz64()` and `ctz32()`. With `FLAC_SOFT_CLZ` these compute the count in five compare-and-shift steps with no branches (`sltu`/`sll`/`add`).
+
+Xtensa (`NSAU`), Zbb, x86 and ARM keep the builtins. Every argument must be nonzero, as for the builtins. There is no assert, because ESP-IDF builds leave assertions on. New code counts leading zeros through these helpers, never `__builtin_clz`. Define `FLAC_SOFT_CLZ=1` to run the soft paths in a host build; CI's `soft-clz` job does.
+
 ### LPC Accumulator Type Selection
 
 The public `restore_lpc()` function dispatches to a specialized implementation based on overflow analysis and buffer type:
