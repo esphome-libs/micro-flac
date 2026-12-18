@@ -89,15 +89,19 @@ static bool can_use_lpc_32bit(uint32_t bits_per_sample, const int16_t* coefs, ui
 // The per-order loops are fully unrolled (FLAC_UNROLL): GCC at -O2 doesn't
 // unroll them (RISC-V keeps them rolled; host GCC vectorizes them instead),
 // and unrolled they keep the sample window and most coefficients in registers.
-// Clang unrolls them on its own.
+// Clang unrolls them on its own. The pragma gets the highest order the
+// templates take, not ORDER: GCC before 14 rejects a template parameter there,
+// and a loop of fewer iterations still unrolls fully.
+#define FLAC_LPC_MAX_UNROLLED_ORDER 12
 template <uint32_t ORDER>
 static void restore_lpc_32bit_order(int32_t* sub_frame_buffer, size_t num_of_samples,
                                     const int16_t* coefs, int32_t shift) {
+    static_assert(ORDER <= FLAC_LPC_MAX_UNROLLED_ORDER, "raise FLAC_LPC_MAX_UNROLLED_ORDER");
     const size_t outer_loop_bound = num_of_samples - ORDER;
 
     for (size_t i = 0; i < outer_loop_bound; ++i) {
         uint32_t sum = 0;
-        FLAC_UNROLL(ORDER)
+        FLAC_UNROLL(FLAC_LPC_MAX_UNROLLED_ORDER)
         for (uint32_t j = 0; j < ORDER; ++j) {
             sum += u32(sub_frame_buffer[i + j]) * static_cast<uint32_t>(coefs[j]);
         }
@@ -147,12 +151,13 @@ static void restore_lpc_32bit(int32_t* sub_frame_buffer, size_t num_of_samples,
 template <uint32_t ORDER>
 static void restore_lpc_64bit_order(int32_t* sub_frame_buffer, size_t num_of_samples,
                                     const int16_t* coefs, int32_t shift) {
+    static_assert(ORDER <= FLAC_LPC_MAX_UNROLLED_ORDER, "raise FLAC_LPC_MAX_UNROLLED_ORDER");
     const size_t outer_loop_bound = num_of_samples - ORDER;
 
     // |sample| <= 2^31 and |coef| <= 2^14, so 32 products sum exactly; only the final add can wrap
     for (size_t i = 0; i < outer_loop_bound; ++i) {
         int64_t sum = 0;
-        FLAC_UNROLL(ORDER)  // as in restore_lpc_32bit_order()
+        FLAC_UNROLL(FLAC_LPC_MAX_UNROLLED_ORDER)  // as in restore_lpc_32bit_order()
         for (uint32_t j = 0; j < ORDER; ++j) {
             sum += static_cast<int64_t>(sub_frame_buffer[i + j]) * static_cast<int64_t>(coefs[j]);
         }
