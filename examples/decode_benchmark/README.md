@@ -148,8 +148,8 @@ RTF = decode_time / audio_duration
 | ESP32 | 240 MHz | 16-bit | Internal | 0.038-0.043 | 23-26x |
 | ESP32-S3 | 240 MHz | 16-bit | PSRAM | 0.030-0.034 | 29-34x |
 | ESP32-S3 | 240 MHz | 24-bit | PSRAM | 0.043-0.054 | 19-23x |
-| ESP32-P4 (rev < 3.0) | 360 MHz | 16-bit | PSRAM | 0.037-0.041 | 25-27x |
-| ESP32-P4 (rev < 3.0) | 360 MHz | 24-bit | PSRAM | 0.050-0.058 | 17-20x |
+| ESP32-P4 (rev < 3.0) | 360 MHz | 16-bit | PSRAM | 0.033-0.036 | 28-31x |
+| ESP32-P4 (rev < 3.0) | 360 MHz | 24-bit | PSRAM | 0.052-0.058 | 17-19x |
 
 On the original ESP32, PSRAM access is much slower than internal SRAM, so placing the working buffer in internal memory (`CONFIG_MICRO_FLAC_PREFER_INTERNAL=y`) is roughly 2x faster. The ESP32 rows run flash and PSRAM at 80 MHz; see [ESP32 flash and PSRAM clocks](#esp32-flash-and-psram-clocks). On the ESP32-S3, the same switch saves only ~2% (16-bit) to ~4% (24-bit), and on the ESP32-P4 it is below 1%. The S3/P4 numbers above are measured with the default PSRAM placement, and switching to internal SRAM yields essentially the same range.
 
