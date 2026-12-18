@@ -548,6 +548,37 @@ void test_round_trip() {
 }
 
 // ============================================================================
+// rice_unary_clz() at both bit buffer widths
+// ============================================================================
+//
+// A host's decoder runs the 64-bit version and a device's the 32-bit one;
+// the width comes from the argument's type, so both run here. Every leading
+// zero count with random bits below the leading one, which covers the soft
+// path's byte skips (FLAC_SOFT_CLZ) at every count.
+template <typename T>
+void check_rice_unary_clz(std::mt19937_64& rng) {
+    constexpr uint32_t BITS = sizeof(T) * 8;
+    const uint8_t* table = rice_clz_table();
+    for (uint32_t lz = 0; lz < BITS; lz++) {
+        const T one = static_cast<T>(1) << (BITS - 1 - lz);
+        for (int rep = 0; rep < 64; rep++) {
+            const T below = static_cast<T>(rng()) & (one - 1);
+            assert(rice_unary_clz(static_cast<T>(one | below), table) == lz);
+        }
+    }
+}
+
+void test_rice_unary_clz() {
+    // Fixed seed: deterministic/reproducible test output, not a security context.
+    // NOLINTNEXTLINE(bugprone-random-generator-seed)
+    std::mt19937_64 rng(0xC12U);
+    check_rice_unary_clz<uint32_t>(rng);
+    check_rice_unary_clz<uint64_t>(rng);
+    std::printf("  rice_unary_clz 32/64-bit, every count (%s): OK\n",
+                FLAC_SOFT_CLZ ? "soft table" : "builtin");
+}
+
+// ============================================================================
 // write_rice_block() vs. per-code write_rice() equivalence
 // ============================================================================
 //
@@ -709,6 +740,7 @@ int main() {  // NOLINT(bugprone-exception-escape)
     test_flush_byte_counts();
     test_overflow_behavior();
     test_round_trip();
+    test_rice_unary_clz();
     test_rice_block_equivalence();
     test_rice_block_short_groups();
 

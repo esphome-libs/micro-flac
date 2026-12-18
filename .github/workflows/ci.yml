@@ -54,6 +54,13 @@ jobs:
           CLANG_TIDY: clang-tidy-18
         run: ./script/clang-tidy.sh
 
+      # The soft leading-zero paths (RISC-V without Zbb) are compiled out above.
+      - name: Run clang-tidy (FLAC_SOFT_CLZ=1)
+        env:
+          CLANG_TIDY: clang-tidy-18
+          CLANG_TIDY_EXTRA_ARG: -DFLAC_SOFT_CLZ=1
+        run: ./script/clang-tidy.sh
+
   include-check:
     name: Include check
     runs-on: ubuntu-26.04
@@ -311,7 +318,9 @@ jobs:
 
   # The leading-zero counts RISC-V builds without Zbb use (FLAC_SOFT_CLZ): the
   # Rice decoder's byte table and the encoder's clz32()/clz64()/ctz32(), forced
-  # on in a host build. The 1-byte streaming run resumes mid-Rice-code.
+  # on in a host build. The host's bit buffer is 64 bits wide; test_bit_writer
+  # also runs the device's 32-bit rice_unary_clz(). The 1-byte streaming run
+  # resumes mid-Rice-code.
   soft-clz:
     name: "Test: soft clz (RISC-V without Zbb)"
     runs-on: ubuntu-26.04
@@ -351,11 +360,19 @@ jobs:
               -DCMAKE_CXX_FLAGS=-DFLAC_SOFT_CLZ=1 host_examples/$example
             cmake --build host_examples/$example/build -j"$(nproc)"
           done
-          cmake -B build-encoder -DENABLE_WERROR=ON -DCMAKE_CXX_FLAGS=-DFLAC_SOFT_CLZ=1 tests/encoder
-          cmake --build build-encoder -j"$(nproc)"
+          for tests in encoder regression; do
+            cmake -B build-$tests -DENABLE_WERROR=ON -DCMAKE_CXX_FLAGS=-DFLAC_SOFT_CLZ=1 tests/$tests
+            cmake --build build-$tests -j"$(nproc)"
+          done
 
-      - name: Encoder unit tests
-        run: ctest --test-dir build-encoder --output-on-failure
+      # The table exists only in soft builds: catches the flag not reaching the library.
+      - name: Check the soft paths are built
+        run: nm -C host_examples/flac_to_wav/build/flac_to_wav | grep -q LEADING_ZEROS_8
+
+      - name: Unit and regression tests
+        run: |
+          ctest --test-dir build-encoder --output-on-failure
+          ctest --test-dir build-regression --output-on-failure
 
       - name: Decode
         run: python3 host_examples/flac_to_wav/test_flac_decoder.py --categories subset,uncommon --mode normal
@@ -502,6 +519,7 @@ jobs:
       - test
       - encoder-test
       - encoder-switches
+      - soft-clz
       - decoder-regression
       - fuzz
       - esp-idf

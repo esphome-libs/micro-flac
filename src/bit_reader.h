@@ -17,8 +17,21 @@
 #include "compiler.h"
 #include "micro_flac/flac_decoder.h"
 
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
+
+#if FLAC_SOFT_CLZ
+// Read-only data the Rice loop reads every sample. On ESP-IDF, place it in
+// internal RAM: .rodata is in flash behind the cache, where other tasks can
+// evict it.
+#if defined(ESP_PLATFORM)
+#include "esp_attr.h"
+#define FLAC_DRAM_DATA DRAM_ATTR
+#else
+#define FLAC_DRAM_DATA
+#endif
+#endif
 
 namespace micro_flac {
 
@@ -29,8 +42,8 @@ static FLAC_ALWAYS_INLINE uint32_t uint_mask(uint32_t num_bits) {
 }
 
 #if FLAC_SOFT_CLZ
-// Leading zeros of a byte, with kLeadingZeros8[0] = 8.
-alignas(4) static const uint8_t kLeadingZeros8[256] FLAC_DRAM_DATA = {
+// Leading zeros of a byte, with LEADING_ZEROS_8[0] = 8.
+static constexpr uint8_t LEADING_ZEROS_8[256] FLAC_DRAM_DATA = {
     8, 7, 6, 6, 5, 5, 5, 5, 4, 4, 4, 4, 4, 4, 4, 4, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
     2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
     1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
@@ -42,25 +55,37 @@ alignas(4) static const uint8_t kLeadingZeros8[256] FLAC_DRAM_DATA = {
 #endif
 
 // Leading zeros of a nonzero bit buffer value: the unary part of a Rice code.
+// The width comes from the argument's type (bit_buffer_t in the decoder), so
+// tests can run both the 32- and 64-bit versions on one host.
 //
 // Without a native clz (FLAC_SOFT_CLZ), look up the top byte. Encoders pick
 // the Rice parameter to keep quotients small: on the decode_benchmark clips,
 // 99.97% of unary runs are shorter than 8 bits, so the common path is a
-// shift, a branch, an add and a byte load (srli/beqz/add/lbu on RV32), with
-// the table address held in a register (rice_clz_table()). Longer runs skip zero
+// shift, a branch, an add and a byte load (srli/beqz/add/lbu on RV32), with the
+// table address held in a register (rice_clz_table()). Longer runs skip zero
 // bytes first. Testing the top bit before the lookup would be a near coin
-// flip (42-44% of runs are empty) and mispredict often.
-static FLAC_ALWAYS_INLINE uint32_t rice_unary_clz(bit_buffer_t x, const uint8_t* table) {
+// flip (42-45% of runs are empty) and mispredict often.
+template <typename T>
+static FLAC_ALWAYS_INLINE uint32_t rice_unary_clz(T x, const uint8_t* table) {
+    assert(x != 0);
 #if FLAC_SOFT_CLZ
+    constexpr uint32_t TOP_BYTE_SHIFT = (sizeof(T) * 8) - 8;
+    uint32_t top = static_cast<uint32_t>(x >> TOP_BYTE_SHIFT);
+    // Returning here, rather than adding the skipped count to every lookup,
+    // keeps the common path free of a zeroed accumulator and its add.
+    if (FLAC_LIKELY(top != 0)) {
+        return table[top];
+    }
     uint32_t lz = 0;
-    while (FLAC_UNLIKELY((x >> (BIT_BUFFER_BITS - 8)) == 0)) {
+    do {
         x <<= 8;
         lz += 8;
-    }
-    return lz + table[static_cast<uint32_t>(x >> (BIT_BUFFER_BITS - 8))];
+        top = static_cast<uint32_t>(x >> TOP_BYTE_SHIFT);
+    } while (top == 0);
+    return lz + table[top];
 #else
     (void)table;
-    return static_cast<uint32_t>(FLAC_CLZ(x));
+    return (sizeof(T) == 8) ? clz64(x) : clz32(static_cast<uint32_t>(x));
 #endif
 }
 
@@ -70,7 +95,7 @@ static FLAC_ALWAYS_INLINE uint32_t rice_unary_clz(bit_buffer_t x, const uint8_t*
 // nullptr without FLAC_SOFT_CLZ.
 static FLAC_ALWAYS_INLINE const uint8_t* rice_clz_table() {
 #if FLAC_SOFT_CLZ
-    const uint8_t* table = kLeadingZeros8;
+    const uint8_t* table = LEADING_ZEROS_8;
     __asm__("" : "+r"(table));
     return table;
 #else

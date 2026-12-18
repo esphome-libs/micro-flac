@@ -18,6 +18,7 @@ A FLAC (Free Lossless Audio Codec) decoder and encoder optimized for ESP32 embed
 - **PSRAM support**: Configurable memory placement with automatic fallback
 - **Metadata extraction**: Album art, Vorbis comments, seektable, and more with configurable size limits
 - **Xtensa optimizations**: LPC prediction with hardware multiply-accumulate on ESP32/ESP32-S3; C fallback on RISC-V chips (C3, C6, P4) and host
+- **RISC-V optimizations**: table-based Rice decoding on chips without the Zbb extension (C2/C3/C5/C6/C61/H2/H21, and the P4 before rev 3.0 or on ESP-IDF 5.x), which have no leading-zero count instruction
 
 ### Encoding
 
