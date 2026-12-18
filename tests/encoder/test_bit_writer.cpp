@@ -578,6 +578,42 @@ void test_rice_unary_clz() {
 }
 
 // ============================================================================
+// clz32(), clz64() and ctz32()
+// ============================================================================
+//
+// The encoder's estimates use these (Rice parameters, floor_log2(), wasted
+// bits), and a wrong count there still round-trips, just to different bytes.
+// Every count, with random bits on the side that must not matter: below the
+// leading one for clz, above the trailing one for ctz. clz64() covers both
+// halves, so its high-word branch takes both ways.
+void test_zero_count_helpers() {
+    // Fixed seed: deterministic/reproducible test output, not a security context.
+    // NOLINTNEXTLINE(bugprone-random-generator-seed)
+    std::mt19937_64 rng(0x2C0U);
+    constexpr int REPS = 64;
+    for (uint32_t lz = 0; lz < 32; lz++) {
+        const uint32_t one = 1U << (31 - lz);
+        for (int rep = 0; rep < REPS; rep++) {
+            assert(clz32(one | (static_cast<uint32_t>(rng()) & (one - 1))) == lz);
+        }
+    }
+    for (uint32_t tz = 0; tz < 32; tz++) {
+        const uint32_t one = 1U << tz;
+        const uint32_t above = ~((one << 1) - 1);  // 0 for tz = 31 (one << 1 wraps to 0)
+        for (int rep = 0; rep < REPS; rep++) {
+            assert(ctz32(one | (static_cast<uint32_t>(rng()) & above)) == tz);
+        }
+    }
+    for (uint32_t lz = 0; lz < 64; lz++) {
+        const uint64_t one = 1ULL << (63 - lz);
+        for (int rep = 0; rep < REPS; rep++) {
+            assert(clz64(one | (rng() & (one - 1))) == lz);
+        }
+    }
+    std::printf("  clz32/ctz32/clz64, every count (%s): OK\n", FLAC_SOFT_CLZ ? "soft" : "builtin");
+}
+
+// ============================================================================
 // write_rice_block() vs. per-code write_rice() equivalence
 // ============================================================================
 //
@@ -740,6 +776,7 @@ int main() {  // NOLINT(bugprone-exception-escape)
     test_overflow_behavior();
     test_round_trip();
     test_rice_unary_clz();
+    test_zero_count_helpers();
     test_rice_block_equivalence();
     test_rice_block_short_groups();
 
