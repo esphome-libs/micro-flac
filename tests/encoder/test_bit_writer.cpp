@@ -556,7 +556,8 @@ void test_round_trip() {
 // zero count with random bits below the leading one, which covers the soft
 // path's byte skips (FLAC_SOFT_CLZ) at every count.
 template <typename T>
-void check_rice_unary_clz(std::mt19937_64& rng) {
+void check_rice_unary_clz(uint64_t seed) {
+    std::mt19937_64 rng(seed);
     constexpr uint32_t BITS = sizeof(T) * 8;
     const uint8_t* table = rice_clz_table();
     for (uint32_t lz = 0; lz < BITS; lz++) {
@@ -569,11 +570,9 @@ void check_rice_unary_clz(std::mt19937_64& rng) {
 }
 
 void test_rice_unary_clz() {
-    // Fixed seed: deterministic/reproducible test output, not a security context.
-    // NOLINTNEXTLINE(bugprone-random-generator-seed)
-    std::mt19937_64 rng(0xC12U);
-    check_rice_unary_clz<uint32_t>(rng);
-    check_rice_unary_clz<uint64_t>(rng);
+    // Fixed seeds: deterministic/reproducible test output, not a security context.
+    check_rice_unary_clz<uint32_t>(0xC12U);
+    check_rice_unary_clz<uint64_t>(0xC64U);
     std::printf("  rice_unary_clz 32/64-bit, every count (%s): OK\n",
                 FLAC_SOFT_CLZ ? "soft table" : "builtin");
 }
