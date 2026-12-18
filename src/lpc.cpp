@@ -86,6 +86,10 @@ static bool can_use_lpc_32bit(uint32_t bits_per_sample, const int16_t* coefs, ui
     return (max_abs_sample + max_pred_after_shift) <= INT32_MAX;
 }
 
+// The per-order loops are fully unrolled (FLAC_UNROLL): GCC at -O2 doesn't
+// unroll them (RISC-V keeps them rolled; host GCC vectorizes them instead),
+// and unrolled they keep the sample window and most coefficients in registers.
+// Clang unrolls them on its own.
 template <uint32_t ORDER>
 static void restore_lpc_32bit_order(int32_t* sub_frame_buffer, size_t num_of_samples,
                                     const int16_t* coefs, int32_t shift) {
@@ -93,10 +97,7 @@ static void restore_lpc_32bit_order(int32_t* sub_frame_buffer, size_t num_of_sam
 
     for (size_t i = 0; i < outer_loop_bound; ++i) {
         uint32_t sum = 0;
-        // GCC at -O2 leaves this loop rolled; unrolled, it keeps the
-        // coefficients and sample window in registers (12% faster 16-bit
-        // decode on the ESP32-C5)
-        FLAC_UNROLL(12)
+        FLAC_UNROLL(ORDER)
         for (uint32_t j = 0; j < ORDER; ++j) {
             sum += u32(sub_frame_buffer[i + j]) * static_cast<uint32_t>(coefs[j]);
         }
@@ -151,7 +152,7 @@ static void restore_lpc_64bit_order(int32_t* sub_frame_buffer, size_t num_of_sam
     // |sample| <= 2^31 and |coef| <= 2^14, so 32 products sum exactly; only the final add can wrap
     for (size_t i = 0; i < outer_loop_bound; ++i) {
         int64_t sum = 0;
-        FLAC_UNROLL(12)
+        FLAC_UNROLL(ORDER)  // as in restore_lpc_32bit_order()
         for (uint32_t j = 0; j < ORDER; ++j) {
             sum += static_cast<int64_t>(sub_frame_buffer[i + j]) * static_cast<int64_t>(coefs[j]);
         }

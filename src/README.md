@@ -207,14 +207,14 @@ The public `restore_lpc()` function dispatches to a specialized implementation b
 2. **32-bit Fast Path** (`restore_lpc_32bit()`):
    - Dispatched by `restore_lpc()` when overflow is impossible (most 16-bit audio)
    - ~2x faster on ESP32-S3
-   - C++ implementation uses unrolled loops for orders 1-12
+   - C++ implementation fully unrolls orders 1-12 with `FLAC_UNROLL` (GCC doesn't at -O2), keeping the sample window and most coefficients in registers: 29% less 16-bit decode time on the ESP32-P4 (rev < 3.0)
    - Xtensa assembly implementation with loop unrolling for orders 1-12
 
 3. **64-bit Safe Path** (`restore_lpc_64bit()`):
    - Dispatched by `restore_lpc()` when 32-bit arithmetic may overflow
    - Used for high-resolution audio (e.g., 24-bit) with large coefficients
    - Prevents overflow in all valid FLAC streams
-   - C++ implementation uses unrolled loops for orders 1-12
+   - C++ implementation fully unrolls orders 1-12 with `FLAC_UNROLL`: 19.5% less 24-bit decode time on the ESP32-P4 (rev < 3.0), for about 2 KB of flash
    - Xtensa assembly implementation uses MULL/MULSH instructions on ESP32 with loop unrolling for orders 1-12
 
 4. **33-bit MID_SIDE Path** (`restore_lpc()` with `int64_t*` buffer):
