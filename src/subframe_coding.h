@@ -97,7 +97,7 @@ uint64_t estimate_rice_bits(uint64_t abs_sum, uint32_t count, uint8_t& k_out);
 FLAC_ALWAYS_INLINE uint32_t estimate_rice_bits(uint32_t abs_sum, uint32_t count, uint8_t& k_out) {
     uint32_t k0 = 0;
     if (abs_sum != 0) {
-        const int m = (31 - __builtin_clz(abs_sum)) - (31 - __builtin_clz(count));
+        const int m = static_cast<int>(clz32(count)) - static_cast<int>(clz32(abs_sum));
         if (m > RICE_PARAMETER_MAX) {
             k0 = RICE_PARAMETER_MAX;
         } else if (m > 0) {

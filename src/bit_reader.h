@@ -17,8 +17,21 @@
 #include "compiler.h"
 #include "micro_flac/flac_decoder.h"
 
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
+
+#if FLAC_SOFT_CLZ
+// Read-only data the Rice loop reads every sample. On ESP-IDF, place it in
+// internal RAM: .rodata is in flash behind the cache, where other tasks can
+// evict it.
+#if defined(ESP_PLATFORM)
+#include "esp_attr.h"
+#define FLAC_DRAM_DATA DRAM_ATTR
+#else
+#define FLAC_DRAM_DATA
+#endif
+#endif
 
 namespace micro_flac {
 
@@ -26,6 +39,68 @@ namespace micro_flac {
 // This replaces the UINT_MASK lookup table with bit manipulation for better performance
 static FLAC_ALWAYS_INLINE uint32_t uint_mask(uint32_t num_bits) {
     return (num_bits >= 32) ? UINT32_MAX : ((1U << num_bits) - 1);
+}
+
+#if FLAC_SOFT_CLZ
+// Leading zeros of a byte, with LEADING_ZEROS_8[0] = 8.
+static constexpr uint8_t LEADING_ZEROS_8[256] FLAC_DRAM_DATA = {
+    8, 7, 6, 6, 5, 5, 5, 5, 4, 4, 4, 4, 4, 4, 4, 4, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+#endif
+
+// Leading zeros of a nonzero bit buffer value: the unary part of a Rice code.
+// The width comes from the argument's type (bit_buffer_t in the decoder), so
+// tests can run both the 32- and 64-bit versions on one host.
+//
+// Without a native clz (FLAC_SOFT_CLZ), look up the top byte. Encoders pick
+// the Rice parameter to keep quotients small: on the decode_benchmark clips,
+// 99.97% of unary runs are shorter than 8 bits, so the common path is a
+// shift, a branch, an add and a byte load (srli/beqz/add/lbu on RV32), with the
+// table address held in a register (rice_clz_table()). Longer runs skip zero
+// bytes first. Testing the top bit before the lookup would be a near coin
+// flip (42-45% of runs are empty) and mispredict often.
+template <typename T>
+static FLAC_ALWAYS_INLINE uint32_t rice_unary_clz(T x, const uint8_t* table) {
+    assert(x != 0);
+#if FLAC_SOFT_CLZ
+    constexpr uint32_t TOP_BYTE_SHIFT = (sizeof(T) * 8) - 8;
+    uint32_t top = static_cast<uint32_t>(x >> TOP_BYTE_SHIFT);
+    // Returning here, rather than adding the skipped count to every lookup,
+    // keeps the common path free of a zeroed accumulator and its add.
+    if (FLAC_LIKELY(top != 0)) {
+        return table[top];
+    }
+    uint32_t lz = 0;
+    do {
+        x <<= 8;
+        lz += 8;
+        top = static_cast<uint32_t>(x >> TOP_BYTE_SHIFT);
+    } while (top == 0);
+    return lz + table[top];
+#else
+    (void)table;
+    return (sizeof(T) == 8) ? clz64(x) : clz32(static_cast<uint32_t>(x));
+#endif
+}
+
+// The table argument for rice_unary_clz(), taken once before a partition
+// loop. Opaque to GCC, so the address stays in one register; otherwise GCC
+// hoists only its lui and rebuilds the low half with an addi every sample.
+// nullptr without FLAC_SOFT_CLZ.
+static FLAC_ALWAYS_INLINE const uint8_t* rice_clz_table() {
+#if FLAC_SOFT_CLZ
+    const uint8_t* table = LEADING_ZEROS_8;
+    __asm__("" : "+r"(table));
+    return table;
+#else
+    return nullptr;
+#endif
 }
 
 // Mask for bit buffer width (used to mask shift amounts)
@@ -207,7 +282,8 @@ static FLAC_ALWAYS_INLINE uint32_t read_uint_local(BitReaderLocal& s, uint8_t nu
 // Read a Rice-coded signed integer using only the local state struct.
 // `mask` must equal `(1U << param) - 1` and is passed explicitly so the
 // caller can pin it to a register across the partition loop (the inlined
-// uint_mask otherwise tends to spill to the stack).
+// uint_mask otherwise tends to spill to the stack). `clz_table` comes from
+// rice_clz_table().
 // On out-of-data, sets *out_of_data=true and writes partial-progress info
 // into *unary_count_out and *binary_pending_out so the caller can persist
 // it into the decoder's RiceState for resume.
@@ -221,9 +297,12 @@ static FLAC_ALWAYS_INLINE uint32_t read_uint_local(BitReaderLocal& s, uint8_t nu
 // sites, so the hot-path instruction sequence is identical to the previous
 // non-templated helper.
 template <bool Resuming = false>
-static FLAC_ALWAYS_INLINE int32_t read_rice_sint_local(
-    BitReaderLocal& s, uint8_t param, uint32_t mask, bool* out_of_data, uint32_t* unary_count_out,
-    bool* binary_pending_out, uint32_t unary_count_in = 0, bool binary_pending_in = false) {
+static FLAC_ALWAYS_INLINE int32_t read_rice_sint_local(BitReaderLocal& s, uint8_t param,
+                                                       uint32_t mask, const uint8_t* clz_table,
+                                                       bool* out_of_data, uint32_t* unary_count_out,
+                                                       bool* binary_pending_out,
+                                                       uint32_t unary_count_in = 0,
+                                                       bool binary_pending_in = false) {
     uint32_t unary_count = Resuming ? unary_count_in : 0;
     if (!Resuming || !binary_pending_in) {
         while (true) {
@@ -241,7 +320,7 @@ static FLAC_ALWAYS_INLINE int32_t read_rice_sint_local(
                 s.bit_buffer_length = 0;
                 continue;
             }
-            uint32_t leading_zeros = static_cast<uint32_t>(FLAC_CLZ(shifted));
+            uint32_t leading_zeros = rice_unary_clz(shifted, clz_table);
             unary_count += leading_zeros;
             s.bit_buffer_length = s.bit_buffer_length - (leading_zeros + 1);
             break;

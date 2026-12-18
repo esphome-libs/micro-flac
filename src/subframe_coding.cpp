@@ -32,8 +32,8 @@ uint8_t estimate_rice_k(uint64_t sum, uint32_t n) {
     if (sum == 0 || n == 0) {
         return 0;
     }
-    const int msb_sum = 63 - __builtin_clzll(sum);
-    const int msb_n = 31 - __builtin_clz(n);
+    const int msb_sum = 63 - static_cast<int>(clz64(sum));
+    const int msb_n = 31 - static_cast<int>(clz32(n));
     const int m = msb_sum - msb_n;  // floor(log2(sum / n)) is m or m - 1
     if (m <= 0) {
         return 0;  // sum / n < 2, so k = 0 (covers m == 0's both candidates)

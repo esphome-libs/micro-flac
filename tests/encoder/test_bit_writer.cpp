@@ -537,14 +537,80 @@ void test_round_trip() {
             const uint32_t mask = (op.k >= 32) ? 0xFFFFFFFFU : ((1U << op.k) - 1U);
             uint32_t unary_out = 0;
             bool binary_pending_out = false;
-            const int32_t value =
-                read_rice_sint_local(br, op.k, mask, &out_of_data, &unary_out, &binary_pending_out);
+            const int32_t value = read_rice_sint_local(
+                br, op.k, mask, rice_clz_table(), &out_of_data, &unary_out, &binary_pending_out);
             assert(!out_of_data);
             assert(value == op.residual);
         }
     }
 
     std::printf("  round-trip through bit_reader.h (%u ops, %zu bytes): OK\n", NUM_OPS, total);
+}
+
+// ============================================================================
+// rice_unary_clz() at both bit buffer widths
+// ============================================================================
+//
+// A host's decoder runs the 64-bit version and a device's the 32-bit one;
+// the width comes from the argument's type, so both run here. Every leading
+// zero count with random bits below the leading one, which covers the soft
+// path's byte skips (FLAC_SOFT_CLZ) at every count.
+template <typename T>
+void check_rice_unary_clz(uint64_t seed) {
+    std::mt19937_64 rng(seed);
+    constexpr uint32_t BITS = sizeof(T) * 8;
+    const uint8_t* table = rice_clz_table();
+    for (uint32_t lz = 0; lz < BITS; lz++) {
+        const T one = static_cast<T>(1) << (BITS - 1 - lz);
+        for (int rep = 0; rep < 64; rep++) {
+            const T below = static_cast<T>(rng()) & (one - 1);
+            assert(rice_unary_clz(static_cast<T>(one | below), table) == lz);
+        }
+    }
+}
+
+void test_rice_unary_clz() {
+    // Fixed seeds: deterministic/reproducible test output, not a security context.
+    check_rice_unary_clz<uint32_t>(0xC12U);
+    check_rice_unary_clz<uint64_t>(0xC64U);
+    std::printf("  rice_unary_clz 32/64-bit, every count (%s): OK\n",
+                FLAC_SOFT_CLZ ? "soft table" : "builtin");
+}
+
+// ============================================================================
+// clz32(), clz64() and ctz32()
+// ============================================================================
+//
+// The encoder's estimates use these (Rice parameters, floor_log2(), wasted
+// bits), and a wrong count there still round-trips, just to different bytes.
+// Every count, with random bits on the side that must not matter: below the
+// leading one for clz, above the trailing one for ctz. clz64() covers both
+// halves, so its high-word branch takes both ways.
+void test_zero_count_helpers() {
+    // Fixed seed: deterministic/reproducible test output, not a security context.
+    // NOLINTNEXTLINE(bugprone-random-generator-seed)
+    std::mt19937_64 rng(0x2C0U);
+    constexpr int REPS = 64;
+    for (uint32_t lz = 0; lz < 32; lz++) {
+        const uint32_t one = 1U << (31 - lz);
+        for (int rep = 0; rep < REPS; rep++) {
+            assert(clz32(one | (static_cast<uint32_t>(rng()) & (one - 1))) == lz);
+        }
+    }
+    for (uint32_t tz = 0; tz < 32; tz++) {
+        const uint32_t one = 1U << tz;
+        const uint32_t above = ~((one << 1) - 1);  // 0 for tz = 31 (one << 1 wraps to 0)
+        for (int rep = 0; rep < REPS; rep++) {
+            assert(ctz32(one | (static_cast<uint32_t>(rng()) & above)) == tz);
+        }
+    }
+    for (uint32_t lz = 0; lz < 64; lz++) {
+        const uint64_t one = 1ULL << (63 - lz);
+        for (int rep = 0; rep < REPS; rep++) {
+            assert(clz64(one | (rng() & (one - 1))) == lz);
+        }
+    }
+    std::printf("  clz32/ctz32/clz64, every count (%s): OK\n", FLAC_SOFT_CLZ ? "soft" : "builtin");
 }
 
 // ============================================================================
@@ -709,6 +775,8 @@ int main() {  // NOLINT(bugprone-exception-escape)
     test_flush_byte_counts();
     test_overflow_behavior();
     test_round_trip();
+    test_rice_unary_clz();
+    test_zero_count_helpers();
     test_rice_block_equivalence();
     test_rice_block_short_groups();
 
