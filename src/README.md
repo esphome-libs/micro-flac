@@ -186,6 +186,8 @@ The bit-stream primitives live in `bit_reader.h` as header-only `FLAC_ALWAYS_INL
 
 The decoder uses a platform-sized bit buffer: 64-bit on host/64-bit platforms (refilled 8 bytes at a time) and 32-bit on ESP32/32-bit platforms (refilled 4 bytes at a time). This avoids unnecessary 64-bit arithmetic on embedded targets while reducing refill frequency on desktop. The encoder's bit writer uses the same width. Hosts test the 32-bit one when `MICRO_FLAC_FORCE_32BIT_BUFFER` is defined globally, as CI's `embedded-paths` job does.
 
+On Xtensa, `decode_rice_partition()` hands most of a partition to `decode_rice_window()`, which reads codes from a 32-bit window over two loaded words instead (`FLAC_RICE_WINDOW`). `SSL`/`SRC` extracts the window at any bit position in two instructions, so it always holds 32 unread bits: a code of up to 31 bits takes one leading-zero count and one field extraction, with no fields split across a refill, and one check afterwards for whether to load the next word. The bit buffer's reader (`read_rice_sint_local()`) takes the longer codes and those near either end of the input buffer. The windowed loop has not been measured on RISC-V.
+
 ### CRC-16
 
 `update_crc16()` folds long runs a 32-bit word at a time (`crc16_fold()`) instead of looking up every byte. Squaring a polynomial over GF(2) doubles its exponents, so the generator P = x^16 + x^15 + x^2 + 1 raised to the power 32 is x^512 + x^480 + x^64 + 1, still a multiple of P. Subtracting multiples of it cancels each word by XORing it into the words 1, 14 and 16 further on: three XORs a word, whatever the byte order. The last whole block of 16 words goes through the byte-wise table, as do the bytes around the blocks and runs too short to gain.

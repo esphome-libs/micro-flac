@@ -34,6 +34,7 @@
 //      reproduction, or runs a torture battery with no args.
 
 #include "micro_flac/flac_decoder.h"
+#include "micro_flac/flac_encoder.h"
 #include <fuzzer/FuzzedDataProvider.h>
 
 #include <algorithm>
@@ -446,6 +447,43 @@ std::vector<uint8_t> make_flac_header(uint32_t sample_rate, uint8_t channels, ui
     return v;
 }
 
+// A valid 16-bit stereo stream of noise whose level rises block by block, so its Rice parameters
+// vary. The battery's random blobs already fail at their first metadata block, so only this stream
+// and its mutations reach the residual decoding.
+std::vector<uint8_t> make_encoded_stream() {
+    micro_flac::FLACEncoderOptions options;
+    options.block_size = 1024;
+    options.max_rice_partition_order = 3;
+    micro_flac::FLACEncoder encoder(micro_flac::PcmFormat(44100, 2, 16), options);
+
+    std::vector<uint8_t> stream(encoder.get_max_output_bytes());
+    size_t written = 0;
+    if (encoder.write_header(stream.data(), stream.size(), written) !=
+        micro_flac::FLAC_ENCODER_SUCCESS) {
+        std::abort();  // Else the mutations below would test nothing
+    }
+    stream.resize(written);
+
+    std::vector<uint8_t> frame(encoder.get_max_output_bytes());
+    alignas(int16_t) uint8_t pcm[1024 * 4];
+    uint32_t rng_state = 1;
+    for (int block = 0; block < 12; block++) {
+        for (size_t i = 0; i < sizeof(pcm); i += 2) {
+            const int16_t sample =
+                static_cast<int16_t>(static_cast<int32_t>(lcg_next(rng_state)) >> (28 - block));
+            std::memcpy(pcm + i, &sample, sizeof(sample));
+        }
+        size_t consumed = 0;
+        if (encoder.encode(pcm, sizeof(pcm), frame.data(), frame.size(), consumed, written) !=
+            micro_flac::FLAC_ENCODER_SUCCESS) {
+            std::abort();
+        }
+        stream.insert(stream.end(), frame.begin(),
+                      frame.begin() + static_cast<std::ptrdiff_t>(written));
+    }
+    return stream;
+}
+
 void mutate_in_place(std::vector<uint8_t>& buf, uint32_t& rng_state) {
     if (buf.empty())
         return;
@@ -641,6 +679,16 @@ int main(int argc, char** argv) {
         if ((i + 1) % 200 == 0) {
             std::printf("[fuzz] %d/%d random iterations ok\n", i + 1, kIterations);
         }
+    }
+
+    // The same number of mutations of a valid stream
+    const std::vector<uint8_t> stream = with_config_tail(make_encoded_stream(), 0);
+    LLVMFuzzerTestOneInput(stream.data(), stream.size());
+    uint32_t rng_state = 0xC0FFEEu;
+    for (int i = 0; i < kIterations; i++) {
+        std::vector<uint8_t> mutated = stream;
+        mutate_in_place(mutated, rng_state);
+        LLVMFuzzerTestOneInput(mutated.data(), mutated.size());
     }
 
     std::printf("[fuzz] standalone torture complete, no sanitizer failures\n");

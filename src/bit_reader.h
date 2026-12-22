@@ -21,6 +21,17 @@
 #include <cstddef>
 #include <cstdint>
 
+// 1 to decode Rice codes from a two-word window (decode_rice_window()) wherever the input allows.
+// Built around Xtensa's funnel shift; other targets keep the bit buffer. Define it to 1 to test the
+// loop on a host.
+#ifndef FLAC_RICE_WINDOW
+#if defined(__XTENSA__)
+#define FLAC_RICE_WINDOW 1
+#else
+#define FLAC_RICE_WINDOW 0
+#endif
+#endif
+
 #if FLAC_SOFT_CLZ
 // Read-only data the Rice loop reads every sample. On ESP-IDF, place it in
 // internal RAM: .rodata is in flash behind the cache, where other tasks can
@@ -280,9 +291,8 @@ static FLAC_ALWAYS_INLINE uint32_t read_uint_local(BitReaderLocal& s, uint8_t nu
 }
 
 // Read a Rice-coded signed integer using only the local state struct.
-// `mask` must equal `(1U << param) - 1` and is passed explicitly so the
-// caller can pin it to a register across the partition loop (the inlined
-// uint_mask otherwise tends to spill to the stack). `clz_table` comes from
+// `mask` must equal `(1U << param) - 1`. The caller computes it once, because
+// the inlined uint_mask tends to spill to the stack. `clz_table` comes from
 // rice_clz_table().
 // On out-of-data, sets *out_of_data=true and writes partial-progress info
 // into *unary_count_out and *binary_pending_out so the caller can persist
@@ -381,5 +391,128 @@ static FLAC_ALWAYS_INLINE int32_t read_rice_sint_local(BitReaderLocal& s, uint8_
     uint32_t value = (unary_count << param) | binary;
     return static_cast<int32_t>((value >> 1) ^ -(value & 1));
 }
+
+#if FLAC_RICE_WINDOW
+// ============================================================================
+// Windowed Rice loop
+// ============================================================================
+//
+// Decodes whole codes from a 32-bit window over two loaded words, `hi:lo`, that starts `pos` bits
+// into `hi`. See "Bitstream Reading" in src/README.md.
+
+// 32 bits from hi:lo, starting `pos` (0-31) bits into hi
+static FLAC_ALWAYS_INLINE uint32_t rice_window(uint32_t hi, uint32_t lo, uint32_t pos) {
+#if defined(__XTENSA__)
+    // SSL sets SAR = 32 - pos, and SRC shifts the pair right by it: correct for pos 0 too
+    uint32_t window;
+    __asm__("ssl %3\n\tsrc %0, %1, %2" : "=r"(window) : "r"(hi), "r"(lo), "r"(pos));
+    return window;
+#else
+    return (hi << pos) | ((lo >> 1) >> (31 - pos));  // NOLINT(readability-magic-numbers)
+#endif
+}
+
+// The top n (1-31) bits of x
+static FLAC_ALWAYS_INLINE uint32_t rice_top_bits(uint32_t x, uint32_t n) {
+#if defined(__XTENSA__)
+    uint32_t bits;  // Spares GCC's negation of n
+    __asm__("ssl %2\n\tsrl %0, %1" : "=r"(bits) : "r"(x), "r"(n));
+    return bits;
+#else
+    return x >> (32 - n);
+#endif
+}
+
+// Leading zeros, with 32 for zero
+static FLAC_ALWAYS_INLINE uint32_t rice_leading_zeros(uint32_t x) {
+#if defined(__XTENSA__)
+    uint32_t zeros;  // NSAU gives 32 for zero; GCC would still test for it here
+    __asm__("nsau %0, %1" : "=r"(zeros) : "r"(x));
+    return zeros;
+#else
+    return (x == 0) ? 32 : clz32(x);
+#endif
+}
+
+// A big-endian word at a 4-byte-aligned address
+static FLAC_ALWAYS_INLINE uint32_t rice_load_word(const aliased_uint32_t* p) {
+#if FLAC_LITTLE_ENDIAN
+    return __builtin_bswap32(*p);
+#else
+    return *p;
+#endif
+}
+
+// Input bytes needed on either side of buffer_index for decode_rice_window() to start. Behind it,
+// the bit buffer's unread bits begin up to BIT_BUFFER_BYTES back, and rounding down to a word takes
+// up to 3 more. Ahead of it, the first two words end up to 8 bytes on.
+static constexpr size_t RICE_WINDOW_MARGIN = BIT_BUFFER_BYTES + 4;
+static_assert(RICE_WINDOW_MARGIN >= BIT_BUFFER_BYTES + 3 && RICE_WINDOW_MARGIN >= 8,
+              "decode_rice_window() would load outside the input");
+
+// Decode codes into [out, out_end), out < out_end, until it is full, the input runs short, or a
+// code is longer than 31 bits. Returns the end of the output written; the caller reads the next
+// code with read_rice_sint_local(). Needs RICE_WINDOW_MARGIN bytes on both sides of
+// s.buffer_index. Out of line for its own register allocation.
+template <typename OutputT>
+static FLAC_HOT FLAC_NOINLINE OutputT* decode_rice_window(BitReaderLocal& s, OutputT* out,
+                                                          OutputT* out_end, uint32_t param) {
+    const uint8_t* const buffer_end = s.buffer + s.buffer_index + s.bytes_left;
+    // The first unread bit, as a byte and a bit in it
+    const uint8_t* const byte = s.buffer + s.buffer_index - ((s.bit_buffer_length + 7) / 8);
+    const uint32_t bit_in_byte = (0U - s.bit_buffer_length) & 7U;
+    const uint32_t misalignment = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(byte) & 3U);
+    const uint32_t end_misalignment =
+        static_cast<uint32_t>(reinterpret_cast<uintptr_t>(buffer_end) & 3U);
+
+    const aliased_uint32_t* next = reinterpret_cast<const aliased_uint32_t*>(byte - misalignment);
+    const aliased_uint32_t* const end =
+        reinterpret_cast<const aliased_uint32_t*>(buffer_end - end_misalignment);
+    uint32_t hi = rice_load_word(next++);
+    uint32_t lo = rice_load_word(next++);
+    uint32_t pos = (misalignment * 8) + bit_in_byte;
+
+    const uint32_t param_plus_2 = param + 2;
+    uint32_t stop_bit = 1U << param;
+#if defined(__XTENSA__)
+    // Hide that it is a power of two: MULL beats the two-instruction variable shift
+    __asm__("" : "+r"(stop_bit));
+#endif
+
+    while (true) {
+        do {
+            const uint32_t window = rice_window(hi, lo, pos);
+            const uint32_t quotient_minus_1 = rice_leading_zeros(window) - 1;
+            const uint32_t length = quotient_minus_1 + param_plus_2;
+            if (FLAC_UNLIKELY(length > 31)) {  // NOLINT(readability-magic-numbers)
+                goto done;
+            }
+            // The code's bits are its stop bit, worth one quotient, above its remainder
+            const uint32_t value = (quotient_minus_1 * stop_bit) + rice_top_bits(window, length);
+            pos += length;
+            *out++ = static_cast<int32_t>((value >> 1) ^ (0U - (value & 1)));
+            if (FLAC_UNLIKELY(out == out_end)) {
+                goto done;
+            }
+        } while (pos < 32);
+        if (FLAC_UNLIKELY(next >= end)) {
+            break;
+        }
+        hi = lo;
+        pos -= 32;
+        lo = rice_load_word(next++);
+    }
+
+done:
+    // Back to the bit buffer's form: at most the unread bits of one byte
+    const size_t index = static_cast<size_t>(reinterpret_cast<const uint8_t*>(next) - s.buffer) -
+                         8 + ((pos + 7) / 8);
+    s.bytes_left = static_cast<size_t>(buffer_end - s.buffer) - index;
+    s.buffer_index = index;
+    s.bit_buffer_length = (0U - pos) & 7U;
+    s.bit_buffer = s.buffer[index - 1];
+    return out;
+}
+#endif  // FLAC_RICE_WINDOW
 
 }  // namespace micro_flac

@@ -1789,17 +1789,7 @@ FLACDecoder::decode_rice_partition(OutputT* out_ptr, uint8_t rice_param, uint32_
     uint32_t unary_pending = 0;
     bool binary_pending = false;
 
-    // Precompute the Rice mask and try to pin it to a register across the loop.
-    // On Xtensa, GCC otherwise spills the mask to the stack and reloads it
-    // inside the inlined binary extraction on every sample (an extra l32i per
-    // residual on the hot path). Binding to a15m, the last callee-saved
-    // general-purpose register in the current window, keeps it live without
-    // displacing the bit-reader state that's already hot in registers.
-#if defined(__xtensa__) || defined(__XTENSA__)
-    register uint32_t rice_mask asm("a15") = (static_cast<uint32_t>(1) << rice_param) - 1;
-#else
     const uint32_t rice_mask = (static_cast<uint32_t>(1) << rice_param) - 1;
-#endif
     const uint8_t* clz_table = rice_clz_table();
 
     // If resuming mid-rice-read, finish that one sample on the resume path
@@ -1828,6 +1818,18 @@ FLACDecoder::decode_rice_partition(OutputT* out_ptr, uint8_t rice_param, uint32_
     }
 
     for (; sample_idx < partition_count; sample_idx++) {
+#if FLAC_RICE_WINDOW
+        if (FLAC_LIKELY(st.bytes_left >= RICE_WINDOW_MARGIN) &&
+            FLAC_LIKELY(st.buffer_index >= RICE_WINDOW_MARGIN)) {
+            sample_idx =
+                static_cast<uint32_t>(decode_rice_window(st, out_ptr + sample_idx,
+                                                         out_ptr + partition_count, rice_param) -
+                                      out_ptr);
+            if (sample_idx == partition_count) {
+                break;
+            }
+        }
+#endif
         int32_t val = read_rice_sint_local(st, rice_param, rice_mask, clz_table, &oo_d,
                                            &unary_pending, &binary_pending);
         if (FLAC_UNLIKELY(oo_d)) {
