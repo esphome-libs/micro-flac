@@ -38,3 +38,8 @@ add_executable(test_headerless test_headerless.cpp)
 target_link_libraries(test_headerless PRIVATE micro_flac)
 target_include_directories(test_headerless PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../src)
 add_test(NAME headerless COMMAND test_headerless)
+
+add_executable(test_pcm_packing test_pcm_packing.cpp)
+target_link_libraries(test_pcm_packing PRIVATE micro_flac)
+target_include_directories(test_pcm_packing PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../src)
+add_test(NAME pcm_packing COMMAND test_pcm_packing)

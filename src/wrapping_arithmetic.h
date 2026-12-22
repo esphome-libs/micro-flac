@@ -42,9 +42,6 @@ inline constexpr int32_t wsub32(int32_t a, int64_t b) {
 inline constexpr int32_t wshl32(int32_t a, uint32_t n) {
     return static_cast<int32_t>(static_cast<uint32_t>(a) << n);
 }
-inline constexpr int32_t wshr32(int32_t a, uint32_t n) {
-    return static_cast<int32_t>(static_cast<uint32_t>(a) >> n);
-}
 inline constexpr uint32_t u32(int32_t x) {
     return static_cast<uint32_t>(x);
 }

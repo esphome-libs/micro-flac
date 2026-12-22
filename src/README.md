@@ -42,7 +42,7 @@ Files are named for the FLAC concept they handle. A concept both directions touc
 
 - `alloc.h` - Memory allocation macros (`FLAC_MALLOC` / `FLAC_FREE`) with ESP-IDF PSRAM support
 - `compiler.h` - Compiler hints (optimization, inlining, branch prediction, aliasing) and bit buffer constants
-- `wrapping_arithmetic.h` - uint32_t-based wrapping arithmetic helpers (`wadd32`, `wsub32`, `wshl32`, `wshr32`, `u32`) for FLAC's modulo-2^bps semantics
+- `wrapping_arithmetic.h` - uint32_t-based wrapping arithmetic helpers (`wadd32`, `wsub32`, `wshl32`, `u32`) for FLAC's modulo-2^bps semantics
 
 ## Decode State Machine
 
@@ -237,19 +237,20 @@ An output buffer smaller than the frame gets as many whole interleaved frames as
 
 **Native output mode** (bytes per sample matches bit depth):
 
-- **16-bit mono**: Pointer-cast to `int16_t*`, 4-sample unrolled loop
-- **16-bit stereo**: Pointer-cast to `int16_t*`, 4-sample unrolled loop
+- **16-bit mono, 2-byte aligned**: Pointer-cast to `int16_t*`, 4-sample unrolled loop
+- **16-bit stereo, 2-byte aligned**: Pointer-cast to `int16_t*`, 4-sample unrolled loop
 - **24-bit stereo, 4-byte aligned**: Two frames packed into three `uint32_t` stores
-- **24-bit stereo**: Byte-by-byte little-endian packing, 2-sample unrolled loop
-- **General fallback**: Handles all other bit depths and channel counts (non-byte-aligned with LSB zero-padding)
+- **24-bit mono, 4-byte aligned**: Four samples packed into three `uint32_t` stores
+- **25-32-bit, 4-byte aligned**: The 32-bit output mode's paths
+- **Everything else**: One channel at a time, as native stores where the depth and alignment allow and bytes otherwise. Depths that are not whole bytes are zero-padded at the LSBs. Each pass covers a slice of 256 frames, because one over a whole large multichannel block would evict the output from the cache before the next channel's
 
-Native output is little-endian on every host. The `int16_t` and `uint32_t` paths store native words, so `write_samples()` takes them only on little-endian targets (`FLAC_LITTLE_ENDIAN`, compiler.h); big-endian targets use the byte-by-byte paths. The encoder's unpacking does the same in reverse: its 16-bit loads, aligned 24-bit word reads and 32-bit `memcpy` loads are little-endian only, and big-endian targets read bytes.
+Native output is little-endian on every host. In this mode the `int16_t`, `int32_t` and `uint32_t` paths, which store native words, are taken only on little-endian targets (`FLAC_LITTLE_ENDIAN`, compiler.h); big-endian targets write bytes. The encoder's unpacking does the same in reverse: its 16-bit loads, aligned 24-bit word reads and aligned 32-bit loads are little-endian only, and big-endian targets read bytes.
 
 **32-bit output mode** (all samples left-justified to 32 bits):
 
 - **32-bit mono**: Pointer-cast to `int32_t*`, shift in place
 - **32-bit stereo**: Pointer-cast to `int32_t*`, shift-and-interleave
-- **32-bit general**: Handles arbitrary channel counts
+- **Other channel counts**: One channel at a time in slices, as above
 
 32-bit output is native `int32_t` values (only the `int32_t*` `decode()` overload uses it), so it is in the host's byte order.
 

@@ -16,7 +16,7 @@
 /// @brief Interleaved PCM packing (decoder output) and unpacking (encoder input)
 ///
 /// Packing converts planar decoded samples to interleaved PCM, with fast paths
-/// for common formats (16-bit stereo/mono, 24-bit stereo, 32-bit output).
+/// for common formats (16-, 24- and 32-bit mono and stereo).
 /// Unpacking reads the encoder's packed input (PcmFormat's layout) into
 /// int32_t samples.
 
@@ -32,9 +32,9 @@ namespace micro_flac {
 
 /// @brief Write decoded block samples to an interleaved PCM output buffer
 ///
-/// Dispatches to optimized fast paths for common formats (16-bit stereo/mono,
-/// 24-bit stereo, 32-bit stereo/mono) and falls back to a general path for
-/// other configurations.
+/// Dispatches to fast paths for common formats in aligned buffers (16-, 24- and
+/// 32-bit mono and stereo) and writes every other configuration one channel at a
+/// time.
 ///
 /// Packs `count` interleaved frames starting at `block_samples`, so a caller
 /// outputs part of a block by offsetting `block_samples` to the first frame
