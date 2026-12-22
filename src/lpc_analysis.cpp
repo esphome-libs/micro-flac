@@ -171,7 +171,7 @@ FLAC_ALWAYS_INLINE void correlate_pair(const int32_t* w, uint32_t len, uint32_t 
 // The wide path keeps windowed samples within +/-(2^23 - 1): full precision
 // for a 24-bit stream (its 25-bit side channel gives up one bit). A product
 // is then under 2^46, and a signal of at most 65535 samples sums under 2^62
-// at every lag, so each product takes a plain 64-bit multiply-add.
+// at every lag: int64_t holds it without scaling.
 constexpr int32_t WIDE_WINDOWED_MAX = (int32_t{1} << 23) - 1;
 constexpr uint32_t WIDE_WINDOWED_BPS = 24;
 
@@ -253,6 +253,57 @@ void window_piece_wide(const LpcAutocorrelation& ac, const int32_t* x, uint32_t 
     }
 }
 
+#if FLAC_SPLIT_WIDE_LPC
+// The sum of at most LPC_KERNEL_SAMPLES products under 2^46, from its low 32 bits and from the sum
+// of each product's floor in units of 2^24. Every floor loses under one unit, so the true sum is
+// less than 2^32 above `high`'s, and its low bits then say how far.
+FLAC_ALWAYS_INLINE int64_t join_product_sums(uint32_t low, int32_t high) {
+    static_assert(LPC_KERNEL_SAMPLES <= 256, "the lost fractions must stay below 2^32");
+    const int64_t base = static_cast<int64_t>(high) * (int64_t{1} << 24);
+    return base + static_cast<int64_t>(low - static_cast<uint32_t>(base));
+}
+
+// A product's floor in units of 2^24, given one factor already shifted up by 8 bits
+FLAC_ALWAYS_INLINE int32_t product_high(int32_t shifted, int32_t b) {
+    return static_cast<int32_t>((static_cast<int64_t>(shifted) * b) >> 32);
+}
+
+// Every lag's sum over a windowed piece of at most LPC_KERNEL_SAMPLES. Two lags at a time, which
+// share the current sample's load and each other's partner, on 32-bit sums that need no carries.
+void correlate_wide(const int32_t* w, uint32_t len, uint32_t lags, int64_t* sums) {
+    uint32_t l = 0;
+    for (; l < lags; l += 2) {
+        const int32_t* near = w - l;
+        int32_t far_sample = near[-1];
+        uint32_t low0 = 0;
+        uint32_t low1 = 0;
+        int32_t high0 = 0;
+        int32_t high1 = 0;
+        for (uint32_t i = 0; i < len; i++) {
+            const int32_t x = w[i];
+            const int32_t shifted = x * 256;  // |x| < 2^23
+            const int32_t near_sample = near[i];
+            low0 += static_cast<uint32_t>(x) * static_cast<uint32_t>(near_sample);
+            high0 += product_high(shifted, near_sample);
+            low1 += static_cast<uint32_t>(x) * static_cast<uint32_t>(far_sample);
+            high1 += product_high(shifted, far_sample);
+            far_sample = near_sample;
+        }
+        sums[l] += join_product_sums(low0, high0);
+        sums[l + 1] += join_product_sums(low1, high1);
+    }
+    if (l == lags) {
+        const int32_t* partner = w - l;
+        uint32_t low = 0;
+        int32_t high = 0;
+        for (uint32_t i = 0; i < len; i++) {
+            low += static_cast<uint32_t>(w[i]) * static_cast<uint32_t>(partner[i]);
+            high += product_high(w[i] * 256, partner[i]);
+        }
+        sums[l] += join_product_sums(low, high);
+    }
+}
+#else
 // Every lag's sum over a windowed piece, in 64 bits (see WIDE_WINDOWED_MAX).
 void correlate_wide(const int32_t* w, uint32_t len, uint32_t lags, int64_t* sums) {
     for (uint32_t l = 0; l <= lags; l++) {
@@ -264,6 +315,7 @@ void correlate_wide(const int32_t* w, uint32_t len, uint32_t lags, int64_t* sums
         sums[l] += acc;
     }
 }
+#endif  // FLAC_SPLIT_WIDE_LPC
 
 // lpc_autocorrelation_update() on the wide path, piece by piece like the
 // narrow one. Out of line and entered once per call: inlined into the narrow
@@ -392,6 +444,11 @@ FLAC_ALWAYS_INLINE int64_t schur_reflection(int64_t num, int64_t den, bool wide)
     }
     return -((num * RC_ONE) / den);
 }
+
+#if FLAC_SPLIT_WIDE_LPC
+// LpcPredictor::split's limit on a prediction's magnitude: a 25-bit sample minus it fits 32 bits
+constexpr uint64_t SPLIT_PREDICTION_MAX = uint64_t{1} << 30;
+#endif
 
 // libFLAC's default coefficient precision cap for the residual dot product:
 // bps + precision + floor(log2(order)) <= 32 keeps order products of a
@@ -745,6 +802,14 @@ bool lpc_design(const LpcAutocorrelation& ac, uint32_t bps, uint32_t precision, 
     out.precision = coef_precision;
     out.shift = static_cast<uint32_t>((shift < 0) ? 0 : shift);
     out.wide = wide;
+#if FLAC_SPLIT_WIDE_LPC
+    uint64_t magnitudes = 0;
+    for (const int32_t c : out.coefficients) {
+        magnitudes += static_cast<uint64_t>((c < 0) ? -c : c);
+    }
+    // At most every sample at full scale, with its coefficient's sign
+    out.split = wide && ((magnitudes << (bps - 1)) >> out.shift) <= SPLIT_PREDICTION_MAX;
+#endif
     return true;
 }
 
@@ -854,6 +919,88 @@ void residuals_in_place_wide(const LpcPredictor& predictor, int32_t* x, uint32_t
     }
 }
 
+#if FLAC_SPLIT_WIDE_LPC
+// The wide dot product in two 32-bit sums. Each sample is split in place into its low SPLIT_BITS
+// bits and the rest, two int16_t halves in the word it came in. With 15-bit coefficients and 25-bit
+// samples, twelve products of either half stay under 2^30, so each sum is exact, and a multiply and
+// an add per product replace the carry chain that made GCC spill most of the loop on Xtensa.
+constexpr uint32_t SPLIT_BITS = 12;
+constexpr int32_t SPLIT_MASK = (int32_t{1} << SPLIT_BITS) - 1;
+static_assert((uint64_t{LPC_MAX_ORDER} << (LPC_PRECISION_MAX - 1 + SPLIT_BITS)) <=
+                      static_cast<uint64_t>(INT32_MAX) &&
+                  LPC_MAX_SUBFRAME_BPS - 1 - SPLIT_BITS <= SPLIT_BITS && SPLIT_BITS < 16,
+              "each half must fit int16_t, and its sum 32 bits");
+
+void split_samples(int32_t* work, uint32_t count) {
+    aliased_int16_t* halves = reinterpret_cast<aliased_int16_t*>(work);
+    for (uint32_t i = 0; i < count; i++) {
+        const int32_t x = work[i];
+        halves[static_cast<size_t>(i) * 2] = static_cast<int16_t>(x & SPLIT_MASK);
+        halves[(static_cast<size_t>(i) * 2) + 1] = static_cast<int16_t>(x >> SPLIT_BITS);
+    }
+}
+
+// predict_wide<TERMS>(c, at) >> shift for split samples, modulo 2^32. `at` points to the residual's
+// own sample.
+template <uint32_t TERMS, bool SHIFT_PAST_SPLIT>
+FLAC_ALWAYS_INLINE uint32_t predict_split(const int32_t* c, const aliased_int16_t* at,
+                                          uint32_t shift) {
+    int32_t low = 0;
+    int32_t high = 0;
+    FLAC_UNROLL(12)
+    for (int32_t j = 0; j < static_cast<int32_t>(TERMS); j++) {
+        low += c[j] * at[-2 - (2 * j)];
+        high += c[j] * at[-1 - (2 * j)];
+    }
+    // Both floor exactly: what `high` adds is a multiple of what is shifted out
+    if (SHIFT_PAST_SPLIT) {
+        return static_cast<uint32_t>((high + (low >> SPLIT_BITS)) >> (shift - SPLIT_BITS));
+    }
+    return (static_cast<uint32_t>(high) << (SPLIT_BITS - shift)) +
+           static_cast<uint32_t>(low >> shift);
+}
+
+// residuals_in_place_wide() on split samples, with the samples themselves at x. Exact when the
+// predictor's predictions stay within 2^30 (LpcPredictor::split).
+template <uint32_t TERMS, bool SHIFT_PAST_SPLIT>
+void residuals_in_place_split(const LpcPredictor& predictor, const int32_t* x, int32_t* work,
+                              uint32_t first, uint32_t m) {
+    const int32_t* const c = predictor.coefficients;
+    const uint32_t shift = predictor.shift;
+    const aliased_int16_t* halves = reinterpret_cast<const aliased_int16_t*>(work);
+    for (uint32_t i = m; i-- > first;) {
+        work[i] = static_cast<int32_t>(static_cast<uint32_t>(x[i]) -
+                                       predict_split<TERMS, SHIFT_PAST_SPLIT>(
+                                           c, halves + (2 * static_cast<size_t>(i)), shift));
+    }
+}
+
+template <uint32_t TERMS>
+void residuals_in_place_split(const LpcPredictor& predictor, const int32_t* x, int32_t* work,
+                              uint32_t first, uint32_t m) {
+    if (predictor.shift >= SPLIT_BITS) {
+        residuals_in_place_split<TERMS, true>(predictor, x, work, first, m);
+    } else {
+        residuals_in_place_split<TERMS, false>(predictor, x, work, first, m);
+    }
+}
+
+// Compute a split predictor's residuals for samples [first, m) of a piece in place in `work`, which
+// load_piece() has filled
+FLAC_NOINLINE void split_residuals(const LpcPredictor& predictor, const int32_t* samples,
+                                   int32_t* work, uint32_t first, uint32_t m) {
+    split_samples(work, LPC_MAX_ORDER + m);
+    int32_t* const x = work + LPC_MAX_ORDER;
+    if (predictor.order <= 4) {
+        residuals_in_place_split<4>(predictor, samples, x, first, m);
+    } else if (predictor.order <= 8) {
+        residuals_in_place_split<8>(predictor, samples, x, first, m);
+    } else {
+        residuals_in_place_split<LPC_MAX_ORDER>(predictor, samples, x, first, m);
+    }
+}
+#endif  // FLAC_SPLIT_WIDE_LPC
+
 // Load a piece behind the walk's history: work = [the previous
 // LPC_MAX_ORDER samples, the piece]. Returns how many of the piece's samples
 // are warmup (the signal's first `order`), which have no residuals, and
@@ -878,6 +1025,20 @@ uint64_t lpc_residual_sum(const LpcPredictor& predictor, LpcResidualState& state
                           const int32_t* samples, uint32_t m, int32_t* work) {
     const uint32_t first = load_piece(predictor, state, samples, m, work);
     const int32_t* const x = work + LPC_MAX_ORDER;
+#if FLAC_SPLIT_WIDE_LPC
+    if (predictor.split) {
+        split_residuals(predictor, samples, work, first, m);
+        uint64_t total = 0;
+        uint32_t seen = 0;
+        for (uint32_t i = first; i < m; i++) {
+            const uint32_t magnitude = abs_magnitude(x[i]);
+            total += magnitude;
+            seen |= magnitude;
+        }
+        state.in_range = state.in_range && (seen < static_cast<uint32_t>(LPC_WIDE_RESIDUAL_LIMIT));
+        return total;
+    }
+#endif
     if (predictor.wide) {
         if (predictor.order <= 4) {
             return sum_terms_wide<4>(predictor, x, first, m, state.in_range);
@@ -900,6 +1061,13 @@ const int32_t* lpc_residuals(const LpcPredictor& predictor, LpcResidualState& st
                              const int32_t* samples, uint32_t m, int32_t* work, uint32_t& count) {
     const uint32_t first = load_piece(predictor, state, samples, m, work);
     int32_t* const x = work + LPC_MAX_ORDER;
+#if FLAC_SPLIT_WIDE_LPC
+    if (predictor.split) {
+        split_residuals(predictor, samples, work, first, m);
+        count = m - first;
+        return x + first;
+    }
+#endif
     if (predictor.wide) {
         if (predictor.order <= 4) {
             residuals_in_place_wide<4>(predictor, x, first, m);

@@ -137,6 +137,18 @@
 #endif
 #endif
 
+// 1 to run the encoder's wide (17-24 bit) LPC sums in pairs of 32-bit sums instead of 64-bit ones
+// (see lpc_analysis.cpp). The output is identical. Only Xtensa has been measured to gain from it.
+// Define it to 1 globally (every file must agree: it adds a field to LpcPredictor) to test it on a
+// host.
+#ifndef FLAC_SPLIT_WIDE_LPC
+#if defined(__XTENSA__)
+#define FLAC_SPLIT_WIDE_LPC 1
+#else
+#define FLAC_SPLIT_WIDE_LPC 0
+#endif
+#endif
+
 // 64-bit little-endian hosts with cheap unaligned loads and stores. Xtensa
 // faults on them and RISC-V may trap, so embedded targets leave this undefined.
 #if (defined(__x86_64__) || defined(_M_X64) || defined(__aarch64__) || defined(_M_ARM64)) && \
@@ -149,8 +161,8 @@
 
 namespace micro_flac {
 
-// Types for reading and writing bytes more than one at a time. The buffer's real type is the
-// caller's, so these must be allowed to alias it.
+// Types for accessing memory whose real type is another, so they must be allowed to alias it: a
+// caller's bytes, or the halves of lpc_analysis.cpp's split samples.
 typedef int16_t FLAC_MAY_ALIAS aliased_int16_t;
 typedef int32_t FLAC_MAY_ALIAS aliased_int32_t;
 typedef uint32_t FLAC_MAY_ALIAS aliased_uint32_t;

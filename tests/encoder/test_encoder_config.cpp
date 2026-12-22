@@ -40,12 +40,13 @@
 ///   cmake -B build && cmake --build build
 ///   ./build/test_encoder_config
 
+#include "flac_format.h"
 #include "micro_flac/flac_decoder.h"
 #include "micro_flac/flac_encoder.h"
 #include "micro_flac/pcm_format.h"
 
 #ifndef MICRO_FLAC_ENCODER_DISABLE_LPC
-#include "lpc_analysis.h"  // Internal: the stereo search's joint autocorrelation
+#include "lpc_analysis.h"  // Internal: the joint autocorrelation and the split residuals
 #endif
 
 #include <cmath>
@@ -1584,6 +1585,64 @@ void check_stereo_autocorrelation() {
 }
 #endif
 
+#if !defined(MICRO_FLAC_ENCODER_DISABLE_LPC) && FLAC_SPLIT_WIDE_LPC
+// The split residual sum against the 64-bit one, for predictors designed from four 25-bit signals
+// of four tones each. The faster tones' coefficients take predictions past what 32 bits hold.
+// Samples at full scale, each of its coefficient's sign, then drive every predictor to its extreme.
+// A prediction that wraps still round trips, so only this catches a wrong LpcPredictor::split.
+void check_split_residuals() {
+    std::printf("\nSplit wide LPC residuals (against 64 bits):\n");
+    constexpr uint32_t BPS = LPC_MAX_SUBFRAME_BPS;
+    constexpr int32_t PEAK = (int32_t{1} << (BPS - 1)) - 1;
+    constexpr uint32_t N = 4096;
+    uint32_t split_count = 0;
+    uint32_t plain_count = 0;
+    bool same = true;
+    for (const double speed : {0.2, 0.5, 2.0, 3.3}) {
+        std::vector<int32_t> x(N);
+        for (uint32_t i = 0; i < N; i++) {
+            const double t = i * speed;
+            x[i] = static_cast<int32_t>(PEAK *
+                                        ((0.4 * std::sin(t / 9.7)) + (0.25 * std::sin(t / 6.1)) +
+                                         (0.2 * std::sin(t / 4.3)) + (0.15 * std::sin(t / 3.1))));
+        }
+        for (uint32_t order = 1; order <= LPC_MAX_ORDER; order++) {
+            int32_t work[LPC_WORK_SAMPLES];
+            LpcAutocorrelation ac{};
+            lpc_autocorrelation_begin_wide(ac, N, order, BPS);
+            lpc_autocorrelation_update(ac, x.data(), N, work);
+            LpcPredictor split{};
+            if (!lpc_design(ac, BPS, LPC_PRECISION_MAX, split)) {
+                continue;
+            }
+            (split.split ? split_count : plain_count)++;
+            LpcPredictor plain = split;
+            plain.split = false;
+            int32_t extreme[LPC_KERNEL_SAMPLES];
+            for (uint32_t i = 0; i < LPC_KERNEL_SAMPLES; i++) {
+                const uint32_t pos = i % (split.order + 1);
+                const bool low = pos < split.order && split.coefficients[split.order - 1 - pos] < 0;
+                extreme[i] = low ? -PEAK - 1 : PEAK;
+            }
+            for (const int32_t* samples :
+                 {static_cast<const int32_t*>(x.data()), static_cast<const int32_t*>(extreme)}) {
+                LpcResidualState a{};
+                LpcResidualState b{};
+                lpc_residual_begin(a);
+                lpc_residual_begin(b);
+                const uint64_t sum_a =
+                    lpc_residual_sum(split, a, samples, LPC_KERNEL_SAMPLES, work);
+                const uint64_t sum_b =
+                    lpc_residual_sum(plain, b, samples, LPC_KERNEL_SAMPLES, work);
+                same = same && a.in_range == b.in_range && sum_a == sum_b;
+            }
+        }
+    }
+    check_true("same sums and range checks", same);
+    check_true("predictors on both sides of the limit", split_count != 0 && plain_count != 0);
+}
+#endif
+
 // ============================================================================
 // Rice partitioning
 // ============================================================================
@@ -2025,6 +2084,9 @@ int main() {  // NOLINT(bugprone-exception-escape)
     check_lpc();
 #ifndef MICRO_FLAC_ENCODER_DISABLE_LPC
     check_stereo_autocorrelation();
+#if FLAC_SPLIT_WIDE_LPC
+    check_split_residuals();
+#endif
 #endif
     check_partitions();
     check_wasted_bits();
