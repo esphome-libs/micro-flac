@@ -316,15 +316,26 @@ jobs:
             echo "::endgroup::"
           done
 
-  # The leading-zero counts RISC-V builds without Zbb use (FLAC_SOFT_CLZ): the
-  # Rice decoder's byte table and the encoder's clz32()/clz64()/ctz32(), forced
-  # on in a host build. The host's bit buffer is 64 bits wide; test_bit_writer
-  # also runs the device's 32-bit rice_unary_clz(). The 1-byte streaming run
-  # resumes mid-Rice-code.
-  soft-clz:
-    name: "Test: soft clz (RISC-V without Zbb)"
+  # Code that only embedded targets compile, forced on in host builds:
+  # - The leading-zero counts of RISC-V without Zbb: the Rice decoder's byte
+  #   table and the encoder's clz32()/clz64()/ctz32()
+  # - The 32-bit bit buffer, which selects the bit writer without merged codes.
+  #   Every such target has it, so each leg forces it
+  # The 1-byte streaming run resumes mid-Rice-code.
+  embedded-paths:
+    name: "Test: ${{ matrix.name }}"
     runs-on: ubuntu-26.04
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: soft clz (RISC-V without Zbb)
+            flags: -DFLAC_SOFT_CLZ=1 -DMICRO_FLAC_FORCE_32BIT_BUFFER
+            symbols: LEADING_ZEROS_8
+          - name: 32-bit bit buffer
+            flags: -DMICRO_FLAC_FORCE_32BIT_BUFFER
+            symbols: ""
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -353,21 +364,32 @@ jobs:
         with:
           set: ffmpeg
 
-      - name: Build with FLAC_SOFT_CLZ=1
+      - name: Build with ${{ matrix.flags }}
+        env:
+          FLAGS: ${{ matrix.flags }}
         run: |
           for example in flac_to_wav wav_to_flac; do
             cmake -B host_examples/$example/build -DENABLE_SANITIZERS=ON -DENABLE_WERROR=ON \
-              -DCMAKE_CXX_FLAGS=-DFLAC_SOFT_CLZ=1 host_examples/$example
+              -DCMAKE_CXX_FLAGS="$FLAGS" host_examples/$example
             cmake --build host_examples/$example/build -j"$(nproc)"
           done
           for tests in encoder regression; do
-            cmake -B build-$tests -DENABLE_WERROR=ON -DCMAKE_CXX_FLAGS=-DFLAC_SOFT_CLZ=1 tests/$tests
+            cmake -B build-$tests -DENABLE_WERROR=ON -DCMAKE_CXX_FLAGS="$FLAGS" tests/$tests
             cmake --build build-$tests -j"$(nproc)"
           done
 
-      # The table exists only in soft builds: catches the flag not reaching the library.
-      - name: Check the soft paths are built
-        run: nm -C host_examples/flac_to_wav/build/flac_to_wav | grep -q LEADING_ZEROS_8
+      # Catches a flag that no longer does anything: the bit buffer's width, then symbols that only
+      # a build with the leg's flags has.
+      - name: Check the forced paths are built
+        env:
+          FLAGS: ${{ matrix.flags }}
+          SYMBOLS: ${{ matrix.symbols }}
+        run: |
+          c++ $FLAGS -Iinclude -include src/compiler.h -x c++ -dM -E /dev/null | grep 'BIT_BUFFER_BITS 32$'
+          nm -C host_examples/flac_to_wav/build/flac_to_wav host_examples/wav_to_flac/build/wav_to_flac > symbols.txt
+          for symbol in $SYMBOLS; do
+            grep "$symbol" symbols.txt
+          done
 
       - name: Unit and regression tests
         run: |
@@ -519,7 +541,7 @@ jobs:
       - test
       - encoder-test
       - encoder-switches
-      - soft-clz
+      - embedded-paths
       - decoder-regression
       - fuzz
       - esp-idf

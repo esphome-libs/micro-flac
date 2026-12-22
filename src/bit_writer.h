@@ -29,7 +29,7 @@
 
 namespace micro_flac {
 
-// The accumulator, one machine word (BIT_BUFFER_BITS) wide
+// The accumulator, BIT_BUFFER_BITS wide like the decoder's bit buffer
 #if BIT_BUFFER_BITS == 32
 using bit_writer_acc_t = uint32_t;
 #else
@@ -193,11 +193,21 @@ static FLAC_ALWAYS_INLINE void write_rice(BitWriterLocal& bw, int32_t residual, 
     }
 }
 
-// write_rice() for `count` residuals with no bounds checks: the caller must
-// have proven the output can hold them (see write_subframe()). The writer
-// state lives in locals for the whole block, and full bytes are drained only
-// when the next code does not fit. A code too long for the drained
-// accumulator takes the checked path. The bits are identical to write_rice().
+// Store a full accumulator, most significant byte first. By bytes: on Xtensa a byte swap and a word
+// store would save only one instruction, and need the alignment.
+static FLAC_ALWAYS_INLINE void store_accumulator(uint8_t* pos, bit_writer_acc_t acc) {
+    FLAC_UNROLL(8)
+    for (uint32_t i = 0; i < BIT_BUFFER_BYTES; i++) {
+        pos[i] = static_cast<uint8_t>(acc >> (BIT_BUFFER_BITS - 8 - (8 * i)));
+    }
+}
+
+// write_rice() for `count` residuals with no bounds check per code: the caller
+// must have proven the output can hold them (see write_subframe()). The writer
+// state lives in locals for the whole block. A code that does not fit the
+// accumulator is split over it and the next one, so inside the loop only full
+// accumulators are stored. A code of 32 bits or more takes the checked path.
+// The bits are identical to write_rice().
 static FLAC_ALWAYS_INLINE void write_rice_block_scalar(BitWriterLocal& bw, const int32_t* residuals,
                                                        uint32_t count, uint8_t k) {
     if (FLAC_UNLIKELY(bw.overflow)) {
@@ -205,9 +215,8 @@ static FLAC_ALWAYS_INLINE void write_rice_block_scalar(BitWriterLocal& bw, const
     }
 
     bit_writer_acc_t acc = bw.acc;
-    // Tracks free space rather than nbits, which saves two instructions per
-    // residual on Xtensa
-    uint32_t space = BIT_BUFFER_BITS - bw.nbits;
+    // Free bits, signed: negative once a code does not fit
+    int32_t space = static_cast<int32_t>(BIT_BUFFER_BITS - bw.nbits);
     uint8_t* pos = bw.pos;
     const uint32_t stop_bit = 1U << k;
     const uint32_t klow_mask = stop_bit - 1U;
@@ -215,58 +224,62 @@ static FLAC_ALWAYS_INLINE void write_rice_block_scalar(BitWriterLocal& bw, const
 
     // A pointer against a limit, not an index: at Xtensa's register ceiling,
     // the extra live value would spill the loop invariants.
+    const int32_t* rp = residuals;
     const int32_t* const residuals_end = residuals + count;
-    for (const int32_t* rp = residuals; rp != residuals_end; ++rp) {
-        const int32_t r = *rp;
-        // Zigzag, as in write_rice()
-        const uint32_t u =
-            // cppcheck-suppress shiftTooManyBitsSigned
-            // cppcheck-suppress shiftNegativeLHS
-            (static_cast<uint32_t>(r) << 1) ^ static_cast<uint32_t>(r >> 31);
-        const uint32_t q = u >> k;
+    while (rp != residuals_end) {
+        // Write codes until one needs more than an OR. Handling those outside this loop leaves it
+        // one taken branch per code and keeps their registers out of it.
+        bit_writer_acc_t code = 0;
+        do {
+            const int32_t r = *rp;
+            // Zigzag, as in write_rice()
+            const uint32_t u =
+                // cppcheck-suppress shiftTooManyBitsSigned
+                // cppcheck-suppress shiftNegativeLHS
+                (static_cast<uint32_t>(r) << 1) ^ static_cast<uint32_t>(r >> 31);
+            const uint32_t q = u >> k;
+            const uint32_t length = q + kp1;
+            // Testing q too catches the one length that wraps: INT32_MIN at k = 0
+            if (FLAC_UNLIKELY((q | length) >= 32)) {
+                break;
+            }
+            code = stop_bit | (u & klow_mask);
+            space -= static_cast<int32_t>(length);
+            if (space < 0) {
+                break;
+            }
+            acc |= code << static_cast<uint32_t>(space);
+        } while (++rp != residuals_end);
 
-        // Two branches rather than one negated condition, which GCC
-        // materializes as a value first. The first keeps q + kp1 from wrapping.
-        if (FLAC_UNLIKELY(q >= space) || FLAC_UNLIKELY(q + kp1 > space)) {
-            // Drain full bytes to maximize space, then retry once.
-            while (space <= BIT_BUFFER_BITS - 8) {
-                *pos++ = static_cast<uint8_t>(acc >> (BIT_BUFFER_BITS - 8));
-                acc = static_cast<bit_writer_acc_t>(acc << 8);
-                space += 8;
+        if (space < 0) {
+            // The code's top bits complete this accumulator, and the rest start the next
+            store_accumulator(pos, acc | (code >> static_cast<uint32_t>(-space)));
+            pos += BIT_BUFFER_BYTES;
+            space += BIT_BUFFER_BITS;
+            acc = code << static_cast<uint32_t>(space);
+            ++rp;
+        } else if (rp != residuals_end) {
+            // A long code
+            bw.acc = acc;
+            bw.nbits = BIT_BUFFER_BITS - static_cast<uint32_t>(space);
+            bw.pos = pos;
+            flush_full_bytes(bw);
+            write_rice(bw, *rp, k);
+            if (FLAC_UNLIKELY(bw.overflow)) {
+                return;
             }
-            if (q >= space || q + kp1 > space) {
-                // Long unary run: write this code through the checked path
-                bw.acc = acc;
-                bw.nbits = BIT_BUFFER_BITS - space;
-                bw.pos = pos;
-                write_zeros(bw, q);
-                write_uint(bw, 1, 1);
-                if (k > 0) {
-                    write_uint(bw, u & klow_mask, k);
-                }
-                if (FLAC_UNLIKELY(bw.overflow)) {
-                    return;
-                }
-                acc = bw.acc;
-                space = BIT_BUFFER_BITS - bw.nbits;
-                pos = bw.pos;
-                continue;
-            }
+            acc = bw.acc;
+            space = static_cast<int32_t>(BIT_BUFFER_BITS - bw.nbits);
+            pos = bw.pos;
+            ++rp;
         }
-
-        space -= q + kp1;
-        acc |= static_cast<bit_writer_acc_t>(stop_bit | (u & klow_mask)) << space;
     }
 
-    // Restore nbits < 8 and write the state back
-    while (space <= BIT_BUFFER_BITS - 8) {
-        *pos++ = static_cast<uint8_t>(acc >> (BIT_BUFFER_BITS - 8));
-        acc = static_cast<bit_writer_acc_t>(acc << 8);
-        space += 8;
-    }
+    // Back to nbits < 8
     bw.acc = acc;
-    bw.nbits = BIT_BUFFER_BITS - space;
+    bw.nbits = BIT_BUFFER_BITS - static_cast<uint32_t>(space);
     bw.pos = pos;
+    flush_full_bytes(bw);
 }
 
 // The merged path needs a 64-bit word and unaligned 8-byte stores, and is
@@ -300,8 +313,8 @@ static FLAC_ALWAYS_INLINE void rice_store_merged(uint64_t& acc, uint32_t& space,
 // write_rice_block_scalar() on a 64-bit accumulator, with the same bits.
 // Codes are merged four at a time (two for the long codes of a large k)
 // before they touch the accumulator, so its chain of dependent shifts runs
-// once per group, and the word is stored whole each time instead of drained
-// a byte at a time when full. A group that does not fit the word, and the
+// once per group, and every group ends in one 8-byte store, with no branch on
+// whether the word is full. A group that does not fit the word, and the
 // output's last bytes, where the 8-byte store could pass the end, go through
 // write_rice_block_scalar(). A store can leave up to 8 bytes past the block's
 // last one changed, always inside the buffer.
