@@ -50,6 +50,12 @@ target_link_libraries(test_encoder_config PRIVATE micro_flac)
 target_include_directories(test_encoder_config PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../src)
 target_compile_options(test_encoder_config PRIVATE -fno-access-control -O2 ${TEST_WARNINGS})
 
+add_executable(test_crc test_crc.cpp)
+target_link_libraries(test_crc PRIVATE micro_flac)
+target_include_directories(test_crc PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../src)
+target_compile_options(test_crc PRIVATE -O2 ${TEST_WARNINGS})
+
 enable_testing()
 add_test(NAME bit_writer COMMAND test_bit_writer)
 add_test(NAME encoder_config COMMAND test_encoder_config)
+add_test(NAME crc COMMAND test_crc)

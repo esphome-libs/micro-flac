@@ -377,7 +377,7 @@ cmake -B build && cmake --build build
 python3 test_flac_encoder.py
 ```
 
-Unit tests for the bit writer and the encoder's configuration and argument handling live in `tests/encoder`:
+Unit tests for the bit writer, the CRC-16 and the encoder's configuration and argument handling live in `tests/encoder`:
 
 ```bash
 cd tests/encoder

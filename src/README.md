@@ -22,7 +22,7 @@ Files are named for the FLAC concept they handle. A concept both directions touc
 - `frame_header.h` / `frame_header.cpp` - Parsing (`compute_frame_header_length()`, `parse_frame_header()`) and writing (`select_sample_rate_code()`, `select_bits_per_sample_code()`, `write_frame_header()`)
 - `pcm_packing.h` / `pcm_packing.cpp` - Packing decoded samples to interleaved PCM (`write_samples()`, see [Output](#output)) and unpacking the encoder's input (`unpack_channel()`, `unpack_stereo()`, `unpack_mid()`, `unpack_side()`, `unpack_sample()`, and the 4-byte `unpack_channel32()`, `unpack_stereo32()`, `unpack_mid32()` and `unpack_side32()`)
 - `bit_reader.h` / `bit_writer.h` - Header-only MSB-first bit-stream primitives on stack-local state (`BitReaderLocal`, `BitWriterLocal`), including Rice codes. Header-only so `FLAC_ALWAYS_INLINE` is honored at every call site
-- `crc.h` / `crc.cpp` - CRC-8 and CRC-16 lookup tables and functions
+- `crc.h` / `crc.cpp` - CRC-8 and CRC-16 functions (see [CRC-16](#crc-16))
 
 ### Decoder
 
@@ -185,6 +185,10 @@ CRC is not computed inside the writer. `write_frame_header()` runs `calculate_cr
 The bit-stream primitives live in `bit_reader.h` as header-only `FLAC_ALWAYS_INLINE` functions operating on a `BitReaderLocal` stack struct. Hoisting bit-reader state into a local struct lets the compiler keep it in registers across hot loops, avoiding aliasing-induced spills through the decoder's member fields.
 
 The decoder uses a platform-sized bit buffer: 64-bit on host/64-bit platforms (refilled 8 bytes at a time) and 32-bit on ESP32/32-bit platforms (refilled 4 bytes at a time). This avoids unnecessary 64-bit arithmetic on embedded targets while reducing refill frequency on desktop.
+
+### CRC-16
+
+`update_crc16()` folds long runs a 32-bit word at a time (`crc16_fold()`) instead of looking up every byte. Squaring a polynomial over GF(2) doubles its exponents, so the generator P = x^16 + x^15 + x^2 + 1 raised to the power 32 is x^512 + x^480 + x^64 + 1, still a multiple of P. Subtracting multiples of it cancels each word by XORing it into the words 1, 14 and 16 further on: three XORs a word, whatever the byte order. The last whole block of 16 words goes through the byte-wise table, as do the bytes around the blocks and runs too short to gain.
 
 ### Leading-Zero Counts Without Zbb
 
