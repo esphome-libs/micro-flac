@@ -38,7 +38,8 @@
  *   cycles at distance 1 and one at distance 2
  * - loads are issued at least 3 instructions before their first use and products at least 2
  *   before theirs, except in order 10, whose two temps leave four one-cycle load stalls per
- *   sample on LX6 (none on LX7); everything else runs stall-free on both cores
+ *   sample on LX6 (none on LX7); everything else runs stall-free on both cores, not counting
+ *   STORE_BARRIER
  * - each sample's first product is written straight into the accumulator (no clearing), and
  *   the next sample's first input is loaded at the end of the current iteration
  *
@@ -133,6 +134,7 @@ restore_lpc_32bit_asm:
     sra a4, a4                     // sum >>= shift
     add a4, a5, a4                 // Add prediction to residual
     s32i a4, a2, 0                 // Store result (next iteration multiplies it)
+    STORE_BARRIER
 .Lloop_1_end:
     j .Ldone
 
@@ -156,6 +158,7 @@ restore_lpc_32bit_asm:
     sra a3, a3                     // sum >>= shift
     add a6, a6, a3                 // Add prediction
     s32i a6, a2, 8                 // Store back
+    STORE_BARRIER
     addi a2, a2, 4
 .Lloop_2_end:
     j .Ldone
@@ -188,6 +191,7 @@ restore_lpc_32bit_asm:
     sra a3, a3
     add a5, a5, a3
     s32i a5, a2, 12
+    STORE_BARRIER
     l32i a4, a2, 4                 // Next sample's buffer[0]
     addi a2, a2, 4
 .Lloop_3_end:
@@ -227,6 +231,7 @@ restore_lpc_32bit_asm:
     sra a3, a3
     add a6, a6, a3
     s32i a6, a2, 16
+    STORE_BARRIER
     l32i a4, a2, 4                 // Next sample's buffer[0]
     addi a2, a2, 4
 .Lloop_4_end:
@@ -271,6 +276,7 @@ restore_lpc_32bit_asm:
     sra a3, a3
     add a4, a4, a3
     s32i a4, a2, 20
+    STORE_BARRIER
     l32i a4, a2, 4                 // Next sample's buffer[0]
     addi a2, a2, 4
 .Lloop_5_end:
@@ -320,6 +326,7 @@ restore_lpc_32bit_asm:
     sra a3, a3
     add a5, a5, a3
     s32i a5, a2, 24
+    STORE_BARRIER
     l32i a4, a2, 4                 // Next sample's buffer[0]
     addi a2, a2, 4
 .Lloop_6_end:
@@ -374,6 +381,7 @@ restore_lpc_32bit_asm:
     sra a3, a3
     add a6, a6, a3
     s32i a6, a2, 28
+    STORE_BARRIER
     l32i a4, a2, 4                 // Next sample's buffer[0]
     addi a2, a2, 4
 .Lloop_7_end:
@@ -433,6 +441,7 @@ restore_lpc_32bit_asm:
     sra a3, a3
     add a4, a4, a3
     s32i a4, a2, 32
+    STORE_BARRIER
     l32i a4, a2, 4                 // Next sample's buffer[0]
     addi a2, a2, 4
 .Lloop_8_end:
@@ -497,6 +506,7 @@ restore_lpc_32bit_asm:
     sra a3, a3
     add a5, a5, a3
     s32i a5, a2, 36
+    STORE_BARRIER
     l32i a4, a2, 4                 // Next sample's buffer[0]
     addi a2, a2, 4
 .Lloop_9_end:
@@ -560,6 +570,7 @@ restore_lpc_32bit_asm:
     sra a3, a3
     add a4, a4, a3
     s32i a4, a2, 40
+    STORE_BARRIER
     l32i a4, a2, 4                 // Next sample's buffer[0]
     l32i a5, a2, 8                 // Next sample's buffer[1]
     addi a2, a2, 4
@@ -639,6 +650,7 @@ restore_lpc_32bit_asm:
     sra a3, a3
     add a5, a5, a3
     s32i a5, a2, 40
+    STORE_BARRIER
     l32i a4, a2, 0                 // Next sample's buffer[0]
 .Lloop_11_end:
     j .Ldone
@@ -721,6 +733,7 @@ restore_lpc_32bit_asm:
     sra a3, a3
     add a4, a4, a3
     s32i a4, a2, 44
+    STORE_BARRIER
     l32i a4, a2, 0                 // Next sample's buffer[0]
 .Lloop_12_end:
     j .Ldone
@@ -767,6 +780,7 @@ restore_lpc_32bit_asm:
     add a9, a9, a6                  // Add prediction
     addi a3, a3, -1                 // Decrement outer loop counter
     s32i a9, a8, 0                  // Store result
+    STORE_BARRIER
     bnez a3, .Louter_generic
     j .Ldone
 

@@ -39,7 +39,7 @@
  * - l32i/l16si results: one-cycle stall at distance 1 on LX7 (ESP32-S3); on LX6 (ESP32) two
  *   cycles at distance 1 and one at distance 2
  * - loads are issued at least 3 instructions before their first use and products at least 2
- *   before theirs, so the loops run stall-free on both cores
+ *   before theirs, so the loops run stall-free on both cores, not counting STORE_BARRIER
  * - each sample's first product is written straight into the accumulator (no clearing), and
  *   the next sample's first input is loaded at the end of the current iteration
  * - MAC 0 can never carry, so it also skips the carry check
@@ -177,6 +177,7 @@ restore_lpc_64bit_asm:
     src a5, a4, a3                 // (acc_high:acc_low) >> shift
     add a5, a6, a5
     s32i a5, a2, 0                 // Store result (next iteration multiplies it)
+    STORE_BARRIER
 .L64_loop_1_end:
     j .L64_done
 
@@ -206,6 +207,7 @@ restore_lpc_64bit_asm:
     src a7, a4, a3                 // (acc_high:acc_low) >> shift
     add a5, a5, a7
     s32i a5, a2, 8
+    STORE_BARRIER
     l32i a5, a2, 4                 // Next sample's buffer[0]
     addi a2, a2, 4
 .L64_loop_2_end:
@@ -244,6 +246,7 @@ restore_lpc_64bit_asm:
     src a7, a4, a3                 // (acc_high:acc_low) >> shift
     add a6, a6, a7
     s32i a6, a2, 12
+    STORE_BARRIER
     l32i a5, a2, 4                 // Next sample's buffer[0]
     addi a2, a2, 4
 .L64_loop_3_end:
@@ -289,6 +292,7 @@ restore_lpc_64bit_asm:
     src a7, a4, a3                 // (acc_high:acc_low) >> shift
     add a5, a5, a7
     s32i a5, a2, 16
+    STORE_BARRIER
     l32i a5, a2, 4                 // Next sample's buffer[0]
     addi a2, a2, 4
 .L64_loop_4_end:
@@ -341,6 +345,7 @@ restore_lpc_64bit_asm:
     src a7, a4, a3                 // (acc_high:acc_low) >> shift
     add a6, a6, a7
     s32i a6, a2, 20
+    STORE_BARRIER
     l32i a5, a2, 4                 // Next sample's buffer[0]
     addi a2, a2, 4
 .L64_loop_5_end:
@@ -400,6 +405,7 @@ restore_lpc_64bit_asm:
     src a7, a4, a3                 // (acc_high:acc_low) >> shift
     add a5, a5, a7
     s32i a5, a2, 24
+    STORE_BARRIER
     l32i a5, a2, 4                 // Next sample's buffer[0]
     addi a2, a2, 4
 .L64_loop_6_end:
@@ -466,6 +472,7 @@ restore_lpc_64bit_asm:
     src a7, a4, a3                 // (acc_high:acc_low) >> shift
     add a6, a6, a7
     s32i a6, a2, 28
+    STORE_BARRIER
     l32i a5, a2, 4                 // Next sample's buffer[0]
     addi a2, a2, 4
 .L64_loop_7_end:
@@ -539,6 +546,7 @@ restore_lpc_64bit_asm:
     src a7, a4, a3                 // (acc_high:acc_low) >> shift
     add a5, a5, a7
     s32i a5, a2, 32
+    STORE_BARRIER
     l32i a5, a2, 4                 // Next sample's buffer[0]
     addi a2, a2, 4
 .L64_loop_8_end:
@@ -623,6 +631,7 @@ restore_lpc_64bit_asm:
     src a7, a4, a3                 // (acc_high:acc_low) >> shift
     add a6, a6, a7
     s32i a6, a2, 36
+    STORE_BARRIER
     l32i a5, a2, 4                 // Next sample's buffer[0]
     addi a2, a2, 4
 .L64_loop_9_end:
@@ -714,6 +723,7 @@ restore_lpc_64bit_asm:
     src a7, a4, a3                 // (acc_high:acc_low) >> shift
     add a5, a5, a7
     s32i a5, a2, 40
+    STORE_BARRIER
     l32i a5, a2, 4                 // Next sample's buffer[0]
     addi a2, a2, 4
 .L64_loop_10_end:
@@ -812,6 +822,7 @@ restore_lpc_64bit_asm:
     src a7, a4, a3                 // (acc_high:acc_low) >> shift
     add a6, a6, a7
     s32i a6, a2, 44
+    STORE_BARRIER
     l32i a5, a2, 4                 // Next sample's buffer[0]
     addi a2, a2, 4
 .L64_loop_11_end:
@@ -917,6 +928,7 @@ restore_lpc_64bit_asm:
     src a7, a4, a3                 // (acc_high:acc_low) >> shift
     add a5, a5, a7
     s32i a5, a2, 48
+    STORE_BARRIER
     l32i a5, a2, 4                 // Next sample's buffer[0]
     addi a2, a2, 4
 .L64_loop_12_end:
@@ -968,6 +980,7 @@ restore_lpc_64bit_asm:
     addi a7, a7, -1                // Decrement outer loop counter
     add a15, a15, a13              // Add prediction
     s32i a15, a14, 0               // Store result
+    STORE_BARRIER
     bnez a7, .L64_outer_generic
     j .L64_done
 
