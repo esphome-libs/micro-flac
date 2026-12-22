@@ -28,7 +28,7 @@ Files are named for the FLAC concept they handle. A concept both directions touc
 
 - `flac_decoder.cpp` - State machine, container detection, header/metadata parsing, subframe and residual decoding
 - `decorrelation.h` / `decorrelation.cpp` - `apply_channel_decorrelation()` for the LEFT_SIDE, RIGHT_SIDE, and MID_SIDE joint stereo modes
-- `lpc.h` / `lpc.cpp` - Overflow detection and 32-bit/64-bit LPC restoration
+- `lpc.h` / `lpc.cpp` - LPC restoration, with its overflow detection and 32-bit/64-bit loops, and fixed-predictor restoration
 - `xtensa/lpc_xtensa.h`, `xtensa/lpc_32_xtensa.S`, `xtensa/lpc_64_xtensa.S` - LPC restoration in Xtensa assembly (ESP32 and ESP32-S3 only)
 
 ### Encoder
@@ -200,6 +200,10 @@ RISC-V chips without the Zbb extension have no count-leading-zeros instruction, 
 - **The encoder** calls `clz32()`, `clz64()` and `ctz32()`: the Rice parameter estimates, LPC quantization and order selection (`floor_log2()`), and wasted bits (`ctz32()`). With `FLAC_SOFT_CLZ`, `clz32()` is a branchless binary search (`sltu`/`sll`/`add`), `clz64()` branches on the high word, and `ctz32()` takes `clz32()` of the lowest set bit.
 
 Xtensa (`NSAU`), Zbb, x86 and ARM keep the builtins, and new code counts leading zeros through these helpers, never `__builtin_clz`. Every argument must be nonzero, as for the builtins; asserts check it on hosts and compile out on ESP-IDF, which builds the library with `NDEBUG`. Define `FLAC_SOFT_CLZ=1` globally to run the soft paths in a host build; CI's `embedded-paths` job does, and `test_bit_writer` covers `rice_unary_clz()` at both bit buffer widths.
+
+### Fixed-Predictor Restoration
+
+`restore_fixed()` runs the encoder's difference cascade backwards instead of applying the predictor's coefficients: order 1 adds each residual to the sample before, and each order above adds one more running sum ahead of that. With only additions, it is exact modulo 2^32, or 2^64 for the 33-bit side channel, so it needs no overflow analysis.
 
 ### LPC Accumulator Type Selection
 

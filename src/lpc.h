@@ -13,10 +13,10 @@
 // limitations under the License.
 
 /// @file lpc.h
-/// @brief FLAC Linear Predictive Coding (LPC) restoration
+/// @brief Restoration of FLAC's LPC and fixed-predictor subframes
 ///
-/// Provides the LPC restoration function for FLAC decoding. Automatically selects
-/// between 32-bit and 64-bit arithmetic based on overflow analysis.
+/// LPC restoration selects between 32-bit and 64-bit arithmetic based on overflow
+/// analysis.
 
 #pragma once
 
@@ -55,5 +55,14 @@ void restore_lpc(int32_t* sub_frame_buffer, size_t num_of_samples, uint32_t bits
 /// @param shift Right shift amount to apply after prediction
 void restore_lpc(int64_t* sub_frame_buffer, size_t num_of_samples, uint32_t bits_per_sample,
                  const int16_t* coefs, uint32_t order, int32_t shift);
+
+/// @brief Restore a fixed predictor's subframe (RFC 9639 §9.2.5) without multiplying
+///
+/// @tparam SampleT int32_t, or int64_t for a 33-bit side channel
+/// @param buffer Warm-up samples followed by residuals (modified in-place)
+/// @param num_of_samples Total number of samples in the buffer, at least `order`
+/// @param order Predictor order (0-4)
+template <typename SampleT>
+void restore_fixed(SampleT* buffer, size_t num_of_samples, uint32_t order);
 
 }  // namespace micro_flac

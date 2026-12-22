@@ -144,17 +144,6 @@ static constexpr uint8_t SUBFRAME_HEADER_BITS = 8;
 /// @brief Highest fixed-predictor order (Section 9.2.5)
 static constexpr uint8_t MAX_FIXED_ORDER = 4;
 
-/// @brief Fixed-predictor coefficients (Section 9.2.5), oldest sample first
-///
-/// Indexed by order. Order 0 has no coefficients and is nullptr.
-static constexpr int16_t FIXED_COEFFICIENTS_1[] = {1};
-static constexpr int16_t FIXED_COEFFICIENTS_2[] = {-1, 2};
-static constexpr int16_t FIXED_COEFFICIENTS_3[] = {1, -3, 3};
-static constexpr int16_t FIXED_COEFFICIENTS_4[] = {-1, 4, -6, 4};
-static constexpr const int16_t* FIXED_COEFFICIENTS[] = {nullptr, FIXED_COEFFICIENTS_1,
-                                                        FIXED_COEFFICIENTS_2, FIXED_COEFFICIENTS_3,
-                                                        FIXED_COEFFICIENTS_4};
-
 /// @brief LPC subframe field widths (Section 9.2.6): precision minus one, then shift
 static constexpr uint8_t LPC_PRECISION_BITS = 4;
 static constexpr uint8_t LPC_SHIFT_BITS = 5;
