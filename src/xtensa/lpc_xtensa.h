@@ -15,8 +15,8 @@
 /// @file lpc_xtensa.h
 /// @brief Xtensa assembly LPC platform detection and function declarations
 ///
-/// Detects Xtensa hardware features (MULL, MULSH, hardware loops) and declares
-/// optimized 32-bit and 64-bit LPC restoration assembly functions for ESP32/ESP32-S3.
+/// Detects Xtensa hardware features (MAC16, MULL, CLAMPS, hardware loops) and declares the LPC
+/// restoration assembly functions for ESP32/ESP32-S3.
 /// Also defines STORE_BARRIER, which the assembly puts after every store.
 
 #pragma once
@@ -27,20 +27,12 @@
 
 #ifdef __XTENSA__
 #include <xtensa/config/core-isa.h>
-#include <xtensa/config/core-matmap.h>
 
 // Enable assembly optimization if we have the required Xtensa features
-// The assembly uses MULL (multiply) and SSR (shift amount register) instructions
-#if ((XCHAL_HAVE_LOOPS == 1) && (XCHAL_HAVE_MUL32 == 1) && (XCHAL_HAVE_MUL32_HIGH == 1) && \
-     !defined(MICRO_FLAC_DISABLE_XTENSA_ASM))
+// (the ESP32 and ESP32-S3; the ESP32-S2 has neither hardware loops nor MAC16)
+#if ((XCHAL_HAVE_LOOPS == 1) && (XCHAL_HAVE_MUL32 == 1) && (XCHAL_HAVE_MAC16 == 1) && \
+     (XCHAL_HAVE_CLAMPS == 1) && !defined(MICRO_FLAC_DISABLE_XTENSA_ASM))
 #define FLAC_LPC_XTENSA_ENABLED 1
-#endif
-
-// ESP32-S2 and ESP32-S3 (Xtensa LX7) supports the saltu instruction for branchless carry detection.
-// ESP32 (Xtensa LX6) does not have saltu and must use a conditional branch instead.
-// This checks the core-isa.h hardware version and only enables it for LX7 processors.
-#if XCHAL_HW_VERSION >= 270000
-#define FLAC_LPC_HAVE_SALTU 1
 #endif
 
 #ifdef __ASSEMBLER__
@@ -69,44 +61,47 @@ extern "C" {
 
 #if (FLAC_LPC_XTENSA_ENABLED == 1)
 
-/// @brief Optimized 32-bit assembly implementation of linear prediction restoration for FLAC
-/// decoding
+/// @brief LPC restoration on the MAC16 unit, for samples that fit in 16 bits
 ///
-/// @param buffer Pointer to sub_frame_buffer (int32_t*) - contains warm-up samples followed by
-/// residuals
-/// @param num_samples Total number of samples in the buffer
-/// @param coefficients Pointer to LPC coefficients array (int16_t*; loaded via l16si which
-///                     sign-extends transparently into a 32-bit register for mull)
-/// @param order Number of coefficients (predictor order)
-/// @param shift Shift amount for the prediction
-///
-/// @note This function modifies the buffer in-place, replacing residuals with
-///       restored sample values.
-/// @note Optimized for orders 1-12 with fully unrolled loops; uses a generic
-///       loop for higher orders.
-void restore_lpc_32bit_asm(int32_t* buffer, size_t num_samples, const int16_t* coefficients,
-                           uint32_t order, int32_t shift);
+/// @param window The first `taps` samples, restored, followed by `count` residuals (restored
+/// in-place)
+/// @param count Residuals to restore (at least 1)
+/// @param coefficients `taps` coefficients, oldest sample's first; 4-byte aligned
+/// @param taps 4, 6, 8, 10 or 12
+/// @param shift Prediction shift (0-15)
+/// @return How many residuals were restored: `count`, or up to and including the first sample that
+/// does not fit in 16 bits
+/// @note The first `taps` samples must fit in 16 bits, and every prediction before the shift in 32.
+size_t restore_lpc_mac16_narrow_asm(int32_t* window, size_t count, const int16_t* coefficients,
+                                    uint32_t taps, uint32_t shift);
 
-/// @brief Optimized 64-bit assembly implementation of linear prediction restoration for FLAC
-/// decoding
+/// @brief LPC restoration on the MAC16 unit, for any 32-bit samples
 ///
-/// This function uses MULL and MULSH instructions to perform 64-bit arithmetic
-/// for high-resolution audio where 32-bit arithmetic could overflow.
+/// Takes and leaves restored samples split into two signed 16-bit halves: x ^ 0x8000.
 ///
-/// @param buffer Pointer to the sub-frame buffer (int32_t*). The first 'order' samples
-///               should contain the warm-up samples, and the remaining samples contain
-///               the residuals that will be restored in-place.
-/// @param num_samples Total number of samples in the buffer (including warm-up samples)
-/// @param coefficients Pointer to the array of LPC coefficients
-/// @param order Number of coefficients (predictor order)
-/// @param shift Right shift amount to apply after accumulation (0-31)
+/// @param window The first `taps` samples, split, followed by `count` residuals (not split),
+/// restored in-place as split samples
+/// @param count Residuals to restore (at least 1)
+/// @param coefficients `taps` coefficients, oldest sample's first; 4-byte aligned
+/// @param taps 4, 6, 8, 10, 12, 16, 20, 24, 28 or 32
+/// @param shift Prediction shift (0-15)
+/// @param bias The coefficients' sum times 2^(15 - shift), modulo 2^32
+void restore_lpc_mac16_split_asm(int32_t* window, size_t count, const int16_t* coefficients,
+                                 uint32_t taps, uint32_t shift, uint32_t bias);
+
+/// @brief restore_lpc_mac16_split_asm() for a side channel whose samples may need 33 bits
 ///
-/// @note This function modifies the buffer in-place, replacing residuals with
-///       restored sample values.
-/// @note Optimized for orders 1-12 with fully unrolled loops; uses a generic
-///       loop for higher orders.
-void restore_lpc_64bit_asm(int32_t* buffer, size_t num_samples, const int16_t* coefficients,
-                           uint32_t order, int32_t shift);
+/// @param window As for restore_lpc_mac16_split_asm(): the first `taps` samples must fit in 32 bits
+/// @param count Residuals to restore (at least 1)
+/// @param coefficients `taps` coefficients, oldest sample's first; 4-byte aligned. Their absolute
+/// values must add up to less than 2^(14 + shift)
+/// @param taps 4, 6, 8, 10 or 12
+/// @param shift Prediction shift (0-15)
+/// @param bias The coefficients' sum times 2^(15 - shift), modulo 2^32
+/// @return How many residuals were restored: `count`, or those before the first sample that needs
+/// 33 bits, whose residual and all later ones are left alone
+size_t restore_lpc_mac16_side_asm(int32_t* window, size_t count, const int16_t* coefficients,
+                                  uint32_t taps, uint32_t shift, uint32_t bias);
 
 #endif  // FLAC_LPC_XTENSA_ENABLED
 

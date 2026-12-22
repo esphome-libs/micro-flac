@@ -681,9 +681,9 @@ private:
 
     // LPC coefficient *values* fit in int16_t: FLAC spec bounds coefficient precision to
     // <= 15 bits (RFC 9639 §9.2.6), so values are in [-16384, 16383]. Storing them as
-    // int16_t halves this array from 128 bytes to 64 bytes per decoder instance. The
-    // Xtensa LPC assembly loads coefs via `l16si` (sign-extends to 32-bit transparently);
-    // C++ fallbacks rely on implicit int16_t -> int32_t promotion in the multiply step.
+    // int16_t halves this array from 128 bytes to 64 bytes per decoder instance. The MAC16
+    // loops take them two to a register, from an aligned copy; the C++ loops rely on
+    // implicit int16_t -> int32_t promotion in the multiply step.
     struct LpcState {
         int16_t coefs[32]{};    // LPC coefficients (precision <= 15 bits => fits int16_t)
         uint32_t order{0};      // Prediction order

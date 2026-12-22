@@ -32,8 +32,7 @@ function(flac_get_sources SOURCE_DIR)
 
     # Xtensa assembly sources (ESP-IDF only)
     set(FLAC_XTENSA_SOURCES
-        ${SOURCE_DIR}/src/xtensa/lpc_32_xtensa.S
-        ${SOURCE_DIR}/src/xtensa/lpc_64_xtensa.S
+        ${SOURCE_DIR}/src/xtensa/lpc_mac16_xtensa.S
         PARENT_SCOPE
     )
 endfunction()

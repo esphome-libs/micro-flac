@@ -49,7 +49,7 @@ menu "microFLAC"
             Enable Xtensa assembly optimizations for LPC prediction
             restoration.
 
-            Uses MULL/MULSH and hardware loop instructions on ESP32 and
+            Uses MAC16 and hardware loop instructions on ESP32 and
             ESP32-S3 for significantly faster decoding. Only available
             on Xtensa-based targets.
 
