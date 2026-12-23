@@ -450,6 +450,10 @@ static constexpr size_t RICE_WINDOW_MARGIN = BIT_BUFFER_BYTES + 4;
 static_assert(RICE_WINDOW_MARGIN >= BIT_BUFFER_BYTES + 3 && RICE_WINDOW_MARGIN >= 8,
               "decode_rice_window() would load outside the input");
 
+// Largest parameter worth trying decode_rice_window() for. Above it, so many codes are longer than
+// 31 bits that the calls cost more than they save.
+static constexpr uint8_t RICE_WINDOW_MAX_PARAM = 28;
+
 // Decode codes into [out, out_end), out < out_end, until it is full, the input runs short, or a
 // code is longer than 31 bits. Returns the end of the output written; the caller reads the next
 // code with read_rice_sint_local(). Needs RICE_WINDOW_MARGIN bytes on both sides of

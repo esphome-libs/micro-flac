@@ -1819,7 +1819,8 @@ FLACDecoder::decode_rice_partition(OutputT* out_ptr, uint8_t rice_param, uint32_
 
     for (; sample_idx < partition_count; sample_idx++) {
 #if FLAC_RICE_WINDOW
-        if (FLAC_LIKELY(st.bytes_left >= RICE_WINDOW_MARGIN) &&
+        if (FLAC_LIKELY(rice_param <= RICE_WINDOW_MAX_PARAM) &&
+            FLAC_LIKELY(st.bytes_left >= RICE_WINDOW_MARGIN) &&
             FLAC_LIKELY(st.buffer_index >= RICE_WINDOW_MARGIN)) {
             sample_idx =
                 static_cast<uint32_t>(decode_rice_window(st, out_ptr + sample_idx,
