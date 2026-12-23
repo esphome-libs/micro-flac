@@ -66,6 +66,7 @@ python3 test_flac_decoder.py --mode partial              # Output buffers smalle
 cd tests/encoder
 cmake -B build && cmake --build build
 ./build/test_bit_writer                                 # Bit writer unit test (assert-based)
+./build/test_crc                                        # CRC-16 unit test
 ./build/test_encoder_config                             # Encoder config/argument validation unit test
 ```
 
@@ -135,6 +136,7 @@ python3 test_flac_encoder.py --jobs 1                    # One case at a time (d
    cd ../../tests/encoder           # Unit tests (sanitizers on by default)
    cmake -B build && cmake --build build
    ./build/test_bit_writer          # Bit writer unit test
+   ./build/test_crc                 # CRC-16 unit test
    ./build/test_encoder_config      # Encoder config/argument validation unit test
 
    # The encoder's compile-time switches: test_encoder_config adapts to each

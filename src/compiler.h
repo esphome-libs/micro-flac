@@ -149,9 +149,8 @@
 
 namespace micro_flac {
 
-// Types for reading packed PCM bytes more than one byte at a time, on
-// little-endian targets only. The buffer's real type is the caller's, so
-// these must be allowed to alias it.
+// Types for reading bytes more than one at a time. The buffer's real type is the caller's, so these
+// must be allowed to alias it.
 typedef int16_t FLAC_MAY_ALIAS aliased_int16_t;
 typedef uint32_t FLAC_MAY_ALIAS aliased_uint32_t;
 

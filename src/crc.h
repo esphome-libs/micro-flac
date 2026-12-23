@@ -15,8 +15,8 @@
 /// @file crc.h
 /// @brief CRC checksum functions for FLAC frame validation
 ///
-/// This module provides CRC-8 and CRC-16 calculation functions using lookup tables
-/// for efficient validation of FLAC frame headers and frame data integrity.
+/// This module provides the CRC-8 and CRC-16 calculations that validate FLAC frame
+/// headers and frame data.
 
 #pragma once
 
