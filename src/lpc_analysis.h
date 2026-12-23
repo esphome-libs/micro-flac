@@ -23,11 +23,14 @@
 /// platform, within about 0.02% of a double-precision design. Streams of up to
 /// 16 bits run in 32-bit arithmetic, which Xtensa needs to be fast. Deeper
 /// streams take a "wide" path in 64-bit arithmetic with a more precise design.
+/// FLAC_SPLIT_WIDE_LPC runs most of its sums as pairs of 32-bit ones.
 ///
 /// Nothing here allocates; kernels work in the caller's LPC_WORK_SAMPLES
 /// buffer.
 
 #pragma once
+
+#include "compiler.h"
 
 #include <cstdint>
 
@@ -94,7 +97,10 @@ struct LpcPredictor {
     uint32_t precision;                   // Coefficient bits, 5..15
     uint32_t shift;                       // 0..15
     int32_t coefficients[LPC_MAX_ORDER];  // Zero past `order`
-    bool wide;                            // Residuals need the wide path's 64-bit dot product
+    bool wide;                            // Residuals need more than a 32-bit dot product
+#if FLAC_SPLIT_WIDE_LPC
+    bool split;  // Predictions stay within 2^30, so 32-bit sums give exact residuals
+#endif
 };
 
 /// The autocorrelations of all four stereo candidates from one walk over left
@@ -152,13 +158,15 @@ inline void lpc_residual_begin(LpcResidualState& state) {
 
 /// Feed the next m (<= LPC_KERNEL_SAMPLES) samples and return their residuals'
 /// magnitude sum (warmup samples have none). Clears state.in_range, making
-/// the sum meaningless, if a residual reaches the path's limit.
+/// the sum meaningless, if a residual reaches the path's limit. `samples` must
+/// not overlap `work`.
 uint64_t lpc_residual_sum(const LpcPredictor& predictor, LpcResidualState& state,
                           const int32_t* samples, uint32_t m, int32_t* work);
 
 /// Feed the next m (<= LPC_KERNEL_SAMPLES) samples and compute their residuals
 /// in `work`, returning where they start and their count. Exact only for a
-/// signal lpc_residual_sum() found in range.
+/// signal lpc_residual_sum() found in range. `samples` must not overlap
+/// `work`.
 const int32_t* lpc_residuals(const LpcPredictor& predictor, LpcResidualState& state,
                              const int32_t* samples, uint32_t m, int32_t* work, uint32_t& count);
 

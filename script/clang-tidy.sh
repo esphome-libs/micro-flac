@@ -95,12 +95,12 @@ if [ -z "$SOURCES" ]; then
     exit 0
 fi
 
-# CLANG_TIDY_EXTRA_ARG, if set, is passed to every compile (e.g. -DFLAC_SOFT_CLZ=1
-# to check code a define compiles in).
-EXTRA_ARG=()
-if [ -n "${CLANG_TIDY_EXTRA_ARG:-}" ]; then
-    EXTRA_ARG=("--extra-arg=${CLANG_TIDY_EXTRA_ARG}")
-fi
+# CLANG_TIDY_EXTRA_ARGS, if set, are passed to every compile, split at spaces (e.g.
+# "-DFLAC_SOFT_CLZ=1 -DFLAC_SPLIT_WIDE_LPC=1" to check code that defines compile in).
+EXTRA_ARGS=()
+for arg in ${CLANG_TIDY_EXTRA_ARGS:-}; do
+    EXTRA_ARGS+=("--extra-arg=${arg}")
+done
 
 # Parse arguments
 FIX_FLAG=""
@@ -114,11 +114,11 @@ fi
 # --fix stays serial: parallel runs would race on fixes to shared headers.
 if [ -n "$FIX_FLAG" ]; then
     echo "Running clang-tidy --fix..."
-    $CLANG_TIDY -p "$MERGED_DIR" --warnings-as-errors='*' "${EXTRA_ARG[@]}" $FIX_FLAG $SOURCES
+    $CLANG_TIDY -p "$MERGED_DIR" --warnings-as-errors='*' "${EXTRA_ARGS[@]}" $FIX_FLAG $SOURCES
 else
     JOBS="${CLANG_TIDY_JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)}"
     echo "Running clang-tidy ($JOBS jobs)..."
     # NUL-separated, so xargs takes each path as is (no quote or backslash parsing)
     printf '%s\0' $SOURCES | xargs -0 -P "$JOBS" -n 1 \
-        "$CLANG_TIDY" -p "$MERGED_DIR" --warnings-as-errors='*' --quiet "${EXTRA_ARG[@]}"
+        "$CLANG_TIDY" -p "$MERGED_DIR" --warnings-as-errors='*' --quiet "${EXTRA_ARGS[@]}"
 fi

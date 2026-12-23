@@ -233,9 +233,9 @@ public:
 
     /// @brief Deepest stream FLACEncoderOptions::lpc applies to
     ///
-    /// 24, or 0 without LPC. Streams deeper than 16 bits take 64-bit
-    /// arithmetic, which Xtensa builds from 32-bit halves. Streams deeper
-    /// than this use the fixed predictors only.
+    /// 24, or 0 without LPC. Streams deeper than 16 bits encode more slowly,
+    /// since they need more than 32-bit arithmetic. Streams deeper than this
+    /// use the fixed predictors only.
 #ifdef MICRO_FLAC_ENCODER_DISABLE_LPC
     static constexpr uint8_t MAX_LPC_BITS_PER_SAMPLE = 0;
 #else
