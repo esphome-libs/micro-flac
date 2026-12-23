@@ -310,12 +310,12 @@ Decoding performance for 48kHz stereo audio (full frame, CRC enabled):
 
 | Chip | Clock | 16-bit | 24-bit |
 | ---- | ----- | ------ | ------ |
-| ESP32 (internal SRAM) | 240 MHz | ~23x realtime | n/a |
-| ESP32 (PSRAM) | 240 MHz | ~12x realtime | n/a |
-| ESP32-S3 | 240 MHz | ~31x realtime | ~20x realtime |
-| ESP32-P4 (rev < 3.0) | 360 MHz | ~40x realtime | ~22x realtime |
+| ESP32 (internal SRAM) | 240 MHz | ~32x realtime | n/a |
+| ESP32 (PSRAM) | 240 MHz | ~13x realtime | n/a |
+| ESP32-S3 | 240 MHz | ~48x realtime | ~31x realtime |
+| ESP32-P4 (rev < 3.0) | 360 MHz | ~43x realtime | ~24x realtime |
 
-ESP32-S3 and ESP32-P4 numbers are measured with the working buffer in PSRAM (the default); PSRAM is fast enough on these chips that switching to internal SRAM only saves ~2-4% on the S3 and well under 1% on the P4. On the original ESP32, PSRAM is much slower than internal SRAM, so placing the working buffer in internal memory (`CONFIG_MICRO_FLAC_PREFER_INTERNAL=y`) is roughly 2x faster and is recommended for performance-sensitive use. The ESP32 numbers run flash at 80 MHz in DIO mode, which also lets PSRAM run at 80 MHz; at the dev board's default 40 MHz they are ~20x (internal) and ~8x (PSRAM). Not every board's PSRAM runs at 80 MHz; see the benchmark README's notes on ESP32 flash and PSRAM clocks. Performance also varies with block size, prediction order, and sample depth (24-bit takes a slower LPC loop). See [examples/decode_benchmark/README.md](examples/decode_benchmark/README.md) for detailed benchmarks, streaming overhead analysis, and instructions for running your own.
+ESP32-S3 and ESP32-P4 numbers are measured with the working buffer in PSRAM (the default); PSRAM is fast enough on these chips that switching to internal SRAM only saves ~4-8% on the S3 and about 1% or less on the P4. On the original ESP32, PSRAM is much slower than internal SRAM, so placing the working buffer in internal memory (`CONFIG_MICRO_FLAC_PREFER_INTERNAL=y`) is more than 2x faster and is recommended for performance-sensitive use. The ESP32 numbers run flash at 80 MHz in DIO mode, which also lets PSRAM run at 80 MHz; at the dev board's default 40 MHz they are ~27x (internal) and ~8x (PSRAM). Not every board's PSRAM runs at 80 MHz; see the benchmark README's notes on ESP32 flash and PSRAM clocks. Performance also varies with block size, prediction order, and sample depth (24-bit takes a slower LPC loop). See [examples/decode_benchmark/README.md](examples/decode_benchmark/README.md) for detailed benchmarks, streaming overhead analysis, and instructions for running your own.
 
 ### Encoding Performance
 
@@ -323,16 +323,16 @@ Encoding the 30-second 48 kHz stereo clip on an ESP32-S3 at 240 MHz (`examples/e
 
 | Settings | 16-bit | 24-bit | Size |
 | -------- | ------ | ------ | ---- |
-| Defaults, block size 4096 | 21.3x realtime | 15.9x realtime | baseline |
-| Defaults, block size 1152 | 20.9x realtime | 15.7x realtime | same |
-| `max_rice_partition_order` 6 | 17.9x realtime | 13.5x realtime | -0.6% |
-| `lpc`, order 4 | 11.3x realtime | n/a | -4.6% |
-| `lpc`, order 8 | 9.0x realtime | 4.1x realtime | -4.9% |
-| `lpc`, order 12 | 8.1x realtime | n/a | -4.9% |
-| `lpc` order 8 + `lpc_stereo_search` | 6.4x realtime | n/a | -5.2% |
-| `lpc` order 8 + search + partitions | 5.9x realtime | n/a | -5.8% |
+| Defaults, block size 4096 | 25.6x realtime | 21.0x realtime | baseline |
+| Defaults, block size 1152 | 24.9x realtime | 20.5x realtime | same |
+| `max_rice_partition_order` 6 | 20.8x realtime | 16.9x realtime | -0.6% |
+| `lpc`, order 4 | 12.3x realtime | n/a | -4.6% |
+| `lpc`, order 8 | 9.7x realtime | 5.2x realtime | -4.9% |
+| `lpc`, order 12 | 8.6x realtime | n/a | -4.9% |
+| `lpc` order 8 + `lpc_stereo_search` | 6.8x realtime | n/a | -5.2% |
+| `lpc` order 8 + search + partitions | 6.2x realtime | n/a | -5.8% |
 
-At 32 bits (the clip's first 20 seconds widened with 16 bits of noise; fixed predictors only), the defaults encode at 3.8x realtime and with `max_rice_partition_order` 6 at 3.3x: 25-32 bit streams are analyzed in 64-bit arithmetic.
+At 32 bits (the clip's first 20 seconds widened with 16 bits of noise; fixed predictors only), the defaults encode at 5.1x realtime and with `max_rice_partition_order` 6 at 4.7x: 25-32 bit streams are analyzed in 64-bit arithmetic.
 
 On a typical music corpus LPC gains more (7-9%) than on this clip. A host encodes several times faster. LPC on 24-bit audio needs more than 32-bit arithmetic, hence its lower speed.
 
