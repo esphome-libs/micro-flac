@@ -1586,10 +1586,11 @@ void check_stereo_autocorrelation() {
 #endif
 
 #if !defined(MICRO_FLAC_ENCODER_DISABLE_LPC) && FLAC_SPLIT_WIDE_LPC
-// The split residual sum against the 64-bit one, for predictors designed from four 25-bit signals
-// of four tones each. The faster tones' coefficients take predictions past what 32 bits hold.
-// Samples at full scale, each of its coefficient's sign, then drive every predictor to its extreme.
-// A prediction that wraps still round trips, so only this catches a wrong LpcPredictor::split.
+// The split residuals and their sums against the 64-bit loop's, for predictors designed from four
+// 25-bit signals of four tones each. The faster tones' coefficients take predictions past what 32
+// bits hold. Samples at full scale, each of its coefficient's sign, then drive every predictor to
+// its extreme. A prediction that wraps still round trips, so only this catches a wrong
+// LpcPredictor::split.
 void check_split_residuals() {
     std::printf("\nSplit wide LPC residuals (against 64 bits):\n");
     constexpr uint32_t BPS = LPC_MAX_SUBFRAME_BPS;
@@ -1597,7 +1598,9 @@ void check_split_residuals() {
     constexpr uint32_t N = 4096;
     uint32_t split_count = 0;
     uint32_t plain_count = 0;
-    bool same = true;
+    uint32_t compared = 0;
+    bool same_sums = true;
+    bool same_residuals = true;
     for (const double speed : {0.2, 0.5, 2.0, 3.3}) {
         std::vector<int32_t> x(N);
         for (uint32_t i = 0; i < N; i++) {
@@ -1634,11 +1637,30 @@ void check_split_residuals() {
                     lpc_residual_sum(split, a, samples, LPC_KERNEL_SAMPLES, work);
                 const uint64_t sum_b =
                     lpc_residual_sum(plain, b, samples, LPC_KERNEL_SAMPLES, work);
-                same = same && a.in_range == b.in_range && sum_a == sum_b;
+                same_sums = same_sums && a.in_range == b.in_range && sum_a == sum_b;
+                if (!split.split || !a.in_range || !b.in_range) {
+                    continue;
+                }
+
+                // Equal sums of magnitudes can hide wrong residuals, so compare each one too
+                int32_t plain_work[LPC_WORK_SAMPLES];
+                uint32_t count_a = 0;
+                uint32_t count_b = 0;
+                lpc_residual_begin(a);
+                lpc_residual_begin(b);
+                const int32_t* residuals_a =
+                    lpc_residuals(split, a, samples, LPC_KERNEL_SAMPLES, work, count_a);
+                const int32_t* residuals_b =
+                    lpc_residuals(plain, b, samples, LPC_KERNEL_SAMPLES, plain_work, count_b);
+                same_residuals =
+                    same_residuals && count_a == count_b &&
+                    std::memcmp(residuals_a, residuals_b, count_a * sizeof(int32_t)) == 0;
+                compared += count_a;
             }
         }
     }
-    check_true("same sums and range checks", same);
+    check_true("same sums and range checks", same_sums);
+    check_true("same residuals", same_residuals && compared != 0);
     check_true("predictors on both sides of the limit", split_count != 0 && plain_count != 0);
 }
 #endif
