@@ -180,13 +180,13 @@ extern "C" void app_main(void) {
     }
 
     printf("\nWindowed Rice loop:\n");
-    const bool rice_window_passed = test_rice_window() == 0;
+    (test_rice_window() == 0 ? pass_count : fail_count)++;
 
     printf("\n========================================\n");
     printf("Results: %u passed, %u failed\n", (unsigned)pass_count, (unsigned)fail_count);
     printf("========================================\n");
 
-    if (fail_count == 0 && rice_window_passed) {
+    if (fail_count == 0) {
         printf("\nALL TESTS PASSED\n");
     } else {
         printf("\nSOME TESTS FAILED\n");
