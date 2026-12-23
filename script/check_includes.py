@@ -66,7 +66,7 @@ CHECK_ESP_ONLY = ["examples"]
 # ignores them).
 EXCLUDE_SEGMENTS = {"build", ".pio", "managed_components", "cmake-build"}
 # Skip these repo-relative directories entirely.
-# test_lpc_asm calls Xtensa assembly routines whose declarations are gated on
+# test_lpc_asm refuses to build without the Xtensa assembly, which is gated on
 # XCHAL_* hardware macros -- unparseable without a real Xtensa toolchain.
 EXCLUDE_DIRS = ["examples/test_lpc_asm"]
 # Skip files matching any of these basename regexes.
