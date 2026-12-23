@@ -41,7 +41,7 @@
 
 #include <cstdint>
 #include <cstdio>
-#include <limits>
+#include <random>
 #include <type_traits>
 #include <vector>
 
@@ -241,8 +241,8 @@ std::vector<int32_t> newest_only(int32_t value, size_t order) {
     return coefs;
 }
 
-// Near-full-scale samples and residuals, in pairs of alternating sign: they wrap at every order
-// above 0, and no two are equal, so every term of the warm-up differences counts
+// Random samples and residuals over the whole range of SampleT: they wrap at every order above 0,
+// and with int64_t the differences do not fit in 32 bits, as a 33-bit side channel's may not
 template <typename SampleT>
 void test_fixed(const char* name) {
     using Unsigned = typename std::make_unsigned<SampleT>::type;
@@ -250,13 +250,12 @@ void test_fixed(const char* name) {
     static const int32_t COEFS[5][4] = {
         {0, 0, 0, 0}, {1, 0, 0, 0}, {2, -1, 0, 0}, {3, -3, 1, 0}, {4, -6, 4, -1}};
 
+    std::mt19937_64 rng(1);
     for (uint32_t order = 0; order <= 4; ++order) {
         for (size_t length = order > 0 ? order : 1; length <= BLOCK_SIZE; ++length) {
             std::vector<SampleT> buffer(length);
-            for (size_t i = 0; i < length; ++i) {
-                const SampleT offset = static_cast<SampleT>(i);
-                buffer[i] = (i & 2) != 0 ? std::numeric_limits<SampleT>::min() + offset
-                                         : std::numeric_limits<SampleT>::max() - offset;
+            for (SampleT& value : buffer) {
+                value = static_cast<SampleT>(rng());
             }
             std::vector<SampleT> expected = buffer;
             for (size_t i = order; i < length; ++i) {
