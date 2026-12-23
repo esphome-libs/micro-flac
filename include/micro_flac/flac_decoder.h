@@ -52,8 +52,10 @@ namespace micro_flac {
 // ============================================================================
 
 // Use a 32-bit bit buffer on 32-bit platforms and a 64-bit bit buffer on 64-bit
-// platforms to reduce refill frequency.
-#if UINTPTR_MAX == 0xFFFFFFFF
+// platforms to reduce refill frequency. MICRO_FLAC_FORCE_32BIT_BUFFER is only
+// for the library's host tests: it moves FLACDecoder's members, so the library
+// and all code that includes this header must be built alike.
+#if UINTPTR_MAX == 0xFFFFFFFF || defined(MICRO_FLAC_FORCE_32BIT_BUFFER)
 using bit_buffer_t = uint32_t;
 #else
 using bit_buffer_t = uint64_t;

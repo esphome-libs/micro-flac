@@ -161,8 +161,9 @@ typedef uint32_t FLAC_MAY_ALIAS aliased_uint32_t;
 
 // bit_buffer_t (flac_decoder.h) and bit_writer.h's accumulator are this wide.
 // Use a 32-bit bit buffer on 32-bit platforms (Xtensa, ARM32, etc.) and a 64-bit
-// bit buffer on 64-bit platforms to reduce refill frequency.
-#if UINTPTR_MAX == 0xFFFFFFFF
+// bit buffer on 64-bit platforms to reduce refill frequency. Define
+// MICRO_FLAC_FORCE_32BIT_BUFFER globally to test the 32-bit one on a host.
+#if UINTPTR_MAX == 0xFFFFFFFF || defined(MICRO_FLAC_FORCE_32BIT_BUFFER)
 #define BIT_BUFFER_BITS 32
 #else
 #define BIT_BUFFER_BITS 64

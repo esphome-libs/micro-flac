@@ -174,7 +174,7 @@ With `FLACEncoderOptions::wasted_bits`, a subframe whose samples all end in the 
 
 ### Bit Writer Design
 
-`bit_writer.h` mirrors `bit_reader.h`: stack-local state (`BitWriterLocal`) the compiler can keep in registers, and header-only `FLAC_ALWAYS_INLINE` functions on it. `write_rice()` writes a whole code with one OR and shift when it fits the accumulator, and `write_zeros()` stores long unary runs as whole zero bytes. Residuals go through `write_rice_block()`, which skips every bounds check once the caller has proven the capacity, keeps the writer state in locals, and drains bytes only when the next code does not fit. On x86-64 and arm64 it merges several codes before they reach the accumulator and stores whole words. Its output is identical to a `write_rice()` loop, which `test_bit_writer` checks.
+`bit_writer.h` mirrors `bit_reader.h`: stack-local state (`BitWriterLocal`) the compiler can keep in registers, and header-only `FLAC_ALWAYS_INLINE` functions on it. `write_rice()` writes a whole code with one OR and shift when it fits the accumulator, and `write_zeros()` stores long unary runs as whole zero bytes. Residuals go through `write_rice_block()`, which skips the per-code bounds checks once the caller has proven the capacity, keeps the writer state in locals, and splits a code that does not fit over two accumulators. On x86-64 and arm64 it merges several codes before they reach the accumulator and stores whole words. Its output is identical to a `write_rice()` loop, which `test_bit_writer` checks.
 
 CRC is not computed inside the writer. `write_frame_header()` runs `calculate_crc8()` over the header bytes it writes directly, and `close_frame()` runs `update_crc16()` once over the finished frame.
 
@@ -184,7 +184,7 @@ CRC is not computed inside the writer. `write_frame_header()` runs `calculate_cr
 
 The bit-stream primitives live in `bit_reader.h` as header-only `FLAC_ALWAYS_INLINE` functions operating on a `BitReaderLocal` stack struct. Hoisting bit-reader state into a local struct lets the compiler keep it in registers across hot loops, avoiding aliasing-induced spills through the decoder's member fields.
 
-The decoder uses a platform-sized bit buffer: 64-bit on host/64-bit platforms (refilled 8 bytes at a time) and 32-bit on ESP32/32-bit platforms (refilled 4 bytes at a time). This avoids unnecessary 64-bit arithmetic on embedded targets while reducing refill frequency on desktop.
+The decoder uses a platform-sized bit buffer: 64-bit on host/64-bit platforms (refilled 8 bytes at a time) and 32-bit on ESP32/32-bit platforms (refilled 4 bytes at a time). This avoids unnecessary 64-bit arithmetic on embedded targets while reducing refill frequency on desktop. The encoder's bit writer uses the same width. Hosts test the 32-bit one when `MICRO_FLAC_FORCE_32BIT_BUFFER` is defined globally, as CI's `embedded-paths` job does.
 
 ### CRC-16
 
@@ -197,7 +197,7 @@ RISC-V chips without the Zbb extension have no count-leading-zeros instruction, 
 - **Rice decoding** (`rice_unary_clz()` in `bit_reader.h`) looks up the bit buffer's top byte in `LEADING_ZEROS_8`, a 256-byte table in internal RAM (`FLAC_DRAM_DATA`), so other tasks can't evict it from the flash cache. On the benchmark clips 99.97% of unary runs are shorter than 8 bits, so the common case is `srli`/`beqz`/`add`/`lbu` and returns at once; longer runs skip zero bytes first. `rice_clz_table()` passes the table address through an empty `asm`, so GCC keeps it in one register across the partition loop; otherwise it rebuilds the address's low half every sample. On an ESP32-P4 (rev < 3.0), this cuts full-frame decode time by 16% at 16 bits and 6.5% at 24 bits; the early return alone is worth about 1%.
 - **The encoder** calls `clz32()`, `clz64()` and `ctz32()`: the Rice parameter estimates, LPC quantization and order selection (`floor_log2()`), and wasted bits (`ctz32()`). With `FLAC_SOFT_CLZ`, `clz32()` is a branchless binary search (`sltu`/`sll`/`add`), `clz64()` branches on the high word, and `ctz32()` takes `clz32()` of the lowest set bit.
 
-Xtensa (`NSAU`), Zbb, x86 and ARM keep the builtins, and new code counts leading zeros through these helpers, never `__builtin_clz`. Every argument must be nonzero, as for the builtins; asserts check it on hosts and compile out on ESP-IDF, which builds the library with `NDEBUG`. Define `FLAC_SOFT_CLZ=1` globally to run the soft paths in a host build; CI's `soft-clz` job does, and `test_bit_writer` covers `rice_unary_clz()` at both bit buffer widths.
+Xtensa (`NSAU`), Zbb, x86 and ARM keep the builtins, and new code counts leading zeros through these helpers, never `__builtin_clz`. Every argument must be nonzero, as for the builtins; asserts check it on hosts and compile out on ESP-IDF, which builds the library with `NDEBUG`. Define `FLAC_SOFT_CLZ=1` globally to run the soft paths in a host build; CI's `embedded-paths` job does, and `test_bit_writer` covers `rice_unary_clz()` at both bit buffer widths.
 
 ### LPC Accumulator Type Selection
 
