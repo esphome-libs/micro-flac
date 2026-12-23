@@ -21,3 +21,11 @@ repos:
     rev: v0.42.0
     hooks:
       - id: markdownlint-fix
+
+  - repo: local
+    hooks:
+      - id: check-store-barriers
+        name: check-store-barriers
+        entry: ./script/check-store-barriers.sh
+        language: script
+        files: ^src/xtensa/.*\.S$

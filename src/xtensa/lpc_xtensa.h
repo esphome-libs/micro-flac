@@ -17,6 +17,7 @@
 ///
 /// Detects Xtensa hardware features (MULL, MULSH, hardware loops) and declares
 /// optimized 32-bit and 64-bit LPC restoration assembly functions for ESP32/ESP32-S3.
+/// Also defines STORE_BARRIER, which the assembly puts after every store.
 
 #pragma once
 
@@ -41,6 +42,18 @@
 #if XCHAL_HW_VERSION >= 270000
 #define FLAC_LPC_HAVE_SALTU 1
 #endif
+
+#ifdef __ASSEMBLER__
+// Goes after every store. ESP32s before revision 3.0 can lose a 32-bit store to PSRAM if an
+// interrupt comes in before the same address is loaded (erratum CPU-3.9). ESP-IDF's workaround is a
+// compiler flag, which leaves assembly unchanged. The erratum's other remedy, four nops, is not
+// enough: if the store misses the cache, a load hundreds of cycles later can still lose it.
+#ifdef CONFIG_SPIRAM_CACHE_WORKAROUND
+#define STORE_BARRIER memw
+#else
+#define STORE_BARRIER
+#endif
+#endif  // __ASSEMBLER__
 
 #endif  // __XTENSA__
 
