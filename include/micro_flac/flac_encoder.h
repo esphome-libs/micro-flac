@@ -102,7 +102,7 @@ struct FLACEncoderOptions {
     /// signals (left, right, mid, side) before choosing the channel
     /// assignment, instead of choosing from the fixed predictors. Typically
     /// 0.01-0.25% smaller (median about 0.06%, up to about 0.5%), for about
-    /// 40% more encode time on an ESP32-S3.
+    /// 43% more encode time on an ESP32-S3.
     bool lpc_stereo_search{false};
 
     /// Largest Rice partition order tried, in [0,
@@ -110,7 +110,7 @@ struct FLACEncoderOptions {
     /// Rice parameter. Partitioning (RFC 9639 SS9.2.7) gives each of up to
     /// 2^order stretches of a subframe its own parameter. It pays off mostly
     /// at large blocks: order 6 makes music about 1% smaller at 4096 samples,
-    /// for about 19% more encode time on an ESP32-S3 (about 11% with LPC).
+    /// for about 23% more encode time on an ESP32-S3 (about 11% with LPC).
     uint8_t max_rice_partition_order{0};
 
     /// Code a subframe whose samples all end in the same k zero bits as

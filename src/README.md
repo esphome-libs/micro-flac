@@ -28,8 +28,8 @@ Files are named for the FLAC concept they handle. A concept both directions touc
 
 - `flac_decoder.cpp` - State machine, container detection, header/metadata parsing, subframe and residual decoding
 - `decorrelation.h` / `decorrelation.cpp` - `apply_channel_decorrelation()` for the LEFT_SIDE, RIGHT_SIDE, and MID_SIDE joint stereo modes
-- `lpc.h` / `lpc.cpp` - LPC restoration, with its overflow detection and 32-bit/64-bit loops, and fixed-predictor restoration
-- `xtensa/lpc_xtensa.h`, `xtensa/lpc_32_xtensa.S`, `xtensa/lpc_64_xtensa.S` - LPC restoration in Xtensa assembly (ESP32 and ESP32-S3 only)
+- `lpc.h` / `lpc.cpp` - Fixed-predictor and LPC restoration: overflow detection, the C loops and the MAC16 dispatch
+- `xtensa/lpc_xtensa.h`, `xtensa/lpc_mac16_xtensa.S` - LPC restoration in Xtensa assembly (ESP32 and ESP32-S3 only)
 
 ### Encoder
 
@@ -205,35 +205,33 @@ Xtensa (`NSAU`), Zbb, x86 and ARM keep the builtins, and new code counts leading
 
 `restore_fixed()` runs the encoder's difference cascade backwards instead of applying the predictor's coefficients: order 1 adds each residual to the sample before, and each order above adds one more running sum ahead of that. With only additions, it is exact modulo 2^32, or 2^64 for the 33-bit side channel, so it needs no overflow analysis.
 
-### LPC Accumulator Type Selection
+### LPC Restoration
 
-The public `restore_lpc()` function dispatches to a specialized implementation based on overflow analysis and buffer type:
+The public `restore_lpc()` function dispatches LPC subframes to a specialized implementation based on overflow analysis, buffer type and platform:
 
 1. **Overflow Detection** (`can_use_lpc_32bit()`):
    - Analyzes sample depth, LPC coefficients, order, and quantization shift
    - Calculates maximum possible values before and after shift
    - Determines if 32-bit arithmetic will overflow
 
-2. **32-bit Fast Path** (`restore_lpc_32bit()`):
-   - Dispatched by `restore_lpc()` when overflow is impossible (most 16-bit audio)
-   - ~2x faster on ESP32-S3
-   - C++ implementation fully unrolls orders 1-12 with `FLAC_UNROLL` (GCC doesn't at -O2), keeping the sample window and most coefficients in registers: 29% less 16-bit decode time on the ESP32-P4 (rev < 3.0)
-   - Xtensa assembly implementation with loop unrolling for orders 1-12
+2. **32-bit and 64-bit C Loops** (`restore_lpc_32bit()`, `restore_lpc_64bit()`):
+   - Every platform without the Xtensa assembly; the 64-bit loop takes subframes whose predictions may overflow 32 bits (mostly 24-bit audio)
+   - Fully unroll orders 1-12 with `FLAC_UNROLL` (GCC doesn't at -O2), keeping the sample window and most coefficients in registers: on the ESP32-P4 (rev < 3.0), 29% less 16-bit and 19.5% less 24-bit decode time; unrolling the 64-bit loop costs about 2 KB of flash
 
-3. **64-bit Safe Path** (`restore_lpc_64bit()`):
-   - Dispatched by `restore_lpc()` when 32-bit arithmetic may overflow
-   - Used for high-resolution audio (e.g., 24-bit) with large coefficients
-   - Prevents overflow in all valid FLAC streams
-   - C++ implementation fully unrolls orders 1-12 with `FLAC_UNROLL`: 19.5% less 24-bit decode time on the ESP32-P4 (rev < 3.0), for about 2 KB of flash
-   - Xtensa assembly implementation uses MULL/MULSH instructions on ESP32 with loop unrolling for orders 1-12
+3. **MAC16 Path** (`restore_lpc_mac16()`, ESP32 and ESP32-S3, every `int32_t` subframe):
+   - The MAC16 unit multiplies, accumulates and loads the next sample in one instruction, but its operands are 16 bits wide, and a sample often isn't: a 16-bit stream's side channel has 17. Which loop runs therefore depends on the samples themselves, not only on the stream's bit depth
+   - The **narrow loop** treats samples as 16 bits. It starts only if the order is at most 12, the prediction fits in 32 bits and the whole starting window fits in 16, and it checks every sample it restores. The first that doesn't fit is stored, still exact, and ends the loop
+   - The **split loop** takes over from there, and takes every other subframe from the start. It holds each sample as `x ^ 0x8000`, whose two halves are signed 16-bit numbers for every 32-bit `x`, and sums each half on its own. The flip shifts every prediction by the same constant, which the loop adds back, so it is exact without checking any sample
+   - The residual is added after the shift, never through a 16-bit multiply
+   - FreeRTOS saves the MAC16 registers when it switches tasks. An interrupt handler above level 3 that uses MAC16 must save them itself, or it corrupts the frame being decoded
+   - The loops exist for a few tap counts; leading zero coefficients pad an order up to the next one
 
-4. **33-bit MID_SIDE Path** (`restore_lpc()` with `int64_t*` buffer):
-   - Dispatched via the `int64_t*` overload of `restore_lpc()`
-   - Used for the side channel in MID_SIDE stereo when the output sample depth is 32 bits
-   - Side channel samples can be up to 33 bits wide, requiring `int64_t` buffers
-   - Always uses 64-bit accumulation (no Xtensa assembly dispatch)
+4. **33-bit Side Channel** (`restore_lpc()` with `int64_t*` buffer):
+   - Used for the side channel of 32-bit joint stereo, whose samples can need 33 bits
+   - C loop with 64-bit accumulation (`restore_lpc_wide()`)
+   - On the ESP32 and ESP32-S3, `restore_lpc_mac16_side()` first packs the subframe to 32 bits and runs the **side loop**, the split loop with a check on each sample. It takes orders up to 12 whose coefficients' absolute values add up to less than 2^(14 + shift), which the check relies on. At the first sample that needs the 33rd bit, the C loop takes over for the rest of the subframe
 
-Both assembly files are scheduled against the measured pipeline. On both cores a multiply result stalls one cycle if the next instruction uses it. A load result stalls one cycle at distance 1 on the ESP32-S3 (LX7); on the ESP32 (LX6) it stalls two cycles at distance 1 and one at distance 2. Every load therefore sits at least 3 instructions before its first use and every product at least 2 before its first use. Each sample's first product goes straight into the accumulator, and the next sample's first input is loaded at the end of the current iteration. The loops are stall-free on both cores, except 32-bit order 10: its two temporaries leave four one-cycle load stalls per sample on the ESP32. Without `saltu`, the ESP32's 64-bit carry check is a branch, taken when there is no carry; a taken branch costs 3 cycles. Carries occur in about half of real-audio MACs, so neither branch direction is cheaper. ESP32 builds with PSRAM that allow chips before revision 3.0 also run a `memw` after every store (`STORE_BARRIER`), about 5 more cycles a sample.
+The MAC16 loops are scheduled for the ESP32-S3, where they do not stall; the latencies are in `lpc_mac16_xtensa.S`. On the ESP32 they stall for 1 to 5 cycles a sample in the narrow loop and 2 to 16 in the split loop, and the `MEMW` after each store (`STORE_BARRIER`), in builds that need it, adds 5 cycles a sample.
 
 ### Output
 

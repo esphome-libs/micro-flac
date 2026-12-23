@@ -120,7 +120,6 @@ def generate_header(vectors, output_path):
     lines.append("#include <stddef.h>")
     lines.append("")
     lines.append("typedef struct {")
-    lines.append("    uint8_t is_64bit;")
     lines.append("    uint32_t order;")
     lines.append("    int32_t shift;")
     lines.append("    uint32_t bits_per_sample;")
@@ -142,7 +141,7 @@ def generate_header(vectors, output_path):
     lines.append("static const LpcTestVector lpc_test_vectors[] = {")
     for i, v in enumerate(vectors):
         lines.append(
-            f"    {{{v['is_64bit']}, {v['order']}, {v['shift']}, "
+            f"    {{{v['order']}, {v['shift']}, "
             f"{v['bits_per_sample']}, {v['num_samples']}, "
             f"vec_{i}_coefs, vec_{i}_input, vec_{i}_expected}},"
         )

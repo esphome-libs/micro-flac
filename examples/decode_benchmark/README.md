@@ -84,12 +84,12 @@ The benchmark runs each chunk size first with CRC disabled, then with CRC enable
                                 CRC Disabled           CRC Enabled
   Test Case              Time (ms) Real-time   Time (ms) Real-time
   --------------------  ---------- ---------  ---------- ---------
-  Full frame                888.33     33.8x      967.05     31.0x
-  1000 byte chunks          892.87     33.6x      971.50     30.9x
-  500 byte chunks           899.25     33.4x      978.39     30.7x
-  100 byte chunks           947.54     31.7x     1030.15     29.1x
-  4 byte chunks            2394.07     12.5x     2551.77     11.8x
-  1 byte chunks            7110.94      4.2x     7474.91      4.0x
+  Full frame                602.68     49.8x      620.59     48.3x
+  1000 byte chunks          610.92     49.1x      637.37     47.1x
+  500 byte chunks           620.73     48.3x      656.95     45.7x
+  100 byte chunks           700.51     42.8x      781.51     38.4x
+  4 byte chunks            2350.59     12.8x     2535.13     11.8x
+  1 byte chunks            6935.90      4.3x     7307.16      4.1x
 ```
 
 ### ESP32-S3 @ 240 MHz (24-bit/48 kHz stereo, 30 seconds, packed 24-bit output)
@@ -102,12 +102,12 @@ The benchmark runs each chunk size first with CRC disabled, then with CRC enable
                                 CRC Disabled           CRC Enabled
   Test Case              Time (ms) Real-time   Time (ms) Real-time
   --------------------  ---------- ---------  ---------- ---------
-  Full frame               1313.19     22.8x     1479.07     20.3x
-  1000 byte chunks         1325.30     22.6x     1489.87     20.1x
-  500 byte chunks          1338.41     22.4x     1504.00     19.9x
-  100 byte chunks          1442.87     20.8x     1616.57     18.6x
-  4 byte chunks            4620.40      6.5x     4960.62      6.0x
-  1 byte chunks           14919.41      2.0x    15714.71      1.9x
+  Full frame                912.87     32.9x      957.60     31.3x
+  1000 byte chunks          931.67     32.2x      988.37     30.4x
+  500 byte chunks           950.20     31.6x     1028.65     29.2x
+  100 byte chunks          1098.87     27.3x     1276.53     23.5x
+  4 byte chunks            4456.85      6.7x     4862.12      6.2x
+  1 byte chunks           14469.55      2.1x    15286.04      2.0x
 ```
 
 ### ESP32-S3 @ 240 MHz (24-bit/48 kHz stereo, 30 seconds, 32-bit output)
@@ -120,15 +120,15 @@ The benchmark runs each chunk size first with CRC disabled, then with CRC enable
                                 CRC Disabled           CRC Enabled
   Test Case              Time (ms) Real-time   Time (ms) Real-time
   --------------------  ---------- ---------  ---------- ---------
-  Full frame               1293.20     23.2x     1460.13     20.5x
-  1000 byte chunks         1305.50     23.0x     1470.59     20.4x
-  500 byte chunks          1318.67     22.8x     1484.61     20.2x
-  100 byte chunks          1422.31     21.1x     1596.29     18.8x
-  4 byte chunks            4573.71      6.6x     4913.94      6.1x
-  1 byte chunks           14790.53      2.0x    15585.75      1.9x
+  Full frame                893.80     33.6x      938.46     32.0x
+  1000 byte chunks          911.81     32.9x      968.92     31.0x
+  500 byte chunks           930.47     32.2x     1009.18     29.7x
+  100 byte chunks          1078.30     27.8x     1256.08     23.9x
+  4 byte chunks            4410.08      6.8x     4815.35      6.2x
+  1 byte chunks           14340.46      2.1x    15156.94      2.0x
 ```
 
-Streaming in chunks of 500 bytes or larger adds under 2% over full-frame decoding (100-byte chunks: 6-10%). CRC checking adds roughly 9% for 16-bit and 12% for 24-bit audio.
+Streaming in chunks of 500 bytes or larger adds 1-8% over full-frame decoding (100-byte chunks: 16-34%). On full frames, CRC checking adds roughly 3% for 16-bit and 5% for 24-bit audio. It adds more in small chunks (12% and 16% at 100 bytes), which are too short for the word-at-a-time CRC.
 
 ## Interpreting Results
 
@@ -144,14 +144,14 @@ RTF = decode_time / audio_duration
 
 | Device | Clock | Bit depth | Working buffer | Expected RTF | Real-time |
 |--------|-------|-----------|----------------|--------------|-----------|
-| ESP32 | 240 MHz | 16-bit | PSRAM | 0.071-0.086 | 12-14x |
-| ESP32 | 240 MHz | 16-bit | Internal | 0.038-0.043 | 23-26x |
-| ESP32-S3 | 240 MHz | 16-bit | PSRAM | 0.030-0.034 | 29-34x |
-| ESP32-S3 | 240 MHz | 24-bit | PSRAM | 0.043-0.054 | 19-23x |
+| ESP32 | 240 MHz | 16-bit | PSRAM | 0.065-0.083 | 12-15x |
+| ESP32 | 240 MHz | 16-bit | Internal | 0.029-0.039 | 26-34x |
+| ESP32-S3 | 240 MHz | 16-bit | PSRAM | 0.020-0.026 | 38-50x |
+| ESP32-S3 | 240 MHz | 24-bit | PSRAM | 0.030-0.043 | 24-34x |
 | ESP32-P4 (rev < 3.0) | 360 MHz | 16-bit | PSRAM | 0.023-0.026 | 39-44x |
 | ESP32-P4 (rev < 3.0) | 360 MHz | 24-bit | PSRAM | 0.041-0.047 | 21-24x |
 
-On the original ESP32, PSRAM access is much slower than internal SRAM, so placing the working buffer in internal memory (`CONFIG_MICRO_FLAC_PREFER_INTERNAL=y`) is roughly 2x faster. The ESP32 rows run flash and PSRAM at 80 MHz; see [ESP32 flash and PSRAM clocks](#esp32-flash-and-psram-clocks). On the ESP32-S3, the same switch saves only ~2% (16-bit) to ~4% (24-bit), and on the ESP32-P4 it is below 1%. The S3/P4 numbers above are measured with the default PSRAM placement, and switching to internal SRAM yields essentially the same range.
+On the original ESP32, PSRAM access is much slower than internal SRAM, so placing the working buffer in internal memory (`CONFIG_MICRO_FLAC_PREFER_INTERNAL=y`) is 2.2-2.5x faster. The ESP32 rows run flash and PSRAM at 80 MHz; see [ESP32 flash and PSRAM clocks](#esp32-flash-and-psram-clocks). On the ESP32-S3, the same switch saves only ~4% (16-bit) to ~8% (24-bit), and on the ESP32-P4 about 1% or less. The S3/P4 numbers above are measured with the default PSRAM placement.
 
 Performance varies based on:
 
@@ -179,8 +179,8 @@ Measured on an ESP32 (rev v1.0), 16-bit clip, full frame, decode speed as a mult
 
 | Working buffer | DIO 40 MHz    | DIO 80 MHz (default here) | QIO 80 MHz    |
 | -------------- | ------------- | ------------------------- | ------------- |
-| Internal       | 22.8x / 20.4x | 26.5x / 23.6x             | 28.6x / 25.3x |
-| PSRAM          | 9.6x / 7.8x   | 14.1x / 11.7x             | 15.1x / 12.7x |
+| Internal       | 28.2x / 26.8x | 33.9x / 32.3x             | 37.3x / 35.7x |
+| PSRAM          | 9.9x / 8.1x   | 15.4x / 12.9x             | 16.7x / 14.3x |
 
 Flash speed matters here mostly because the benchmark reads its FLAC input from flash: a slice copied to internal RAM first decodes at the same speed under all three settings. With the working buffer in PSRAM, the 80 MHz PSRAM clock helps either way.
 
@@ -188,7 +188,7 @@ Caveats before using these settings in an application:
 
 - The module and its flash chip must be rated for 80 MHz at the operating temperature ([ESP-IDF speed guide](https://docs.espressif.com/projects/esp-idf/en/stable/esp32/api-guides/performance/speed.html)). Espressif's common modules are; marginal third-party boards may not be.
 - Some ESP32-WROVER-B and -E batches run flash at 80 MHz but PSRAM only at 40 MHz, and fail at boot with "PSRAM chip not found or not supported" ([forum report](https://esp32.com/viewtopic.php?p=86792)). Set `CONFIG_SPIRAM_SPEED_40M=y` on those boards.
-- QIO is another 6-7% faster but needs the flash's WP/HD pins wired for quad mode, which DIO does not. In a QIO build `CONFIG_ESPTOOLPY_FLASHMODE` still reads "dio" (the bootloader switches modes); the boot log's `SPI Mode : QIO` confirms it.
+- QIO is another 8-11% faster but needs the flash's WP/HD pins wired for quad mode, which DIO does not. In a QIO build `CONFIG_ESPTOOLPY_FLASHMODE` still reads "dio" (the bootloader switches modes); the boot log's `SPI Mode : QIO` confirms it.
 - With some 32 Mbit PSRAM chips at 80 MHz, ESP-IDF uses an SPI peripheral (HSPI or VSPI, `CONFIG_SPIRAM_OCCUPY_*_HOST`) to output the PSRAM clock, so the application cannot use it.
 - An existing `build/esp32/sdkconfig` keeps its old clock settings: delete it once to pick up these defaults.
 

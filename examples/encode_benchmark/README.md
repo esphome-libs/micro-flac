@@ -51,27 +51,27 @@ The benchmark runs each test case in turn and prints a combined summary table at
 
   Test Case              Time (ms)     Real-time   Bytes/smp       Ratio
   --------------------  ----------  ------------  ----------  ----------
-  4096 (large)            11262.28         21.3x       0.879      2.276x
-  1152 (typical)          11493.44         20.9x       0.878      2.277x
-  576 (small)             11797.50         20.3x       0.887      2.255x
-  192 (tiny)              12839.89         18.7x       0.925      2.163x
-  LPC-4 4096              21270.43         11.3x       0.838      2.386x
-  LPC-8 4096              26489.53          9.0x       0.836      2.392x
-  LPC-8 1152              25995.45          9.2x       0.841      2.379x
-  LPC-12 4096             29659.51          8.1x       0.836      2.392x
-  LPC-8 search 4096       37169.20          6.4x       0.833      2.401x
-  LPC-8 search 1152       36322.90          6.6x       0.838      2.387x
-  4096 r6                 13400.26         17.9x       0.874      2.290x
-  1152 r6                 14420.34         16.6x       0.878      2.278x
-  LPC-8 r6 4096           29140.56          8.2x       0.830      2.411x
-  LPC-8 search r6 4096    40272.71          5.9x       0.828      2.417x
-  24b 4096 (large)        15043.33         15.9x       1.880      1.596x
-  24b 1152 (typical)      15275.85         15.7x       1.879      1.596x
-  24b 4096 r6             17705.10         13.5x       1.874      1.601x
-  24b LPC-8 4096          57755.35          4.1x       1.836      1.634x
-  24b mono 4096            6045.62         39.6x       1.882      1.594x
-  32b 4096 (large)        41655.28          3.8x       2.797      1.430x
-  32b 4096 r6             48137.54          3.3x       2.793      1.432x
+  4096 (large)             9365.86         25.6x       0.879      2.276x
+  1152 (typical)           9624.99         24.9x       0.878      2.277x
+  576 (small)              9963.04         24.1x       0.887      2.255x
+  192 (tiny)              11130.02         21.6x       0.925      2.163x
+  LPC-4 4096              19483.87         12.3x       0.838      2.386x
+  LPC-8 4096              24713.65          9.7x       0.836      2.392x
+  LPC-8 1152              24167.43          9.9x       0.841      2.379x
+  LPC-12 4096             27905.72          8.6x       0.836      2.392x
+  LPC-8 search 4096       35411.03          6.8x       0.833      2.401x
+  LPC-8 search 1152       34612.95          6.9x       0.838      2.387x
+  4096 r6                 11518.45         20.8x       0.874      2.290x
+  1152 r6                 12555.58         19.1x       0.878      2.278x
+  LPC-8 r6 4096           27418.94          8.7x       0.830      2.411x
+  LPC-8 search r6 4096    38557.66          6.2x       0.828      2.417x
+  24b 4096 (large)        11431.34         21.0x       1.880      1.596x
+  24b 1152 (typical)      11699.93         20.5x       1.879      1.596x
+  24b 4096 r6             14164.20         16.9x       1.874      1.601x
+  24b LPC-8 4096          46010.75          5.2x       1.836      1.634x
+  24b mono 4096            4244.91         56.4x       1.882      1.594x
+  32b 4096 (large)        31440.85          5.1x       2.797      1.430x
+  32b 4096 r6             33686.40          4.7x       2.793      1.432x
 ```
 
 ### ESP32-P4 @ 360 MHz
@@ -85,27 +85,27 @@ Measured on a pre-rev.3.0 eval board with the `_rev1` build, which runs at 360 M
 
   Test Case              Time (ms)     Real-time   Bytes/smp       Ratio
   --------------------  ----------  ------------  ----------  ----------
-  4096 (large)             9304.43         25.8x       0.879      2.276x
-  1152 (typical)           9471.14         25.3x       0.878      2.277x
-  576 (small)              9695.74         24.8x       0.887      2.255x
-  192 (tiny)              10497.51         22.9x       0.925      2.163x
-  LPC-4 4096              16466.11         14.6x       0.838      2.386x
-  LPC-8 4096              19498.94         12.3x       0.836      2.392x
-  LPC-8 1152              19420.68         12.4x       0.841      2.379x
-  LPC-12 4096             21583.63         11.1x       0.836      2.392x
-  LPC-8 search 4096       25550.42          9.4x       0.833      2.401x
-  LPC-8 search 1152       25463.47          9.4x       0.838      2.387x
-  4096 r6                 11155.46         21.5x       0.874      2.290x
-  1152 r6                 12060.71         19.9x       0.878      2.278x
-  LPC-8 r6 4096           21714.25         11.0x       0.830      2.411x
-  LPC-8 search r6 4096    28092.73          8.5x       0.828      2.417x
-  24b 4096 (large)        11929.91         20.1x       1.880      1.596x
-  24b 1152 (typical)      12097.33         19.8x       1.879      1.596x
-  24b 4096 r6             14054.34         17.0x       1.874      1.601x
-  24b LPC-8 4096          35678.58          6.7x       1.836      1.634x
-  24b mono 4096            4677.44         51.2x       1.882      1.594x
-  32b 4096 (large)        22455.69          7.1x       2.797      1.430x
-  32b 4096 r6             24704.16          6.5x       2.793      1.432x
+  4096 (large)             7693.84         31.1x       0.879      2.276x
+  1152 (typical)           7851.27         30.6x       0.878      2.277x
+  576 (small)              8080.75         29.7x       0.887      2.255x
+  192 (tiny)               8875.57         27.0x       0.925      2.163x
+  LPC-4 4096              14879.91         16.1x       0.838      2.386x
+  LPC-8 4096              17921.68         13.4x       0.836      2.392x
+  LPC-8 1152              17846.11         13.4x       0.841      2.379x
+  LPC-12 4096             20016.20         12.0x       0.836      2.392x
+  LPC-8 search 4096       23968.45         10.0x       0.833      2.401x
+  LPC-8 search 1152       23893.32         10.0x       0.838      2.387x
+  4096 r6                  9537.71         25.1x       0.874      2.290x
+  1152 r6                 10337.89         23.2x       0.878      2.278x
+  LPC-8 r6 4096           20076.13         11.9x       0.830      2.411x
+  LPC-8 search r6 4096    26398.50          9.1x       0.828      2.417x
+  24b 4096 (large)         8799.02         27.2x       1.880      1.596x
+  24b 1152 (typical)       8941.25         26.8x       1.879      1.596x
+  24b 4096 r6             10965.68         21.9x       1.874      1.601x
+  24b LPC-8 4096          32516.35          7.4x       1.836      1.634x
+  24b mono 4096            3121.85         76.8x       1.882      1.594x
+  32b 4096 (large)        18571.95          8.6x       2.797      1.430x
+  32b 4096 r6             20196.47          7.9x       2.793      1.432x
 ```
 
 The encoder's output is platform-independent, so the Bytes/smp and Ratio columns are identical on every device; only the times differ.
@@ -124,16 +124,16 @@ RTF = encode_time / audio_duration, per pass (Time (ms) / 8 / 30 s; 20 s for the
 
 | Device | Clock | Test cases | Expected RTF | Real-time |
 |--------|-------|------------|--------------|-----------|
-| ESP32-S3 | 240 MHz | 16-bit no LPC, blocks 192-4096 | 0.047-0.054 | 19-21x |
-| ESP32-S3 | 240 MHz | 16-bit LPC-8, blocks 1152/4096 | 0.108-0.111 | 9x |
-| ESP32-S3 | 240 MHz | 24-bit no LPC, blocks 1152/4096 | 0.063-0.064 | 16x |
-| ESP32-S3 | 240 MHz | 32-bit, block 4096 | 0.26-0.30 | 3.3-3.8x |
-| ESP32-P4 | 360 MHz | 16-bit no LPC, blocks 192-4096 | 0.039-0.044 | 23-26x |
-| ESP32-P4 | 360 MHz | 16-bit LPC-8, blocks 1152/4096 | 0.081 | 12x |
-| ESP32-P4 | 360 MHz | 24-bit no LPC, blocks 1152/4096 | 0.050 | 20x |
-| ESP32-P4 | 360 MHz | 32-bit, block 4096 | 0.14-0.15 | 6.5-7.1x |
+| ESP32-S3 | 240 MHz | 16-bit no LPC, blocks 192-4096 | 0.039-0.046 | 22-26x |
+| ESP32-S3 | 240 MHz | 16-bit LPC-8, blocks 1152/4096 | 0.101-0.103 | 10x |
+| ESP32-S3 | 240 MHz | 24-bit no LPC, blocks 1152/4096 | 0.048-0.049 | 20-21x |
+| ESP32-S3 | 240 MHz | 32-bit, block 4096 | 0.20-0.21 | 4.7-5.1x |
+| ESP32-P4 | 360 MHz | 16-bit no LPC, blocks 192-4096 | 0.032-0.037 | 27-31x |
+| ESP32-P4 | 360 MHz | 16-bit LPC-8, blocks 1152/4096 | 0.074-0.075 | 13x |
+| ESP32-P4 | 360 MHz | 24-bit no LPC, blocks 1152/4096 | 0.037 | 27x |
+| ESP32-P4 | 360 MHz | 32-bit, block 4096 | 0.12-0.13 | 7.9-8.6x |
 
-The P4's 1.5x clock advantage translates into about 1.2x the S3's throughput on the 16- and 24-bit cases without LPC, 1.3-1.5x on 16-bit LPC (the stereo search gains the most), 1.6x on 24-bit LPC-8, and 1.9x on the 32-bit cases (64-bit analysis).
+The P4's 1.5x clock advantage translates into about 1.2x the S3's throughput on the 16-bit cases without LPC, 1.3-1.4x on the 24-bit ones, 1.3-1.5x on 16-bit LPC (the stereo search gains the most), 1.4x on 24-bit LPC-8, and 1.7x on the 32-bit cases (64-bit analysis).
 
 ### Bytes/Sample and Compression Ratio
 
