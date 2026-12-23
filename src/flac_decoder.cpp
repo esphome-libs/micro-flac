@@ -1627,19 +1627,13 @@ FLAC_HOT FLACDecoderResult FLACDecoder::decode_subframe_impl(uint32_t block_size
                     return result;
                 }
 
-                const int16_t* coefs = nullptr;
-                int32_t shift = 0;
                 if (this->subframe_.type >= SUBFRAME_TYPE_FIXED_MIN &&
                     this->subframe_.type <= SUBFRAME_TYPE_FIXED_MAX) {
-                    coefs = FIXED_COEFFICIENTS[this->lpc_.order];
-                    shift = 0;
+                    restore_fixed(dest, block_size, this->lpc_.order);
                 } else {
-                    coefs = this->lpc_.coefs;
-                    shift = this->lpc_.shift;
+                    restore_lpc(dest, block_size, this->subframe_.bits_per_sample, this->lpc_.coefs,
+                                this->lpc_.order, this->lpc_.shift);
                 }
-
-                restore_lpc(dest, block_size, this->subframe_.bits_per_sample, coefs,
-                            this->lpc_.order, shift);
 
                 if (this->subframe_.shift > 0) {
                     for (size_t i = 0; i < block_size; i++) {

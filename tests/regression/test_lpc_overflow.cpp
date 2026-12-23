@@ -12,28 +12,37 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Regression test for signed overflow in LPC restoration on corrupt frames.
+// Regression test for overflow in LPC and fixed-predictor restoration.
 //
-// Each case is a one-frame native FLAC stream whose LPC subframe is well formed
+// Each LPC case is a one-frame native FLAC stream whose subframe is well formed
 // (valid CRCs, legal precision and shift) but whose coefficients, warm-up
 // samples and residuals drive the restored signal past its bit depth, so the
 // prediction overflows. Such a frame reaches restore_lpc() from any corrupt or
-// hostile stream. The cases cover every restore path: the 32-bit and 64-bit
-// accumulators, each through an unrolled order (<= 12) and the generic loop
-// (order 32), plus the int64_t buffer of a 32-bit stream's 33-bit side channel.
+// hostile stream. The LPC cases cover every restore_lpc() path: the 32-bit and
+// 64-bit accumulators, each through an unrolled order (<= 12) and the generic
+// loop (order 32), plus the int64_t buffer of a 32-bit stream's 33-bit side
+// channel.
 //
 // The decoder must decode each frame without undefined behavior: built with
 // UBSan (the default here, -fno-sanitize-recover), a signed overflow aborts the
 // test. The garbage samples themselves are not checked; only that the frame
 // decodes and its warm-up samples come out unchanged.
 //
+// Fixed subframes overflow the same way, but restore_fixed() must also be exact
+// modulo 2^32 or 2^64: a 32-bit stream's intermediate sums wrap in valid frames
+// too. It is called directly and checked against the RFC's formulas, at lengths
+// down to the predictor order.
+//
 // Exits 0 on success; prints each failure and exits 1 otherwise.
 
 #include "crc.h"
+#include "lpc.h"
 #include "micro_flac/flac_decoder.h"
 
 #include <cstdint>
 #include <cstdio>
+#include <random>
+#include <type_traits>
 #include <vector>
 
 using micro_flac::calculate_crc8;
@@ -232,6 +241,38 @@ std::vector<int32_t> newest_only(int32_t value, size_t order) {
     return coefs;
 }
 
+// Random samples and residuals over the whole range of SampleT: they wrap at every order above 0,
+// and with int64_t the differences do not fit in 32 bits, as a 33-bit side channel's may not
+template <typename SampleT>
+void test_fixed(const char* name) {
+    using Unsigned = typename std::make_unsigned<SampleT>::type;
+    // RFC 9639 Section 9.2.5, newest sample first
+    static const int32_t COEFS[5][4] = {
+        {0, 0, 0, 0}, {1, 0, 0, 0}, {2, -1, 0, 0}, {3, -3, 1, 0}, {4, -6, 4, -1}};
+
+    std::mt19937_64 rng(1);
+    for (uint32_t order = 0; order <= 4; ++order) {
+        for (size_t length = order > 0 ? order : 1; length <= BLOCK_SIZE; ++length) {
+            std::vector<SampleT> buffer(length);
+            for (SampleT& value : buffer) {
+                value = static_cast<SampleT>(rng());
+            }
+            std::vector<SampleT> expected = buffer;
+            for (size_t i = order; i < length; ++i) {
+                Unsigned sum = static_cast<Unsigned>(expected[i]);
+                for (uint32_t k = 0; k < order; ++k) {
+                    sum += static_cast<Unsigned>(COEFS[order][k]) *
+                           static_cast<Unsigned>(expected[i - 1 - k]);
+                }
+                expected[i] = static_cast<SampleT>(sum);
+            }
+            micro_flac::restore_fixed(buffer.data(), length, order);
+            EXPECT(buffer == expected, "%s: order %u, %zu samples", name,
+                   static_cast<unsigned>(order), length);
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -260,9 +301,11 @@ int main() {
     for (const LpcCase& c : cases) {
         test_case(c);
     }
+    test_fixed<int32_t>("fixed_32bit");
+    test_fixed<int64_t>("fixed_wide_side");
 
     if (g_failures == 0) {
-        std::printf("All LPC overflow regression tests passed\n");
+        std::printf("All LPC and fixed-predictor overflow regression tests passed\n");
         return 0;
     }
     std::printf("%d failure(s)\n", g_failures);

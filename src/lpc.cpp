@@ -20,6 +20,7 @@
 
 #include <cstdint>
 #include <cstdlib>
+#include <type_traits>
 
 #ifdef MICRO_FLAC_DUMP_LPC_VECTORS
 #include <cstdio>
@@ -202,6 +203,71 @@ static void restore_lpc_64bit(int32_t* sub_frame_buffer, size_t num_of_samples,
     }
 #endif
 }
+
+// One running sum per order (see "Fixed-Predictor Restoration" in src/README.md)
+template <uint32_t ORDER, typename SampleT>
+static void restore_fixed_order(SampleT* buffer, size_t num_of_samples) {
+    using Unsigned = typename std::make_unsigned<SampleT>::type;
+    // The last warm-up sample and its first three differences; those ORDER does not use are dead
+    Unsigned sample = static_cast<Unsigned>(buffer[ORDER - 1]);
+    Unsigned d1 = 0;
+    Unsigned d2 = 0;
+    Unsigned d3 = 0;
+    if (ORDER >= 2) {
+        d1 = sample - static_cast<Unsigned>(buffer[ORDER - 2]);
+    }
+    if (ORDER >= 3) {
+        const Unsigned prev_d1 =
+            static_cast<Unsigned>(buffer[ORDER - 2]) - static_cast<Unsigned>(buffer[ORDER - 3]);
+        d2 = d1 - prev_d1;
+        if (ORDER >= 4) {
+            const Unsigned prev_prev_d1 =
+                static_cast<Unsigned>(buffer[ORDER - 3]) - static_cast<Unsigned>(buffer[ORDER - 4]);
+            const Unsigned prev_d2 = prev_d1 - prev_prev_d1;
+            d3 = d2 - prev_d2;
+        }
+    }
+    for (size_t i = ORDER; i < num_of_samples; i++) {
+        Unsigned sum = static_cast<Unsigned>(buffer[i]);
+        if (ORDER >= 4) {
+            d3 += sum;
+            sum = d3;
+        }
+        if (ORDER >= 3) {
+            d2 += sum;
+            sum = d2;
+        }
+        if (ORDER >= 2) {
+            d1 += sum;
+            sum = d1;
+        }
+        sample += sum;
+        buffer[i] = static_cast<SampleT>(sample);
+    }
+}
+
+template <typename SampleT>
+void restore_fixed(SampleT* buffer, size_t num_of_samples, uint32_t order) {
+    switch (order) {
+        case 1:
+            restore_fixed_order<1>(buffer, num_of_samples);
+            break;
+        case 2:
+            restore_fixed_order<2>(buffer, num_of_samples);
+            break;
+        case 3:
+            restore_fixed_order<3>(buffer, num_of_samples);
+            break;
+        case 4:
+            restore_fixed_order<4>(buffer, num_of_samples);
+            break;
+        default:  // Order 0: the residuals are the samples
+            break;
+    }
+}
+
+template void restore_fixed<int32_t>(int32_t*, size_t, uint32_t);
+template void restore_fixed<int64_t>(int64_t*, size_t, uint32_t);
 
 void restore_lpc(int32_t* sub_frame_buffer, size_t num_of_samples, uint32_t bits_per_sample,
                  const int16_t* coefs, uint32_t order, int32_t shift) {
