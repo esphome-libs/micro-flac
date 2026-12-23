@@ -17,6 +17,8 @@
 // code itself. Starts from every state that the caller's margins allow: bit buffer fill, position,
 // alignment and input size. Inputs end where their heap block does, so ASan sees a load past them.
 //
+// examples/test_lpc_asm runs it on a device, for the Xtensa instructions.
+//
 // Built with MICRO_FLAC_FORCE_32BIT_BUFFER it covers the devices' bit buffer, whose margin ahead of
 // the position is the tighter one.
 
