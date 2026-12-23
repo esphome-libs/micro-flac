@@ -37,7 +37,7 @@ using micro_flac::BitReaderLocal;
 using micro_flac::RICE_WINDOW_MARGIN;
 
 struct Decoded {
-    std::vector<int32_t> samples;
+    std::vector<int64_t> samples;  // Holds either output type whole
     size_t bit_position{0};
     // The code the input ended in, as the decoder saves it to resume from
     bool out_of_data{false};
@@ -59,6 +59,27 @@ void read_rest(BitReaderLocal state, uint8_t param, uint32_t count, Decoded& dec
         decoded.samples.push_back(sample);
     }
     decoded.bit_position = (state.buffer_index * 8) - state.bit_buffer_length;
+}
+
+// Whether the window, then read_rest(), decode the same as `expected` from `state`
+template <typename OutputT>
+bool window_matches(BitReaderLocal state, uint8_t param, uint32_t count, const Decoded& expected,
+                    uint32_t& window_samples) {
+    const size_t input_end = state.buffer_index + state.bytes_left;
+    std::vector<OutputT> output(count);
+    const OutputT* const end =
+        micro_flac::decode_rice_window(state, output.data(), output.data() + count, param);
+    output.resize(static_cast<size_t>(end - output.data()));
+    Decoded actual;
+    actual.samples.assign(output.begin(), output.end());
+    window_samples += static_cast<uint32_t>(actual.samples.size());
+    const bool consistent = state.buffer_index + state.bytes_left == input_end;
+    read_rest(state, param, count, actual);
+    return consistent && actual.samples == expected.samples &&
+           actual.bit_position == expected.bit_position &&
+           actual.out_of_data == expected.out_of_data &&
+           actual.unary_count == expected.unary_count &&
+           actual.binary_pending == expected.binary_pending;
 }
 
 }  // namespace
@@ -101,22 +122,15 @@ int main() {
                         Decoded expected;
                         read_rest(state, param, count, expected);
 
-                        Decoded actual;
-                        actual.samples.resize(count);
-                        const int32_t* const end = micro_flac::decode_rice_window(
-                            state, actual.samples.data(), actual.samples.data() + count, param);
-                        actual.samples.resize(static_cast<size_t>(end - actual.samples.data()));
-                        window_samples += static_cast<uint32_t>(actual.samples.size());
-                        const bool consistent = state.buffer_index + state.bytes_left == size;
-                        read_rest(state, param, count, actual);
-
-                        if (!consistent || actual.samples != expected.samples ||
-                            actual.bit_position != expected.bit_position ||
-                            actual.out_of_data != expected.out_of_data ||
-                            actual.unary_count != expected.unary_count ||
-                            actual.binary_pending != expected.binary_pending) {
-                            std::printf("FAIL: %u bytes, alignment %u, index %u, %u bits buffered, "
-                                        "parameter %u, %u samples\n",
+                        // The decoder needs int64_t for a 33-bit side channel
+                        const bool match32 =
+                            window_matches<int32_t>(state, param, count, expected, window_samples);
+                        const bool match64 =
+                            window_matches<int64_t>(state, param, count, expected, window_samples);
+                        if (!match32 || !match64) {
+                            std::printf("FAIL (%s output): %u bytes, alignment %u, index %u, "
+                                        "%u bits buffered, parameter %u, %u samples\n",
+                                        match32 ? "int64_t" : "int32_t",
                                         static_cast<unsigned>(size),
                                         static_cast<unsigned>(alignment),
                                         static_cast<unsigned>(index), static_cast<unsigned>(fill),
