@@ -58,7 +58,7 @@ jobs:
       - name: Run clang-tidy (embedded paths)
         env:
           CLANG_TIDY: clang-tidy-18
-          CLANG_TIDY_EXTRA_ARGS: -DFLAC_SOFT_CLZ=1 -DMICRO_FLAC_FORCE_32BIT_BUFFER -DFLAC_SPLIT_WIDE_LPC=1
+          CLANG_TIDY_EXTRA_ARGS: -DFLAC_SOFT_CLZ=1 -DMICRO_FLAC_FORCE_32BIT_BUFFER -DFLAC_RICE_WINDOW=1 -DFLAC_SPLIT_WIDE_LPC=1
         run: ./script/clang-tidy.sh
 
   include-check:
@@ -321,7 +321,7 @@ jobs:
   #   table and the encoder's clz32()/clz64()/ctz32()
   # - The 32-bit bit buffer, which selects the bit writer without merged codes.
   #   Every such target has it, so each leg forces it
-  # - Xtensa's 32-bit sums in the encoder's wide LPC
+  # - Xtensa's windowed Rice loop and the 32-bit sums of its wide encoder LPC
   # The 1-byte streaming run resumes mid-Rice-code.
   embedded-paths:
     name: "Test: ${{ matrix.name }}"
@@ -335,8 +335,8 @@ jobs:
             flags: -DFLAC_SOFT_CLZ=1 -DMICRO_FLAC_FORCE_32BIT_BUFFER
             symbols: LEADING_ZEROS_8
           - name: Xtensa C++ paths
-            flags: -DMICRO_FLAC_FORCE_32BIT_BUFFER -DFLAC_SPLIT_WIDE_LPC=1
-            symbols: split_residuals
+            flags: -DMICRO_FLAC_FORCE_32BIT_BUFFER -DFLAC_RICE_WINDOW=1 -DFLAC_SPLIT_WIDE_LPC=1
+            symbols: decode_rice_window split_residuals
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -429,18 +429,26 @@ jobs:
       # Standalone harness (no libFuzzer runtime needed) under ASan/UBSan.
       # Guards against harness compile/link regressions and gives the tree a
       # clang build; deep corpus fuzzing stays a local task (see tests/fuzz).
+      # The second build runs the bit reading of 32-bit Xtensa devices.
       - name: Configure fuzz harness (standalone)
-        run: cmake -B tests/fuzz/build -DFUZZ_USE_LIBFUZZER=OFF -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ tests/fuzz
+        run: |
+          cmake -B tests/fuzz/build -DFUZZ_USE_LIBFUZZER=OFF -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ tests/fuzz
+          cmake -B tests/fuzz/build-xtensa -DFUZZ_USE_LIBFUZZER=OFF -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_CXX_FLAGS="-DMICRO_FLAC_FORCE_32BIT_BUFFER -DFLAC_RICE_WINDOW=1" tests/fuzz
 
       - name: Build fuzz harness
-        run: cmake --build tests/fuzz/build -j"$(nproc)"
+        run: |
+          cmake --build tests/fuzz/build -j"$(nproc)"
+          cmake --build tests/fuzz/build-xtensa -j"$(nproc)"
 
       - name: Run standalone torture battery
         env:
           FUZZ_ITERATIONS: '500'
           ASAN_OPTIONS: abort_on_error=1
           UBSAN_OPTIONS: halt_on_error=1
-        run: ./tests/fuzz/build/fuzz_flac_decode
+        run: |
+          ./tests/fuzz/build/fuzz_flac_decode
+          ./tests/fuzz/build-xtensa/fuzz_flac_decode
 
   # The ESP32 apps in examples/, built as their READMEs build them: one build directory per
   # target with its sdkconfig inside (ESP-IDF adds the target's sdkconfig.defaults.<target>).

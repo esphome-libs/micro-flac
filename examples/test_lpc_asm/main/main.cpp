@@ -15,7 +15,8 @@
 // LPC Assembly Correctness Test
 //
 // Compares Xtensa assembly LPC restoration output against reference C++ output
-// captured from host decoding of real FLAC files.
+// captured from host decoding of real FLAC files. Also runs tests/regression/test_rice_window.cpp,
+// for the Xtensa instructions in bit_reader.h.
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -26,6 +27,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+
+// main() of tests/regression/test_rice_window.cpp, renamed by CMakeLists.txt
+int test_rice_window();
 
 extern "C" void app_main(void) {
     // Delay to allow serial monitor to connect after upload
@@ -87,12 +91,15 @@ extern "C" void app_main(void) {
         free(buffer);
     }
 
+    printf("\nWindowed Rice loop:\n");
+    const bool rice_window_passed = test_rice_window() == 0;
+
     printf("\n========================================\n");
     printf("Results: %u passed, %u failed, %u total\n", (unsigned)pass_count, (unsigned)fail_count,
            (unsigned)lpc_test_vector_count);
     printf("========================================\n");
 
-    if (fail_count == 0) {
+    if (fail_count == 0 && rice_window_passed) {
         printf("\nALL TESTS PASSED\n");
     } else {
         printf("\nSOME TESTS FAILED\n");
