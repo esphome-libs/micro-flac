@@ -37,20 +37,22 @@ using micro_flac::RICE_WINDOW_MARGIN;
 struct Decoded {
     std::vector<int32_t> samples;
     size_t bit_position{0};
+    // The code the input ended in, as the decoder saves it to resume from
     bool out_of_data{false};
+    uint32_t unary_count{0};
+    bool binary_pending{false};
 };
 
 // Append codes from `state` until there are `count` samples or the input ends
 void read_rest(BitReaderLocal state, uint8_t param, uint32_t count, Decoded& decoded) {
     const uint32_t mask = (1U << param) - 1;
     const uint8_t* clz_table = micro_flac::rice_clz_table();
-    uint32_t unary_count = 0;
-    bool binary_pending = false;
     while (decoded.samples.size() < count) {
-        const int32_t sample = micro_flac::read_rice_sint_local(
-            state, param, mask, clz_table, &decoded.out_of_data, &unary_count, &binary_pending);
+        const int32_t sample =
+            micro_flac::read_rice_sint_local(state, param, mask, clz_table, &decoded.out_of_data,
+                                             &decoded.unary_count, &decoded.binary_pending);
         if (decoded.out_of_data) {
-            return;
+            break;
         }
         decoded.samples.push_back(sample);
     }
@@ -108,7 +110,9 @@ int main() {
 
                         if (!consistent || actual.samples != expected.samples ||
                             actual.bit_position != expected.bit_position ||
-                            actual.out_of_data != expected.out_of_data) {
+                            actual.out_of_data != expected.out_of_data ||
+                            actual.unary_count != expected.unary_count ||
+                            actual.binary_pending != expected.binary_pending) {
                             std::printf("FAIL: %u bytes, alignment %u, index %u, %u bits buffered, "
                                         "parameter %u, %u samples\n",
                                         static_cast<unsigned>(size),
