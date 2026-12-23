@@ -149,9 +149,10 @@
 
 namespace micro_flac {
 
-// Types for reading bytes more than one at a time. The buffer's real type is the caller's, so these
-// must be allowed to alias it.
+// Types for reading and writing bytes more than one at a time. The buffer's real type is the
+// caller's, so these must be allowed to alias it.
 typedef int16_t FLAC_MAY_ALIAS aliased_int16_t;
+typedef int32_t FLAC_MAY_ALIAS aliased_int32_t;
 typedef uint32_t FLAC_MAY_ALIAS aliased_uint32_t;
 
 // ============================================================================

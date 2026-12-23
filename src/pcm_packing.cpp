@@ -17,6 +17,7 @@
 #include "compiler.h"
 #include "wrapping_arithmetic.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstring>
 #include <type_traits>
@@ -27,40 +28,99 @@ namespace micro_flac {
 // Packing
 // ============================================================================
 
-FLAC_OPTIMIZE_O3
-static void write_samples_nch(uint8_t* output_buffer, const int32_t* block_samples, uint32_t stride,
-                              uint32_t count, uint32_t bytes_per_sample, uint32_t shift_amount,
-                              uint32_t num_channels) {
-    uint32_t output_index = 0;
-
-    for (uint32_t i = 0; i < count; i++) {
-        for (uint32_t j = 0; j < num_channels; j++) {
-            int32_t sample = block_samples[(j * stride) + i];
-            sample = wshl32(sample, shift_amount);
-
-            for (uint32_t byte = 0; byte < bytes_per_sample; byte++) {
-                output_buffer[output_index++] =
-                    static_cast<uint8_t>(wshr32(sample, byte * 8) & 0xFF);
-            }
-        }
+// Call body(shift), with a compile-time 0 for depths of whole bytes, whose loops then don't shift
+template <typename Body>
+static FLAC_ALWAYS_INLINE void with_output_shift(uint32_t shift, Body body) {
+    if (shift == 0) {
+        body(std::integral_constant<uint32_t, 0>{});
+    } else {
+        body(shift);
     }
+}
+
+// Frames per channel that the two writers below take at a time (src/README.md, Output, says why)
+static constexpr uint32_t WRITE_SLICE_FRAMES = 256;
+
+// Call body(start, length) for each slice of `count` frames
+template <typename Body>
+static FLAC_ALWAYS_INLINE void for_each_slice(uint32_t count, Body body) {
+    for (uint32_t start = 0; start < count; start += WRITE_SLICE_FRAMES) {
+        body(start, std::min(count - start, WRITE_SLICE_FRAMES));
+    }
+}
+
+// Any depth, channel count and alignment, as bytes
+template <uint32_t BYTES>
+static void write_samples_bytes(uint8_t* output_buffer, const int32_t* block_samples,
+                                uint32_t stride, uint32_t count, uint32_t shift_amount,
+                                uint32_t num_channels) {
+    const size_t frame_bytes = static_cast<size_t>(BYTES) * num_channels;
+    for_each_slice(count, [=](uint32_t start, uint32_t length) {
+        for (uint32_t ch = 0; ch < num_channels; ch++) {
+            const int32_t* samples = block_samples + (static_cast<size_t>(ch) * stride) + start;
+            uint8_t* out =
+                output_buffer + (start * frame_bytes) + (static_cast<size_t>(ch) * BYTES);
+            with_output_shift(shift_amount, [=](auto shift) mutable {
+                for (uint32_t i = 0; i < length; i++) {
+                    const uint32_t sample = u32(samples[i]) << shift;
+                    out[0] = static_cast<uint8_t>(sample);
+                    if (BYTES > 1) {
+                        out[1] = static_cast<uint8_t>(sample >> 8);
+                    }
+                    if (BYTES > 2) {
+                        out[2] = static_cast<uint8_t>(sample >> 16);
+                    }
+                    if (BYTES > 3) {
+                        out[3] = static_cast<uint8_t>(sample >> 24);
+                    }
+                    out += frame_bytes;
+                }
+            });
+        }
+    });
+}
+
+// The same as native stores of T, int16_t or int32_t, to a buffer aligned for it
+template <typename T>
+static void write_samples_native(uint8_t* output_buffer, const int32_t* block_samples,
+                                 uint32_t stride, uint32_t count, uint32_t shift_amount,
+                                 uint32_t num_channels) {
+    typedef T FLAC_MAY_ALIAS aliased_t;  // A template argument would drop the attribute
+    for_each_slice(count, [=](uint32_t start, uint32_t length) {
+        for (uint32_t ch = 0; ch < num_channels; ch++) {
+            const int32_t* samples = block_samples + (static_cast<size_t>(ch) * stride) + start;
+            aliased_t* out = reinterpret_cast<aliased_t*>(output_buffer) +
+                             (static_cast<size_t>(start) * num_channels) + ch;
+            with_output_shift(shift_amount, [=](auto shift) mutable {
+                for (uint32_t i = 0; i < length; i++) {
+                    *out = static_cast<T>(wshl32(samples[i], shift));
+                    out += num_channels;
+                }
+            });
+        }
+    });
 }
 
 FLAC_OPTIMIZE_O3
 static void write_samples_16bit_1ch(uint8_t* output_buffer, const int32_t* block_samples,
                                     uint32_t count) {
     // 16-bit mono fast path with pointer arithmetic and loop unrolling
-    int16_t* output_samples = reinterpret_cast<int16_t*>(output_buffer);
+    aliased_int16_t* output_samples = reinterpret_cast<aliased_int16_t*>(output_buffer);
     const int32_t* samples = block_samples;
 
     uint32_t i = 0;
     const uint32_t unroll_limit = count & ~3U;  // Round down to multiple of 4
 
+    // All loads first: the compiler cannot move one ahead of a store that may alias it
     for (; i < unroll_limit; i += 4) {
-        output_samples[i] = static_cast<int16_t>(samples[i]);
-        output_samples[i + 1] = static_cast<int16_t>(samples[i + 1]);
-        output_samples[i + 2] = static_cast<int16_t>(samples[i + 2]);
-        output_samples[i + 3] = static_cast<int16_t>(samples[i + 3]);
+        const int32_t s0 = samples[i];
+        const int32_t s1 = samples[i + 1];
+        const int32_t s2 = samples[i + 2];
+        const int32_t s3 = samples[i + 3];
+        output_samples[i] = static_cast<int16_t>(s0);
+        output_samples[i + 1] = static_cast<int16_t>(s1);
+        output_samples[i + 2] = static_cast<int16_t>(s2);
+        output_samples[i + 3] = static_cast<int16_t>(s3);
     }
 
     for (; i < count; ++i) {
@@ -72,22 +132,31 @@ FLAC_OPTIMIZE_O3
 static void write_samples_16bit_2ch(uint8_t* output_buffer, const int32_t* block_samples,
                                     uint32_t stride, uint32_t count) {
     // 16-bit stereo fast path with pointer arithmetic and 4-sample unrolling
-    int16_t* output_samples = reinterpret_cast<int16_t*>(output_buffer);
+    aliased_int16_t* output_samples = reinterpret_cast<aliased_int16_t*>(output_buffer);
     const int32_t* left = block_samples;
     const int32_t* right = block_samples + stride;
 
     uint32_t i = 0;
     const uint32_t unroll_limit = count & ~3U;  // Round down to multiple of 4
 
+    // All loads first, as above
     for (; i < unroll_limit; i += 4) {
-        output_samples[0] = static_cast<int16_t>(left[i]);
-        output_samples[1] = static_cast<int16_t>(right[i]);
-        output_samples[2] = static_cast<int16_t>(left[i + 1]);
-        output_samples[3] = static_cast<int16_t>(right[i + 1]);
-        output_samples[4] = static_cast<int16_t>(left[i + 2]);
-        output_samples[5] = static_cast<int16_t>(right[i + 2]);
-        output_samples[6] = static_cast<int16_t>(left[i + 3]);
-        output_samples[7] = static_cast<int16_t>(right[i + 3]);
+        const int32_t l0 = left[i];
+        const int32_t r0 = right[i];
+        const int32_t l1 = left[i + 1];
+        const int32_t r1 = right[i + 1];
+        const int32_t l2 = left[i + 2];
+        const int32_t r2 = right[i + 2];
+        const int32_t l3 = left[i + 3];
+        const int32_t r3 = right[i + 3];
+        output_samples[0] = static_cast<int16_t>(l0);
+        output_samples[1] = static_cast<int16_t>(r0);
+        output_samples[2] = static_cast<int16_t>(l1);
+        output_samples[3] = static_cast<int16_t>(r1);
+        output_samples[4] = static_cast<int16_t>(l2);
+        output_samples[5] = static_cast<int16_t>(r2);
+        output_samples[6] = static_cast<int16_t>(l3);
+        output_samples[7] = static_cast<int16_t>(r3);
         output_samples += 8;
     }
 
@@ -108,7 +177,7 @@ static void write_samples_24bit_2ch_aligned(uint8_t* output_buffer, const int32_
     // Byte layout of 2 stereo pairs in memory (little-endian):
     //   L0[0] L0[1] L0[2] R0[0]   R0[1] R0[2] L1[0] L1[1]   L1[2] R1[0] R1[1] R1[2]
     //   \------ word0 ------/     \------ word1 ------/     \------ word2 ------/
-    uint32_t* out32 = reinterpret_cast<uint32_t*>(output_buffer);
+    aliased_uint32_t* out32 = reinterpret_cast<aliased_uint32_t*>(output_buffer);
     const int32_t* left = block_samples;
     const int32_t* right = block_samples + stride;
 
@@ -143,55 +212,32 @@ static void write_samples_24bit_2ch_aligned(uint8_t* output_buffer, const int32_
 }
 
 FLAC_OPTIMIZE_O3
-static void write_samples_24bit_2ch(uint8_t* output_buffer, const int32_t* block_samples,
-                                    uint32_t stride, uint32_t count) {
-    // 24-bit stereo fast path with 2-sample unrolling (due to larger sample size)
-    uint32_t output_index = 0;
-    uint32_t i = 0;
-    const uint32_t unroll_limit = count & ~1U;  // Round down to multiple of 2
+static void write_samples_24bit_1ch_aligned(uint8_t* output_buffer, const int32_t* block_samples,
+                                            uint32_t count) {
+    // As the stereo path above: 4 samples are 3 words
+    aliased_uint32_t* out32 = reinterpret_cast<aliased_uint32_t*>(output_buffer);
+    const uint32_t unroll_limit = count & ~3U;
 
-    for (; i < unroll_limit; i += 2) {
-        // Sample 0 - Left and Right channels
-        int32_t sample_0_l = block_samples[i];
-        int32_t sample_0_r = block_samples[stride + i];
-        // Sample 1 - Left and Right channels
-        int32_t sample_1_l = block_samples[i + 1];
-        int32_t sample_1_r = block_samples[stride + i + 1];
+    for (uint32_t i = 0; i < unroll_limit; i += 4) {
+        const uint32_t s0 = u32(block_samples[i]);
+        const uint32_t s1 = u32(block_samples[i + 1]);
+        const uint32_t s2 = u32(block_samples[i + 2]);
+        const uint32_t s3 = u32(block_samples[i + 3]);
 
-        // Direct 24-bit writes (little-endian)
-        output_buffer[output_index++] = static_cast<uint8_t>(sample_0_l & 0xFF);
-        output_buffer[output_index++] = static_cast<uint8_t>((sample_0_l >> 8) & 0xFF);
-        output_buffer[output_index++] = static_cast<uint8_t>((sample_0_l >> 16) & 0xFF);
-        output_buffer[output_index++] = static_cast<uint8_t>(sample_0_r & 0xFF);
-        output_buffer[output_index++] = static_cast<uint8_t>((sample_0_r >> 8) & 0xFF);
-        output_buffer[output_index++] = static_cast<uint8_t>((sample_0_r >> 16) & 0xFF);
-
-        output_buffer[output_index++] = static_cast<uint8_t>(sample_1_l & 0xFF);
-        output_buffer[output_index++] = static_cast<uint8_t>((sample_1_l >> 8) & 0xFF);
-        output_buffer[output_index++] = static_cast<uint8_t>((sample_1_l >> 16) & 0xFF);
-        output_buffer[output_index++] = static_cast<uint8_t>(sample_1_r & 0xFF);
-        output_buffer[output_index++] = static_cast<uint8_t>((sample_1_r >> 8) & 0xFF);
-        output_buffer[output_index++] = static_cast<uint8_t>((sample_1_r >> 16) & 0xFF);
+        out32[0] = (s0 & 0xFFFFFFU) | (s1 << 24);       // NOLINT(readability-magic-numbers)
+        out32[1] = ((s1 >> 8) & 0xFFFFU) | (s2 << 16);  // NOLINT(readability-magic-numbers)
+        out32[2] = ((s2 >> 16) & 0xFFU) | (s3 << 8);    // NOLINT(readability-magic-numbers)
+        out32 += 3;
     }
-
-    for (; i < count; ++i) {
-        int32_t sample_l = block_samples[i];
-        int32_t sample_r = block_samples[stride + i];
-
-        output_buffer[output_index++] = static_cast<uint8_t>(sample_l & 0xFF);
-        output_buffer[output_index++] = static_cast<uint8_t>((sample_l >> 8) & 0xFF);
-        output_buffer[output_index++] = static_cast<uint8_t>((sample_l >> 16) & 0xFF);
-        output_buffer[output_index++] = static_cast<uint8_t>(sample_r & 0xFF);
-        output_buffer[output_index++] = static_cast<uint8_t>((sample_r >> 8) & 0xFF);
-        output_buffer[output_index++] = static_cast<uint8_t>((sample_r >> 16) & 0xFF);
-    }
+    write_samples_bytes<3>(reinterpret_cast<uint8_t*>(out32), block_samples + unroll_limit, 0,
+                           count - unroll_limit, 0, 1);
 }
 
 FLAC_OPTIMIZE_O3
 static void write_samples_32bit_1ch(uint8_t* output_buffer, const int32_t* block_samples,
                                     uint32_t count, uint32_t shift_amount) {
     // 32-bit mono fast path with pointer arithmetic and loop unrolling
-    int32_t* output_samples = reinterpret_cast<int32_t*>(output_buffer);
+    aliased_int32_t* output_samples = reinterpret_cast<aliased_int32_t*>(output_buffer);
     const int32_t* samples = block_samples;
 
     uint32_t i = 0;
@@ -213,7 +259,7 @@ FLAC_OPTIMIZE_O3
 static void write_samples_32bit_2ch(uint8_t* output_buffer, const int32_t* block_samples,
                                     uint32_t stride, uint32_t count, uint32_t shift_amount) {
     // 32-bit stereo fast path with pointer arithmetic and 4-sample unrolling
-    int32_t* output_samples = reinterpret_cast<int32_t*>(output_buffer);
+    aliased_int32_t* output_samples = reinterpret_cast<aliased_int32_t*>(output_buffer);
     const int32_t* left = block_samples;
     const int32_t* right = block_samples + stride;
 
@@ -239,68 +285,56 @@ static void write_samples_32bit_2ch(uint8_t* output_buffer, const int32_t* block
     }
 }
 
-FLAC_OPTIMIZE_O3
-static void write_samples_32bit_nch(uint8_t* output_buffer, const int32_t* block_samples,
-                                    uint32_t stride, uint32_t count, uint32_t shift_amount,
-                                    uint32_t num_channels) {
-    int32_t* output_samples = reinterpret_cast<int32_t*>(output_buffer);
-    uint32_t output_index = 0;
-
-    for (uint32_t i = 0; i < count; ++i) {
-        for (uint32_t ch = 0; ch < num_channels; ++ch) {
-            output_samples[output_index++] = wshl32(block_samples[ch * stride + i], shift_amount);
-        }
-    }
-}
-
 void write_samples(uint8_t* output_buffer, const int32_t* block_samples, uint32_t stride,
                    uint32_t count, uint32_t bits_per_sample, uint32_t num_channels,
                    bool output_32bit) {
-    // Check output buffer alignment for fast paths that use reinterpret_cast.
-    const bool aligned_4 = (reinterpret_cast<uintptr_t>(output_buffer) % 4) == 0;
-    const bool aligned_2 = (reinterpret_cast<uintptr_t>(output_buffer) % 2) == 0;
+    // Samples are left-justified in 4 bytes (output_32bit, set only by the int32_t* decode()
+    // overload), or in as few bytes as hold them
+    const uint32_t bytes_per_sample = output_32bit ? 4 : (bits_per_sample + 7) / 8;
+    const uint32_t shift_amount = (bytes_per_sample * 8) - bits_per_sample;
 
-    if (output_32bit) {
-        // 32-bit output mode: all samples output as 4 bytes, left-justified (MSB-aligned).
-        // Only the int32_t* decode() overload sets it, whose 4-byte-aligned buffer
-        // takes the native int32_t paths.
-        uint32_t shift_amount = 32 - bits_per_sample;
+    // Native stores need an aligned buffer. Packed samples are little-endian, so they also need a
+    // little-endian target; int32_t output is in the target's own order, and its buffer always
+    // aligned.
+    const uintptr_t address = reinterpret_cast<uintptr_t>(output_buffer);
+    const bool native_order = output_32bit || FLAC_LITTLE_ENDIAN != 0;
+    const bool native_4 = native_order && (address % 4) == 0;
+    const bool native_2 = native_order && (address % 2) == 0;
 
-        if (aligned_4 && num_channels == 1) {
-            write_samples_32bit_1ch(output_buffer, block_samples, count, shift_amount);
-        } else if (aligned_4 && num_channels == 2) {
-            write_samples_32bit_2ch(output_buffer, block_samples, stride, count, shift_amount);
-        } else if (aligned_4) {
-            write_samples_32bit_nch(output_buffer, block_samples, stride, count, shift_amount,
-                                    num_channels);
-        } else {
-            write_samples_nch(output_buffer, block_samples, stride, count, 4, shift_amount,
-                              num_channels);
-        }
-    } else {
-        // Native output mode: pack to nearest byte boundary, little-endian
-        uint32_t shift_amount = 0;
-        if (bits_per_sample % 8 != 0) {
-            shift_amount = 8 - (bits_per_sample % 8);
-        }
-
-        // The 16-bit and aligned 24-bit paths store native words, which are
-        // little-endian only on a little-endian target
-        const bool native_stores = FLAC_LITTLE_ENDIAN != 0;
-
-        if (native_stores && aligned_2 && bits_per_sample == 16 && num_channels == 1) {
+    if (bytes_per_sample == 2 && native_2) {
+        if (bits_per_sample == 16 && num_channels == 1) {
             write_samples_16bit_1ch(output_buffer, block_samples, count);
-        } else if (native_stores && aligned_2 && bits_per_sample == 16 && num_channels == 2) {
+        } else if (bits_per_sample == 16 && num_channels == 2) {
             write_samples_16bit_2ch(output_buffer, block_samples, stride, count);
-        } else if (native_stores && aligned_4 && bits_per_sample == 24 && num_channels == 2) {
-            write_samples_24bit_2ch_aligned(output_buffer, block_samples, stride, count);
-        } else if (bits_per_sample == 24 && num_channels == 2) {
-            write_samples_24bit_2ch(output_buffer, block_samples, stride, count);
         } else {
-            uint32_t bytes_per_sample = (bits_per_sample + 7) / 8;
-            write_samples_nch(output_buffer, block_samples, stride, count, bytes_per_sample,
-                              shift_amount, num_channels);
+            write_samples_native<int16_t>(output_buffer, block_samples, stride, count, shift_amount,
+                                          num_channels);
         }
+    } else if (!output_32bit && bits_per_sample == 24 && native_4 && num_channels == 1) {
+        write_samples_24bit_1ch_aligned(output_buffer, block_samples, count);
+    } else if (!output_32bit && bits_per_sample == 24 && native_4 && num_channels == 2) {
+        write_samples_24bit_2ch_aligned(output_buffer, block_samples, stride, count);
+    } else if (bytes_per_sample == 4 && native_4) {
+        if (num_channels == 1) {
+            write_samples_32bit_1ch(output_buffer, block_samples, count, shift_amount);
+        } else if (num_channels == 2) {
+            write_samples_32bit_2ch(output_buffer, block_samples, stride, count, shift_amount);
+        } else {
+            write_samples_native<int32_t>(output_buffer, block_samples, stride, count, shift_amount,
+                                          num_channels);
+        }
+    } else if (bytes_per_sample == 1) {
+        write_samples_bytes<1>(output_buffer, block_samples, stride, count, shift_amount,
+                               num_channels);
+    } else if (bytes_per_sample == 2) {
+        write_samples_bytes<2>(output_buffer, block_samples, stride, count, shift_amount,
+                               num_channels);
+    } else if (bytes_per_sample == 3) {
+        write_samples_bytes<3>(output_buffer, block_samples, stride, count, shift_amount,
+                               num_channels);
+    } else {
+        write_samples_bytes<4>(output_buffer, block_samples, stride, count, shift_amount,
+                               num_channels);
     }
 }
 
@@ -345,15 +379,17 @@ FLAC_ALWAYS_INLINE int32_t read_packed_sample(const uint8_t* p, Shift shift) {
     return static_cast<int32_t>(top) >> shift;
 }
 
-// One 4-byte sample, at any alignment, shifted down from the top of the word
+// One 4-byte sample, shifted down from the top of the word. ALIGNED promises p is 4-byte aligned.
+// No memcpy: ESP-IDF's Xtensa builds would call the ROM's for every sample.
+template <bool ALIGNED>
 FLAC_ALWAYS_INLINE int32_t read_sample32(const uint8_t* p, uint32_t shift) {
     uint32_t word = 0;
-#if FLAC_LITTLE_ENDIAN
-    std::memcpy(&word, p, sizeof(word));
-#else
-    word = static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
-           (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
-#endif
+    if (ALIGNED && FLAC_LITTLE_ENDIAN != 0) {
+        word = *reinterpret_cast<const aliased_uint32_t*>(p);
+    } else {
+        word = static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+               (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+    }
     return static_cast<int32_t>(word) >> shift;
 }
 
@@ -577,7 +613,7 @@ int32_t unpack_sample(const uint8_t* p, uint32_t bps, uint32_t bytes) {
         case 3:
             return read_packed_sample<3>(p, shift);
         default:  // 4
-            return read_sample32(p, shift);
+            return read_sample32<false>(p, shift);
     }
 }
 
@@ -589,46 +625,76 @@ int32_t unpack_sample(const uint8_t* p, uint32_t bps, uint32_t bytes) {
 // reschedules their loops. Mid and side are formed in 64 bits. Only 25-32 bit
 // streams run these, so they sit in FLAC_COLD_SECTION (compiler.h).
 
+namespace {
+
+// Call store(i, sample) for n samples, the first at p and each `step` bytes after the last
+template <bool ALIGNED, typename Store>
+FLAC_ALWAYS_INLINE void for_each_sample32(const uint8_t* p, uint32_t n, size_t step, uint32_t shift,
+                                          Store store) {
+    for (uint32_t i = 0; i < n; i++) {
+        store(i, read_sample32<ALIGNED>(p, shift));
+        p += step;
+    }
+}
+
+// Call store(i, left, right) for n stereo frames from p on
+template <bool ALIGNED, typename Store>
+FLAC_ALWAYS_INLINE void for_each_pair32(const uint8_t* p, uint32_t n, uint32_t shift, Store store) {
+    for (uint32_t i = 0; i < n; i++) {
+        store(i, read_sample32<ALIGNED>(p, shift), read_sample32<ALIGNED>(p + 4, shift));
+        p += 8;
+    }
+}
+
+FLAC_ALWAYS_INLINE bool is_word_aligned(const uint8_t* p) {
+    return (reinterpret_cast<uintptr_t>(p) & 3U) == 0;
+}
+
+template <typename Store>
+FLAC_ALWAYS_INLINE void for_each_pair32(const uint8_t* p, uint32_t n, uint32_t shift, Store store) {
+    if (is_word_aligned(p)) {
+        for_each_pair32<true>(p, n, shift, store);
+    } else {
+        for_each_pair32<false>(p, n, shift, store);
+    }
+}
+
+}  // namespace
+
 FLAC_COLD_SECTION void unpack_channel32(int32_t* dst, const uint8_t* src, uint32_t n, uint32_t ch,
                                         uint32_t num_channels, uint32_t bps) {
     const size_t frame_bytes = static_cast<size_t>(4) * num_channels;
     const uint8_t* p = src + (static_cast<size_t>(4) * ch);
-    const uint32_t shift = 32 - bps;
-    for (uint32_t i = 0; i < n; i++) {
-        dst[i] = read_sample32(p + (static_cast<size_t>(i) * frame_bytes), shift);
+    const auto store = [=](uint32_t i, int32_t sample) { dst[i] = sample; };
+    if (is_word_aligned(p)) {
+        for_each_sample32<true>(p, n, frame_bytes, 32 - bps, store);
+    } else {
+        for_each_sample32<false>(p, n, frame_bytes, 32 - bps, store);
     }
 }
 
 FLAC_COLD_SECTION void unpack_stereo32(int32_t* left, int32_t* right, const uint8_t* src,
                                        uint32_t n, uint32_t bps) {
-    const uint32_t shift = 32 - bps;
-    for (uint32_t i = 0; i < n; i++) {
-        const uint8_t* p = src + (static_cast<size_t>(i) * 8);
-        left[i] = read_sample32(p, shift);
-        right[i] = read_sample32(p + 4, shift);
-    }
+    for_each_pair32(src, n, 32 - bps, [=](uint32_t i, int32_t l, int32_t r) {
+        left[i] = l;
+        right[i] = r;
+    });
 }
 
 FLAC_COLD_SECTION void unpack_mid32(int32_t* dst, const uint8_t* src, uint32_t n, uint32_t bps,
                                     uint32_t wasted) {
-    const uint32_t shift = 32 - bps;
-    for (uint32_t i = 0; i < n; i++) {
-        const uint8_t* p = src + (static_cast<size_t>(i) * 8);
-        const int64_t sum =
-            static_cast<int64_t>(read_sample32(p, shift)) + read_sample32(p + 4, shift);
-        dst[i] = static_cast<int32_t>(static_cast<uint32_t>(sum >> (wasted + 1)));
-    }
+    for_each_pair32(src, n, 32 - bps, [=](uint32_t i, int32_t l, int32_t r) {
+        dst[i] = static_cast<int32_t>(
+            static_cast<uint32_t>((static_cast<int64_t>(l) + r) >> (wasted + 1)));
+    });
 }
 
 FLAC_COLD_SECTION void unpack_side32(int32_t* dst, const uint8_t* src, uint32_t n, uint32_t bps,
                                      uint32_t wasted) {
-    const uint32_t shift = 32 - bps;
-    for (uint32_t i = 0; i < n; i++) {
-        const uint8_t* p = src + (static_cast<size_t>(i) * 8);
-        const int64_t difference =
-            static_cast<int64_t>(read_sample32(p, shift)) - read_sample32(p + 4, shift);
-        dst[i] = static_cast<int32_t>(static_cast<uint32_t>(difference >> wasted));
-    }
+    for_each_pair32(src, n, 32 - bps, [=](uint32_t i, int32_t l, int32_t r) {
+        dst[i] =
+            static_cast<int32_t>(static_cast<uint32_t>((static_cast<int64_t>(l) - r) >> wasted));
+    });
 }
 
 }  // namespace micro_flac
