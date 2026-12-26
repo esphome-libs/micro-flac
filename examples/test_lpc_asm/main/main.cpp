@@ -74,6 +74,30 @@ static int64_t predict(const int32_t* window, const int16_t* coefs, uint32_t ord
     return sum >> shift;
 }
 
+// Restores samples[order, count) as the decoder does: a slice at a time, each from the history
+// before it. The slices end at random places, so any sample can be the first or last of one.
+template <typename SampleT>
+static void restore_in_slices(SampleT* samples, size_t count, uint32_t bits, const int16_t* coefs,
+                              uint32_t order, int32_t shift) {
+    alignas(4) int16_t padded[32] = {};
+    const uint32_t history = micro_flac::lpc_history(order);
+    int32_t sum = 0;
+    for (uint32_t i = 0; i < order; i++) {
+        padded[history - order + i] = coefs[i];
+        sum += coefs[i];
+    }
+    const micro_flac::LpcFilter filter{
+        padded, order, shift,
+        sum,    bits,  micro_flac::lpc_has_small_sums(padded, history, shift, bits)};
+    for (size_t done = order; done < count;) {
+        const size_t left = count - done;
+        const size_t length = (next_random() % 4 == 0) ? left : 1 + (next_random() % left);
+        const uint32_t available = (done < history) ? static_cast<uint32_t>(done) : history;
+        micro_flac::restore_lpc(samples + done, length, available, filter);
+        done += length;
+    }
+}
+
 // One random case: a signal `bits` bits deep and a predictor, whose residuals must restore to that
 // signal. Full scale takes only the extreme samples and coefficients. Returns whether it passed.
 static bool run_random_case(uint32_t order, uint32_t bits, bool full_scale) {
@@ -115,7 +139,7 @@ static bool run_random_case(uint32_t order, uint32_t bits, bool full_scale) {
         samples[i] = static_cast<int32_t>(static_cast<uint32_t>(signal[i]) -
                                           static_cast<uint32_t>(prediction));
     }
-    micro_flac::restore_lpc(samples, count, bits, coefs, order, shift);
+    restore_in_slices(samples, count, bits, coefs, order, shift);
     return memcmp(samples, signal, count * sizeof(int32_t)) == 0 && samples[-1] == GUARD &&
            samples[count] == GUARD;
 }
@@ -140,7 +164,7 @@ static bool run_narrow_exit_case(uint32_t order, uint32_t count, uint32_t wide_i
             (i < order) ? 0 : predict(signal + i - order, coefs, order, shift);
         buffer[i] = static_cast<int32_t>(signal[i] - prediction);
     }
-    micro_flac::restore_lpc(buffer, count, 17, coefs, order, shift);
+    restore_in_slices(buffer, count, 17, coefs, order, shift);
     return memcmp(buffer, signal, count * sizeof(int32_t)) == 0;
 }
 
@@ -198,7 +222,7 @@ static bool run_random_side_case(uint32_t order, bool full_scale, bool& needs_33
         needs_33_bits = needs_33_bits || sample != static_cast<int32_t>(sample);
     }
     samples[count] = GUARD;
-    micro_flac::restore_lpc(samples, count, 33, coefs, order, shift);
+    restore_in_slices(samples, count, 33, coefs, order, shift);
     return memcmp(samples, signal, count * sizeof(int64_t)) == 0 && samples[-1] == GUARD &&
            samples[count] == GUARD;
 }
@@ -321,7 +345,7 @@ static bool run_direct_case(uint32_t taps, uint32_t bits) {
 static bool run_side_gain_case() {
     const int16_t coefs[4] = {16383, 16383, 16383, 16383};
     int64_t buffer[5] = {65535, -1, -1, -1, INT32_MAX};
-    micro_flac::restore_lpc(buffer, 5, 33, coefs, 4, 0);
+    restore_in_slices(buffer, 5, 33, coefs, 4, 0);
     return buffer[4] == 3221094403;  // 65532 * 16383 + INT32_MAX
 }
 
@@ -412,8 +436,8 @@ extern "C" void app_main(void) {
         }
         memcpy(buffer, vec.input_buffer, vec.num_samples * sizeof(int32_t));
 
-        micro_flac::restore_lpc(buffer, vec.num_samples, vec.bits_per_sample, vec.coefficients,
-                                vec.order, vec.shift);
+        restore_in_slices(buffer, vec.num_samples, vec.bits_per_sample, vec.coefficients, vec.order,
+                          vec.shift);
 
         // Compare output to expected
         bool match = true;

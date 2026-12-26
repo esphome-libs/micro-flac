@@ -7,9 +7,11 @@ menu "microFLAC"
         help
             Choose memory allocation preference for FLAC decoder buffers.
 
-            The decoder allocates a working buffer based on max_block_size
-            from STREAMINFO (typically 16-64KB for stereo). This setting
-            controls where that buffer is allocated.
+            The decoder holds one frame of packed samples: max_block_size
+            from STREAMINFO x channels x bytes per sample (16 KB for 16-bit
+            stereo in blocks of 4096). This setting controls where that
+            buffer is allocated. A working buffer of 2 KB (4 KB for 32-bit
+            joint stereo) uses internal RAM unless this is "PSRAM only".
 
         config MICRO_FLAC_PREFER_PSRAM
             bool "Prefer PSRAM, fall back to internal RAM"

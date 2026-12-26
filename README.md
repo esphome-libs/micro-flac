@@ -217,7 +217,7 @@ After `FLAC_DECODER_STREAM_INFO_CHANGED`, `sample_rate()`, `num_channels()` and 
 
 By default, a frame whose sample rate, channel count, or bit depth differs from the stream's returns `FLAC_DECODER_ERROR_FRAME_MISMATCH` as soon as its header is read, before anything is allocated for it. In a native stream it is a frame error: `bytes_consumed` ends at the frame's header, and the resync after a header error steps through the frame 5 bytes at a time, so it can lose the next frame too (see the error recovery note on `decode()` in `flac_decoder.h`). A caller that can't take another format usually ends the stream there. In Ogg FLAC it is fatal, since the rest of the frame's packet can't be skipped. A STREAMINFO with the wrong format rejects every frame. With CRC checking off, a header whose format fields fail its CRC-8 returns `FLAC_DECODER_ERROR_CRC_MISMATCH` instead. A stream with no STREAMINFO still takes its first frame's format.
 
-`set_format_change_enabled(true)` decodes such a frame instead and returns `FLAC_DECODER_STREAM_INFO_CHANGED`, as described above. Enable it only in a caller that reconfigures for the new format and can afford it: a frame with more channels than the stream's grows the decoder's sample buffer to its channel count times `max_block_size()` before the change is reported, up to 2 MB for 8 channels and 65535-sample blocks, and `reset()` keeps that buffer. The setting is kept across `reset()`.
+`set_format_change_enabled(true)` decodes such a frame instead and returns `FLAC_DECODER_STREAM_INFO_CHANGED`, as described above. Enable it only in a caller that reconfigures for the new format and can afford it: a frame with more channels or bytes per sample than the stream's grows the decoder's frame buffer to hold `max_block_size()` of them before the change is reported, up to 2 MB for 8 channels of 32 bits and 65535-sample blocks, and `reset()` keeps that buffer. The setting is kept across `reset()`.
 
 > **Upgrading from 0.4.x:** 0.4.x decoded format changes by default. Since 0.5.0 they are rejected unless enabled, as before 0.4.0. A caller that handles `FLAC_DECODER_STREAM_INFO_CHANGED` calls `set_format_change_enabled(true)`.
 
@@ -310,12 +310,12 @@ Decoding performance for 48kHz stereo audio (full frame, CRC enabled):
 
 | Chip | Clock | 16-bit | 24-bit |
 | ---- | ----- | ------ | ------ |
-| ESP32 (internal SRAM) | 240 MHz | ~32x realtime | n/a |
-| ESP32 (PSRAM) | 240 MHz | ~13x realtime | n/a |
+| ESP32 (internal SRAM) | 240 MHz | ~31x realtime | n/a |
+| ESP32 (PSRAM) | 240 MHz | ~22x realtime | n/a |
 | ESP32-S3 | 240 MHz | ~48x realtime | ~31x realtime |
 | ESP32-P4 (rev < 3.0) | 360 MHz | ~43x realtime | ~24x realtime |
 
-ESP32-S3 and ESP32-P4 numbers are measured with the working buffer in PSRAM (the default); PSRAM is fast enough on these chips that switching to internal SRAM only saves ~4-8% on the S3 and about 1% or less on the P4. On the original ESP32, PSRAM is much slower than internal SRAM, so placing the working buffer in internal memory (`CONFIG_MICRO_FLAC_PREFER_INTERNAL=y`) is more than 2x faster and is recommended for performance-sensitive use. The ESP32 numbers run flash at 80 MHz in DIO mode, which also lets PSRAM run at 80 MHz; at the dev board's default 40 MHz they are ~27x (internal) and ~8x (PSRAM). Not every board's PSRAM runs at 80 MHz; see the benchmark README's notes on ESP32 flash and PSRAM clocks. Performance also varies with block size, prediction order, and sample depth (24-bit takes a slower LPC loop). See [examples/decode_benchmark/README.md](examples/decode_benchmark/README.md) for detailed benchmarks, streaming overhead analysis, and instructions for running your own.
+ESP32-S3 and ESP32-P4 numbers are measured with the decoder's frame buffer in PSRAM (the default); PSRAM is fast enough on these chips that switching to internal SRAM only saves about 1%. On the original ESP32, PSRAM is much slower than internal SRAM, so placing the frame buffer in internal memory (`CONFIG_MICRO_FLAC_PREFER_INTERNAL=y`) is about 1.4x faster and is recommended for performance-sensitive use. The ESP32 numbers run flash at 80 MHz in DIO mode, which also lets PSRAM run at 80 MHz; at the dev board's default 40 MHz they are ~25x (internal) and ~16x (PSRAM). Not every board's PSRAM runs at 80 MHz; see the benchmark README's notes on ESP32 flash and PSRAM clocks. Performance also varies with block size, prediction order, and sample depth (24-bit takes a slower LPC loop). See [examples/decode_benchmark/README.md](examples/decode_benchmark/README.md) for detailed benchmarks, streaming overhead analysis, and instructions for running your own.
 
 ### Encoding Performance
 
@@ -340,8 +340,9 @@ On a typical music corpus LPC gains more (7-9%) than on this clip. A host encode
 
 | Allocation | Size | Notes |
 | ---------- | ---- | ----- |
-| Decoder object | ~290 bytes | Stack or heap |
-| Block samples buffer | `max_block_size × channels × 4` | Typically 16-64KB; kept across `reset()`, reallocated only when a later stream needs more |
+| Decoder object | ~340 bytes | Stack or heap |
+| Decoder frame buffer | `max_block_size × channels × bytes_per_sample` | 16 KB for 16-bit stereo in blocks of 4096. Placed by the memory preference; kept across `reset()`, reallocated only when a later stream needs more |
+| Decoder working buffer | Up to 2.1 KB; 4.3 KB for 32-bit joint stereo | In internal RAM, except with "PSRAM only" |
 | Metadata blocks | Variable | Configurable per type |
 | Output buffer | `max_block_size × channels × bytes_per_sample` | Allocated by user |
 | Encoder object | ~2.1 KB | Stack or heap. `encode()` itself needs up to about 1.6 KB of task stack, 2.3 KB with partitioning, 3.4 KB with LPC, or 4.3 KB with the stereo search |

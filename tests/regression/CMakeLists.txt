@@ -48,3 +48,8 @@ add_executable(test_rice_window test_rice_window.cpp)
 target_link_libraries(test_rice_window PRIVATE micro_flac)
 target_include_directories(test_rice_window PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../src)
 add_test(NAME rice_window COMMAND test_rice_window)
+
+add_executable(test_random_streams test_random_streams.cpp)
+target_link_libraries(test_random_streams PRIVATE micro_flac)
+target_include_directories(test_random_streams PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../src)
+add_test(NAME random_streams COMMAND test_random_streams)

@@ -15,8 +15,8 @@
 /// @file decorrelation.h
 /// @brief Stereo channel decorrelation for FLAC joint stereo modes
 ///
-/// Converts left-side, right-side, and mid-side channel assignments back to
-/// independent left/right channels after subframe decoding.
+/// Turns left-side, right-side, and mid-side channel pairs back into left and right as the
+/// second channel is decoded.
 
 #pragma once
 
@@ -24,20 +24,24 @@
 
 namespace micro_flac {
 
-/// @brief Apply stereo channel decorrelation for joint stereo modes
+/// @brief Decorrelate a slice of joint stereo into packed left and right samples
 ///
-/// Converts left-side (8), right-side (9), or mid-side (10) channel assignments
-/// back to independent left/right channels.
+/// The first channel waits in the output, packed by pack_samples(). It has lost the bits above the
+/// output's depth, a right-side pair's side channel its top one, but left and right are only wanted
+/// modulo those bits. Mid-side also needs side >> 1, so there the side must be at full width: it is
+/// always the second channel.
 ///
-/// SideT is int32_t for the normal path (side_channel points into block_samples)
-/// and int64_t for the wide path (32-bit audio, where the side channel requires 33 bits).
-///
-/// @param block_samples     Planar sample buffer [left_0..left_N, right_0..right_N]
-/// @param side_channel      Side channel samples (int32_t or int64_t)
-/// @param block_size        Number of samples per channel
+/// @tparam SampleT  int32_t, or int64_t for a 33-bit side channel
+/// @param frames    The slice's interleaved frames, 4-byte aligned; the first channel on entry,
+/// left
+///                  and right on return
+/// @param second    The second channel's samples, right-justified
+/// @param count     Number of samples
 /// @param channel_assignment FLAC channel assignment code (8, 9, or 10)
-template <typename SideT>
-void apply_channel_decorrelation(int32_t* block_samples, const SideT* side_channel,
-                                 uint32_t block_size, uint32_t channel_assignment);
+/// @param bytes_per_sample   Bytes per packed sample (1-4)
+/// @param shift     Left shift that justifies a sample in its bytes (0-7)
+template <typename SampleT>
+void decorrelate_packed(uint8_t* frames, const SampleT* second, uint32_t count,
+                        uint32_t channel_assignment, uint32_t bytes_per_sample, uint32_t shift);
 
 }  // namespace micro_flac

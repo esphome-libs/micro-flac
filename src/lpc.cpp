@@ -200,56 +200,37 @@ static void restore_lpc_64bit(int32_t* sub_frame_buffer, size_t num_of_samples,
 
 #endif  // FLAC_LPC_XTENSA_ENABLED != 1
 
-// Restore samples [begin, end) with 64-bit sums; those before `begin` are already restored. Exact
-// for a 33-bit side channel (int64_t) and for any 32-bit samples (int32_t).
+// Restore with 64-bit sums. Exact for a 33-bit side channel (int64_t) and for any 32-bit samples
+// (int32_t).
 template <typename SampleT>
-static void restore_lpc_wide(SampleT* buffer, size_t begin, size_t end, const int16_t* coefs,
-                             uint32_t order, int32_t shift) {
-    for (size_t i = begin; i < end; ++i) {
-        const SampleT* window = buffer + (i - order);
+static void restore_lpc_wide(SampleT* samples, size_t count, const LpcFilter& filter) {
+    const uint32_t order = filter.order;
+    const int16_t* const coefs = filter.coefs + (lpc_history(order) - order);
+    const int32_t shift = filter.shift;
+    for (size_t i = 0; i < count; ++i) {
+        const SampleT* window = samples + i - order;
         uint64_t sum = 0;
         for (size_t j = 0; j < order; ++j) {
             sum += static_cast<uint64_t>(static_cast<int64_t>(window[j])) *
                    static_cast<uint64_t>(static_cast<int64_t>(coefs[j]));
         }
         const uint64_t prediction = static_cast<uint64_t>(static_cast<int64_t>(sum) >> shift);
-        buffer[i] = static_cast<SampleT>(static_cast<uint64_t>(buffer[i]) + prediction);
+        samples[i] = static_cast<SampleT>(static_cast<uint64_t>(samples[i]) + prediction);
     }
 }
 
 #if (FLAC_LPC_XTENSA_ENABLED == 1)
-static constexpr uint32_t MAC16_MIN_TAPS = 4;
-// Up to here there is a loop for every even tap count; above, only split ones, in steps of 4
-static constexpr uint32_t MAC16_FINE_TAPS = 12;
-static constexpr uint32_t MAC16_MAX_TAPS = 32;
 // Flipping this bit splits a sample for the split and side loops, and joins it again
 static constexpr uint32_t MAC16_SPLIT_BIT = 0x8000;
 // The side loop needs the coefficients' absolute sum below 2^(this + shift)
 static constexpr uint32_t MAC16_SIDE_GAIN_BITS = 14;
 
-// A predictor as the assembly takes it: there are loops for a few tap counts, so leading zero
-// coefficients pad the order up to the next one
-struct Mac16Predictor {
-    alignas(4) int16_t coefs[MAC16_MAX_TAPS];
-    uint32_t taps;
-    uint32_t shift;
-    // What splitting adds to every sample's prediction, for the loop to add back
-    uint32_t split_bias;
-
-    Mac16Predictor(const int16_t* source, uint32_t order, int32_t prediction_shift)
-        : coefs{}, shift(static_cast<uint32_t>(prediction_shift)) {
-        const uint32_t step = (order <= MAC16_FINE_TAPS) ? 2 : 4;
-        this->taps = std::max(((order + step - 1) / step) * step, MAC16_MIN_TAPS);
-        int32_t sum = 0;
-        for (uint32_t i = 0; i < order; i++) {
-            this->coefs[this->taps - order + i] = source[i];
-            sum += source[i];
-        }
-        // sum * 2^15 >> shift, exact since the shift is at most 15
-        static_assert(MAC16_SPLIT_BIT == 1U << 15 && LPC_SHIFT_MAX <= 15, "split_bias is inexact");
-        this->split_bias = u32(sum) << (15 - prediction_shift);
-    }
-};
+// What splitting adds to every sample's prediction, for the split and side loops to add back:
+// the coefficients' sum * 2^15 >> shift, exact since the shift is at most 15
+static uint32_t mac16_split_bias(const LpcFilter& filter) {
+    static_assert(MAC16_SPLIT_BIT == 1U << 15 && LPC_SHIFT_MAX <= 15, "split_bias is inexact");
+    return u32(filter.coef_sum) << (15 - filter.shift);
+}
 
 // Whether the first `count` samples fit in the narrower type
 template <typename NarrowT, typename SampleT>
@@ -262,87 +243,82 @@ static bool samples_fit(const SampleT* samples, uint32_t count) {
 }
 
 // Restoration on the MAC16 unit, whose multiplier takes 16-bit operands: the narrow loop while
-// every sample fits, then the split one, which holds each sample as two signed halves.
-static void restore_lpc_mac16(int32_t* buffer, size_t num_of_samples, uint32_t bits_per_sample,
-                              const int16_t* coefs, uint32_t order, int32_t shift) {
-    const Mac16Predictor predictor(coefs, order, shift);
-    const uint32_t taps = predictor.taps;
-    // The samples before the loops' longer window is full
-    const size_t head = std::min<size_t>(taps, num_of_samples);
-    restore_lpc_wide(buffer, order, head, coefs, order, shift);
-
-    size_t remaining = num_of_samples - head;
-    if (remaining == 0) {
-        return;
-    }
-    if (taps <= MAC16_FINE_TAPS && can_use_lpc_32bit(bits_per_sample, coefs, order, shift) &&
-        samples_fit<int16_t>(buffer, taps)) {
-        const size_t done =
-            restore_lpc_mac16_narrow_asm(buffer, remaining, predictor.coefs, taps, predictor.shift);
-        buffer += done;
-        remaining -= done;
-        if (remaining == 0) {
+// every sample fits, then the split one, which holds each sample as two signed halves. Each call
+// tries the narrow loop again, so one wide sample costs it only the rest of a slice.
+static void restore_lpc_mac16(int32_t* samples, size_t count, uint32_t taps,
+                              const LpcFilter& filter) {
+    const uint32_t shift = static_cast<uint32_t>(filter.shift);
+    int32_t* window = samples - taps;
+    if (taps <= MAC16_FINE_TAPS && filter.small_sums && samples_fit<int16_t>(window, taps)) {
+        const size_t done = restore_lpc_mac16_narrow_asm(window, count, filter.coefs, taps, shift);
+        window += done;
+        count -= done;
+        if (count == 0) {
             return;
         }
     }
 
     for (uint32_t i = 0; i < taps; i++) {
-        buffer[i] = static_cast<int32_t>(u32(buffer[i]) ^ MAC16_SPLIT_BIT);
+        window[i] = static_cast<int32_t>(u32(window[i]) ^ MAC16_SPLIT_BIT);
     }
-    restore_lpc_mac16_split_asm(buffer, remaining, predictor.coefs, taps, predictor.shift,
-                                predictor.split_bias);
-    const size_t count = taps + remaining;
-    for (size_t i = 0; i < count; i++) {
-        buffer[i] = static_cast<int32_t>(u32(buffer[i]) ^ MAC16_SPLIT_BIT);
+    restore_lpc_mac16_split_asm(window, count, filter.coefs, taps, shift, mac16_split_bias(filter));
+    const size_t split = taps + count;
+    for (size_t i = 0; i < split; i++) {
+        window[i] = static_cast<int32_t>(u32(window[i]) ^ MAC16_SPLIT_BIT);
     }
 }
 
 // Restore a 33-bit side channel on the MAC16 unit for as long as its samples fit in 32 bits.
-// Returns how many samples are restored, warm-up included.
-static size_t restore_lpc_mac16_side(int64_t* buffer, size_t num_of_samples, const int16_t* coefs,
-                                     uint32_t order, int32_t shift) {
-    if (order > MAC16_FINE_TAPS ||
-        (abs_coef_sum(coefs, order) >> shift) >= (1U << MAC16_SIDE_GAIN_BITS)) {
-        return order;
-    }
-    const Mac16Predictor predictor(coefs, order, shift);
-    const uint32_t taps = predictor.taps;
-    if (num_of_samples <= taps) {
-        return order;
-    }
-    restore_lpc_wide(buffer, order, taps, coefs, order, shift);
-    if (!samples_fit<int32_t>(buffer, taps)) {
-        return taps;
+// Returns how many samples are restored.
+static size_t restore_lpc_mac16_side(int64_t* samples, size_t count, uint32_t taps,
+                                     const LpcFilter& filter) {
+    int64_t* const window = samples - taps;
+    if (taps > MAC16_FINE_TAPS || !filter.small_sums || !samples_fit<int32_t>(window, taps)) {
+        return 0;
     }
 
     // The loop takes 32-bit samples: pack them into the front half of the buffer, and widen them
     // back from the end. Residuals always fit (decode_residuals() decodes them as int32_t).
-    aliased_uint32_t* packed = reinterpret_cast<aliased_uint32_t*>(buffer);
+    const size_t total = taps + count;
+    aliased_uint32_t* packed = reinterpret_cast<aliased_uint32_t*>(window);
     for (size_t i = 0; i < taps; i++) {
-        packed[i] = static_cast<uint32_t>(buffer[i]) ^ MAC16_SPLIT_BIT;
+        packed[i] = static_cast<uint32_t>(window[i]) ^ MAC16_SPLIT_BIT;
     }
-    for (size_t i = taps; i < num_of_samples; i++) {
-        packed[i] = static_cast<uint32_t>(buffer[i]);
+    for (size_t i = taps; i < total; i++) {
+        packed[i] = static_cast<uint32_t>(window[i]);
     }
     const size_t restored =
-        taps + restore_lpc_mac16_side_asm(reinterpret_cast<int32_t*>(buffer), num_of_samples - taps,
-                                          predictor.coefs, taps, predictor.shift,
-                                          predictor.split_bias);
-    for (size_t i = num_of_samples; i-- > restored;) {
-        buffer[i] = static_cast<int32_t>(packed[i]);
+        taps + restore_lpc_mac16_side_asm(reinterpret_cast<int32_t*>(window), count, filter.coefs,
+                                          taps, static_cast<uint32_t>(filter.shift),
+                                          mac16_split_bias(filter));
+    for (size_t i = total; i-- > restored;) {
+        window[i] = static_cast<int32_t>(packed[i]);
     }
     for (size_t i = restored; i-- > 0;) {
-        buffer[i] = static_cast<int32_t>(packed[i] ^ MAC16_SPLIT_BIT);
+        window[i] = static_cast<int32_t>(packed[i] ^ MAC16_SPLIT_BIT);
     }
-    return restored;
+    return restored - taps;
 }
 #endif  // FLAC_LPC_XTENSA_ENABLED
 
+bool lpc_has_small_sums(const int16_t* coefs, uint32_t order, int32_t shift,
+                        uint32_t bits_per_sample) {
+    if (bits_per_sample <= 32) {
+        return can_use_lpc_32bit(bits_per_sample, coefs, order, shift);
+    }
+#if (FLAC_LPC_XTENSA_ENABLED == 1)
+    return (abs_coef_sum(coefs, order) >> shift) < (1U << MAC16_SIDE_GAIN_BITS);
+#else
+    return false;
+#endif
+}
+
 // One running sum per order (see "Fixed-Predictor Restoration" in src/README.md)
 template <uint32_t ORDER, typename SampleT>
-static void restore_fixed_order(SampleT* buffer, size_t num_of_samples) {
+static void restore_fixed_order(SampleT* samples, size_t count) {
     using Unsigned = typename std::make_unsigned<SampleT>::type;
-    // The last warm-up sample and its first three differences; those ORDER does not use are dead
+    SampleT* const buffer = samples - ORDER;
+    // The last restored sample and its first three differences; those ORDER does not use are dead
     Unsigned sample = static_cast<Unsigned>(buffer[ORDER - 1]);
     Unsigned d1 = 0;
     Unsigned d2 = 0;
@@ -361,8 +337,8 @@ static void restore_fixed_order(SampleT* buffer, size_t num_of_samples) {
             d3 = d2 - prev_d2;
         }
     }
-    for (size_t i = ORDER; i < num_of_samples; i++) {
-        Unsigned sum = static_cast<Unsigned>(buffer[i]);
+    for (size_t i = 0; i < count; i++) {
+        Unsigned sum = static_cast<Unsigned>(samples[i]);
         if (ORDER >= 4) {
             d3 += sum;
             sum = d3;
@@ -376,24 +352,24 @@ static void restore_fixed_order(SampleT* buffer, size_t num_of_samples) {
             sum = d1;
         }
         sample += sum;
-        buffer[i] = static_cast<SampleT>(sample);
+        samples[i] = static_cast<SampleT>(sample);
     }
 }
 
 template <typename SampleT>
-void restore_fixed(SampleT* buffer, size_t num_of_samples, uint32_t order) {
+void restore_fixed(SampleT* samples, size_t count, uint32_t order) {
     switch (order) {
         case 1:
-            restore_fixed_order<1>(buffer, num_of_samples);
+            restore_fixed_order<1>(samples, count);
             break;
         case 2:
-            restore_fixed_order<2>(buffer, num_of_samples);
+            restore_fixed_order<2>(samples, count);
             break;
         case 3:
-            restore_fixed_order<3>(buffer, num_of_samples);
+            restore_fixed_order<3>(samples, count);
             break;
         case 4:
-            restore_fixed_order<4>(buffer, num_of_samples);
+            restore_fixed_order<4>(samples, count);
             break;
         default:  // Order 0: the residuals are the samples
             break;
@@ -401,44 +377,63 @@ void restore_fixed(SampleT* buffer, size_t num_of_samples, uint32_t order) {
 }
 
 template void restore_fixed<int32_t>(int32_t*, size_t, uint32_t);
-template void restore_fixed<int64_t>(int64_t*, size_t, uint32_t);
+template FLAC_COLD_INSTANCE void restore_fixed<int64_t>(int64_t*, size_t, uint32_t);
 
-void restore_lpc(int32_t* sub_frame_buffer, size_t num_of_samples, uint32_t bits_per_sample,
-                 const int16_t* coefs, uint32_t order, int32_t shift) {
+// cppcheck-suppress constParameterPointer -- the C loops write through `window`
+void restore_lpc(int32_t* samples, size_t count, uint32_t history, const LpcFilter& filter) {
 #ifdef MICRO_FLAC_DUMP_LPC_VECTORS
+    // From the order's worth of samples before the residuals on, as the test vectors have them
     const uint32_t max_dump = 256;
-    uint32_t save_count = (static_cast<uint32_t>(num_of_samples) < max_dump)
-                              ? static_cast<uint32_t>(num_of_samples)
-                              : max_dump;
+    const size_t total = filter.order + count;
+    const uint32_t save_count = (total < max_dump) ? static_cast<uint32_t>(total) : max_dump;
     int32_t input_copy[256];
-    std::memcpy(input_copy, sub_frame_buffer, save_count * sizeof(int32_t));
-    uint8_t is_64bit = can_use_lpc_32bit(bits_per_sample, coefs, order, shift) ? 0 : 1;
+    std::memcpy(input_copy, samples - filter.order, save_count * sizeof(int32_t));
 #endif
 
 #if (FLAC_LPC_XTENSA_ENABLED == 1)
-    restore_lpc_mac16(sub_frame_buffer, num_of_samples, bits_per_sample, coefs, order, shift);
+    // The samples before the loops' longer window is full: at a subframe's start only
+    const uint32_t taps = lpc_history(filter.order);
+    const size_t head = (history < taps) ? std::min<size_t>(taps - history, count) : 0;
+    if (head != 0) {
+        restore_lpc_wide(samples, head, filter);
+    }
+    if (count > head) {
+        restore_lpc_mac16(samples + head, count - head, taps, filter);
+    }
 #else
-    // Choose between 32-bit and 64-bit LPC path based on coefficient range
-    if (can_use_lpc_32bit(bits_per_sample, coefs, order, shift)) {
-        restore_lpc_32bit(sub_frame_buffer, num_of_samples, coefs, order, shift);
+    // The loops take the window's first sample and the number of samples from there
+    static_cast<void>(history);
+    int32_t* const window = samples - filter.order;
+    const size_t window_count = filter.order + count;
+    if (filter.small_sums) {
+        restore_lpc_32bit(window, window_count, filter.coefs, filter.order, filter.shift);
     } else {
-        restore_lpc_64bit(sub_frame_buffer, num_of_samples, coefs, order, shift);
+        restore_lpc_64bit(window, window_count, filter.coefs, filter.order, filter.shift);
     }
 #endif
 
 #ifdef MICRO_FLAC_DUMP_LPC_VECTORS
-    dump_lpc_vector(is_64bit, order, shift, bits_per_sample, static_cast<uint32_t>(num_of_samples),
-                    coefs, input_copy, sub_frame_buffer);
+    dump_lpc_vector(filter.small_sums ? 0 : 1, filter.order, filter.shift, filter.bits_per_sample,
+                    static_cast<uint32_t>(total), filter.coefs, input_copy, samples - filter.order);
 #endif
 }
 
-void restore_lpc(int64_t* sub_frame_buffer, size_t num_of_samples, uint32_t /*bits_per_sample*/,
-                 const int16_t* coefs, uint32_t order, int32_t shift) {
-    size_t restored = order;
+FLAC_COLD_SECTION void restore_lpc(int64_t* samples, size_t count, uint32_t history,
+                                   const LpcFilter& filter) {
+    size_t restored = 0;
 #if (FLAC_LPC_XTENSA_ENABLED == 1)
-    restored = restore_lpc_mac16_side(sub_frame_buffer, num_of_samples, coefs, order, shift);
+    const uint32_t taps = lpc_history(filter.order);
+    if (history < taps) {
+        restored = std::min<size_t>(taps - history, count);
+        restore_lpc_wide(samples, restored, filter);
+    }
+    if (count > restored) {
+        restored += restore_lpc_mac16_side(samples + restored, count - restored, taps, filter);
+    }
+#else
+    static_cast<void>(history);
 #endif
-    restore_lpc_wide(sub_frame_buffer, restored, num_of_samples, coefs, order, shift);
+    restore_lpc_wide(samples + restored, count - restored, filter);
 }
 
 }  // namespace micro_flac

@@ -48,10 +48,16 @@
 // Emitted among them, the 25-32 bit path moved them into conflicting ESP32-S3
 // instruction-cache sets (0.2-0.6% on 16/24-bit encodes). Unlike the cold
 // attribute, a section does not also optimize for size.
+// Among the decoder's per-frame code, its 33-bit path cost short blocks 40% on the ESP32, whose
+// 32 KB cache holds two lines per set for code, tables and PSRAM together.
+// FLAC_COLD_INSTANCE is for explicit template instantiations, which GCC won't put in one section
+// with other functions.
 #if defined(__XTENSA__) && defined(__GNUC__) && !defined(__clang__)
 #define FLAC_COLD_SECTION __attribute__((section(".text.unlikely.micro_flac_cold")))
+#define FLAC_COLD_INSTANCE __attribute__((section(".text.unlikely.micro_flac_cold_instances")))
 #else
 #define FLAC_COLD_SECTION
+#define FLAC_COLD_INSTANCE
 #endif
 
 // Prevent inlining. Useful for extracting a tight loop into its own function

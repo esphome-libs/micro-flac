@@ -266,7 +266,10 @@ void test_fixed(const char* name) {
                 }
                 expected[i] = static_cast<SampleT>(sum);
             }
-            micro_flac::restore_fixed(buffer.data(), length, order);
+            // In two pieces, as from one slice to the next
+            const size_t first = (length - order) / 2;
+            micro_flac::restore_fixed(buffer.data() + order, first, order);
+            micro_flac::restore_fixed(buffer.data() + order + first, length - order - first, order);
             EXPECT(buffer == expected, "%s: order %u, %zu samples", name,
                    static_cast<unsigned>(order), length);
         }
