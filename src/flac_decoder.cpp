@@ -686,8 +686,8 @@ FLACDecoderResult FLACDecoder::decode_ogg(const uint8_t* input, size_t input_len
         }
     }
 
-    // This loop is bounded by input_len: each iteration either advances bytes_consumed
-    // (via demuxer consumption) or returns NEED_MORE_DATA when bytes_consumed >= input_len.
+    // This loop is bounded by input_len: it goes on only while input is left or the demuxer has
+    // just made progress, by consuming bytes or by ending a packet with an empty segment.
     // Malformed files with many tiny Ogg pages may cause many iterations per call, but
     // the count is proportional to input size.
     while (true) {
@@ -699,8 +699,10 @@ FLACDecoderResult FLACDecoder::decode_ogg(const uint8_t* input, size_t input_len
             if (this->ogg_eos_seen_) {
                 return FLAC_DECODER_END_OF_STREAM;
             }
-            if (bytes_consumed < input_len) {
-                continue;  // More input available; e.g., next page header after page finalization
+            // More input available (e.g., the next page's header), or a page header that used up
+            // the input: its page may hold only the empty segment that ends a packet
+            if (bytes_consumed < input_len || state.bytes_consumed != 0) {
+                continue;
             }
             return FLAC_DECODER_NEED_MORE_DATA;
         }
@@ -724,10 +726,7 @@ FLACDecoderResult FLACDecoder::decode_ogg(const uint8_t* input, size_t input_len
                     return FLAC_DECODER_ERROR_SYNC_NOT_FOUND;
                 }
             }
-            if (bytes_consumed < input_len) {
-                continue;
-            }
-            return FLAC_DECODER_NEED_MORE_DATA;
+            continue;
         }
 
         // More of a packet whose frame is done: skip it, reporting it unless an error already has

@@ -336,6 +336,7 @@ struct DecodeRun {
     size_t too_small_returns = 0;
     bool kept_totals_on_change = true;  // Every change kept STREAMINFO's total and MD5
     bool invariant_violated = false;
+    bool end_of_stream = false;  // The loop itself got END_OF_STREAM
 };
 
 inline int32_t read_sample(const std::vector<uint8_t>& output, size_t index, uint32_t bps) {
@@ -500,6 +501,7 @@ inline DecodeRun run_decoder(FLACDecoder& decoder, const SyntheticStream& stream
                 draining_held = false;
             }
         } else if (result == micro_flac::FLAC_DECODER_END_OF_STREAM) {
+            run.end_of_stream = true;
             break;
         } else if (result < 0) {
             // A frame's samples are all output before anything after it is read

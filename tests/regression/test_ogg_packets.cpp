@@ -299,6 +299,20 @@ SyntheticStream build_continued_packet(const Bytes& frame, size_t extra) {
     return stream;
 }
 
+// `frame` (255 bytes) as the stream's only packet, ended by an empty segment alone on the last
+// page: the input runs out with that page's header, before the packet's end is reported
+SyntheticStream build_empty_last_page(const Bytes& frame, bool eos) {
+    EXPECT(frame.size() == 255, "test frame is %zu bytes, not 255", frame.size());
+    SyntheticStream stream;
+    append_header_page(stream, STEREO_8_48K);
+    append_page(stream.bytes, 0, 1, {255}, frame);
+    stream.frame_ends.push_back(stream.bytes.size());
+    append_page(stream.bytes, eos ? (PAGE_CONTINUED | PAGE_EOS) : PAGE_CONTINUED, 2, {0}, {});
+    stream.formats = {STEREO_8_48K};
+    stream.block_sizes = {LONG_FRAME_SAMPLES};
+    return stream;
+}
+
 void test_continued_packet(const RunConfig& cfg) {
     const Bytes frame = make_verbatim_frame(0, LONG_FRAME_SAMPLES);
     expect_decode(build_continued_packet(frame, 0), {0, 1}, {}, false, "valid 255-byte packet",
@@ -322,6 +336,17 @@ void test_continued_packet(const RunConfig& cfg) {
     cut.resize(255);
     expect_decode(build_continued_packet(cut, 0), {1}, {{CUT_FRAME, 0}}, false,
                   "frame cut short, ended by an empty segment", cfg);
+
+    for (bool eos : {false, true}) {
+        const SyntheticStream stream = build_empty_last_page(frame, eos);
+        expect_decode(stream, {0}, {}, eos, "valid 255-byte packet, empty last page", cfg);
+        // The call that reads the last page reports the end: a loop makes no call after it
+        EXPECT(run_decoder(stream, cfg).end_of_stream == eos,
+               "wrong end of stream for an empty last page (chunk %zu, eos %d)", cfg.chunk_size,
+               eos);
+        expect_decode(build_empty_last_page(cut, eos), {}, {{CUT_FRAME, 0}}, eos,
+                      "frame cut short, empty last page", cfg);
+    }
 }
 
 // Stop right after a frame whose extra bytes are still to come
