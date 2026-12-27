@@ -84,12 +84,12 @@ The benchmark runs each chunk size first with CRC disabled, then with CRC enable
                                 CRC Disabled           CRC Enabled
   Test Case              Time (ms) Real-time   Time (ms) Real-time
   --------------------  ---------- ---------  ---------- ---------
-  Full frame                602.68     49.8x      620.59     48.3x
-  1000 byte chunks          610.92     49.1x      637.37     47.1x
-  500 byte chunks           620.73     48.3x      656.95     45.7x
-  100 byte chunks           700.51     42.8x      781.51     38.4x
-  4 byte chunks            2350.59     12.8x     2535.13     11.8x
-  1 byte chunks            6935.90      4.3x     7307.16      4.1x
+  Full frame                606.63     49.5x      623.62     48.1x
+  1000 byte chunks          614.76     48.8x      640.14     46.9x
+  500 byte chunks           623.85     48.1x      658.90     45.5x
+  100 byte chunks           697.62     43.0x      777.33     38.6x
+  4 byte chunks            2160.93     13.9x     2339.86     12.8x
+  1 byte chunks            6111.60      4.9x     6462.18      4.6x
 ```
 
 ### ESP32-S3 @ 240 MHz (24-bit/48 kHz stereo, 30 seconds, packed 24-bit output)
@@ -102,12 +102,12 @@ The benchmark runs each chunk size first with CRC disabled, then with CRC enable
                                 CRC Disabled           CRC Enabled
   Test Case              Time (ms) Real-time   Time (ms) Real-time
   --------------------  ---------- ---------  ---------- ---------
-  Full frame                912.87     32.9x      957.60     31.3x
-  1000 byte chunks          931.67     32.2x      988.37     30.4x
-  500 byte chunks           950.20     31.6x     1028.65     29.2x
-  100 byte chunks          1098.87     27.3x     1276.53     23.5x
-  4 byte chunks            4456.85      6.7x     4862.12      6.2x
-  1 byte chunks           14469.55      2.1x    15286.04      2.0x
+  Full frame                909.68     33.0x      951.30     31.5x
+  1000 byte chunks          926.65     32.4x      986.38     30.4x
+  500 byte chunks           945.37     31.7x     1024.87     29.3x
+  100 byte chunks          1083.73     27.7x     1262.95     23.8x
+  4 byte chunks            4028.12      7.4x     4425.31      6.8x
+  1 byte chunks           12643.10      2.4x    13416.32      2.2x
 ```
 
 ### ESP32-S3 @ 240 MHz (24-bit/48 kHz stereo, 30 seconds, 32-bit output)
@@ -120,15 +120,15 @@ The benchmark runs each chunk size first with CRC disabled, then with CRC enable
                                 CRC Disabled           CRC Enabled
   Test Case              Time (ms) Real-time   Time (ms) Real-time
   --------------------  ---------- ---------  ---------- ---------
-  Full frame                893.80     33.6x      938.46     32.0x
-  1000 byte chunks          911.81     32.9x      968.92     31.0x
-  500 byte chunks           930.47     32.2x     1009.18     29.7x
-  100 byte chunks          1078.30     27.8x     1256.08     23.9x
-  4 byte chunks            4410.08      6.8x     4815.35      6.2x
-  1 byte chunks           14340.46      2.1x    15156.94      2.0x
+  Full frame                960.88     31.2x     1000.51     30.0x
+  1000 byte chunks          977.96     30.7x     1035.81     29.0x
+  500 byte chunks           995.15     30.1x     1074.12     27.9x
+  100 byte chunks          1133.46     26.5x     1311.29     22.9x
+  4 byte chunks            4051.49      7.4x     4447.25      6.7x
+  1 byte chunks           12583.37      2.4x    13356.13      2.2x
 ```
 
-Streaming in chunks of 500 bytes or larger adds 1-8% over full-frame decoding (100-byte chunks: 16-34%). On full frames, CRC checking adds roughly 3% for 16-bit and 5% for 24-bit audio. It adds more in small chunks (12% and 16% at 100 bytes), which are too short for the word-at-a-time CRC.
+Streaming in chunks of 500 bytes or larger adds 1-8% over full-frame decoding (100-byte chunks: 15-33%). On full frames, CRC checking adds roughly 3% for 16-bit and 5% for 24-bit audio. It adds more in small chunks (11% and 17% at 100 bytes), which are too short for the word-at-a-time CRC.
 
 ## Interpreting Results
 
@@ -142,16 +142,16 @@ RTF = decode_time / audio_duration
 
 ### Expected Performance
 
-| Device | Clock | Bit depth | Working buffer | Expected RTF | Real-time |
+| Device | Clock | Bit depth | Frame buffer | Expected RTF | Real-time |
 |--------|-------|-----------|----------------|--------------|-----------|
-| ESP32 | 240 MHz | 16-bit | PSRAM | 0.065-0.083 | 12-15x |
-| ESP32 | 240 MHz | 16-bit | Internal | 0.029-0.039 | 26-34x |
+| ESP32 | 240 MHz | 16-bit | PSRAM | 0.039-0.054 | 18-26x |
+| ESP32 | 240 MHz | 16-bit | Internal | 0.031-0.041 | 24-32x |
 | ESP32-S3 | 240 MHz | 16-bit | PSRAM | 0.020-0.026 | 38-50x |
-| ESP32-S3 | 240 MHz | 24-bit | PSRAM | 0.030-0.043 | 24-34x |
-| ESP32-P4 (rev < 3.0) | 360 MHz | 16-bit | PSRAM | 0.023-0.026 | 39-44x |
-| ESP32-P4 (rev < 3.0) | 360 MHz | 24-bit | PSRAM | 0.041-0.047 | 21-24x |
+| ESP32-S3 | 240 MHz | 24-bit | PSRAM | 0.030-0.044 | 23-33x |
+| ESP32-P4 (rev < 3.0) | 360 MHz | 16-bit | PSRAM | 0.023-0.026 | 38-43x |
+| ESP32-P4 (rev < 3.0) | 360 MHz | 24-bit | PSRAM | 0.042-0.049 | 21-24x |
 
-On the original ESP32, PSRAM access is much slower than internal SRAM, so placing the working buffer in internal memory (`CONFIG_MICRO_FLAC_PREFER_INTERNAL=y`) is 2.2-2.5x faster. The ESP32 rows run flash and PSRAM at 80 MHz; see [ESP32 flash and PSRAM clocks](#esp32-flash-and-psram-clocks). On the ESP32-S3, the same switch saves only ~4% (16-bit) to ~8% (24-bit), and on the ESP32-P4 about 1% or less. The S3/P4 numbers above are measured with the default PSRAM placement.
+On the original ESP32, PSRAM access is much slower than internal SRAM, so placing the decoder's frame buffer in internal memory (`CONFIG_MICRO_FLAC_PREFER_INTERNAL=y`) is 1.2-1.4x faster. The ESP32 rows run flash and PSRAM at 80 MHz; see [ESP32 flash and PSRAM clocks](#esp32-flash-and-psram-clocks). On the ESP32-S3, the same switch saves only about 1% (16-bit) to 4% (24-bit), and on the ESP32-P4 less than 1%. The S3/P4 numbers above are measured with the default PSRAM placement.
 
 Performance varies based on:
 
@@ -177,18 +177,18 @@ The ESP32 build runs flash at 80 MHz in DIO mode (`CONFIG_ESPTOOLPY_FLASHFREQ_80
 
 Measured on an ESP32 (rev v1.0), 16-bit clip, full frame, decode speed as a multiple of real time (`1 / RTF`), CRC off / on:
 
-| Working buffer | DIO 40 MHz    | DIO 80 MHz (default here) | QIO 80 MHz    |
+| Frame buffer   | DIO 40 MHz    | DIO 80 MHz (default here) | QIO 80 MHz    |
 | -------------- | ------------- | ------------------------- | ------------- |
-| Internal       | 28.2x / 26.8x | 33.9x / 32.3x             | 37.3x / 35.7x |
-| PSRAM          | 9.9x / 8.1x   | 15.4x / 12.9x             | 16.7x / 14.3x |
+| Internal       | 26.5x / 25.1x | 31.8x / 30.3x             | 34.9x / 33.5x |
+| PSRAM          | 19.7x / 15.7x | 25.8x / 21.9x             | 28.7x / 24.8x |
 
-Flash speed matters here mostly because the benchmark reads its FLAC input from flash: a slice copied to internal RAM first decodes at the same speed under all three settings. With the working buffer in PSRAM, the 80 MHz PSRAM clock helps either way.
+Flash speed matters here mostly because the benchmark reads its FLAC input from flash: a slice copied to internal RAM first decodes at the same speed under all three settings. With the frame buffer in PSRAM, the 80 MHz PSRAM clock helps either way.
 
 Caveats before using these settings in an application:
 
 - The module and its flash chip must be rated for 80 MHz at the operating temperature ([ESP-IDF speed guide](https://docs.espressif.com/projects/esp-idf/en/stable/esp32/api-guides/performance/speed.html)). Espressif's common modules are; marginal third-party boards may not be.
 - Some ESP32-WROVER-B and -E batches run flash at 80 MHz but PSRAM only at 40 MHz, and fail at boot with "PSRAM chip not found or not supported" ([forum report](https://esp32.com/viewtopic.php?p=86792)). Set `CONFIG_SPIRAM_SPEED_40M=y` on those boards.
-- QIO is another 8-11% faster but needs the flash's WP/HD pins wired for quad mode, which DIO does not. In a QIO build `CONFIG_ESPTOOLPY_FLASHMODE` still reads "dio" (the bootloader switches modes); the boot log's `SPI Mode : QIO` confirms it.
+- QIO is another 10-13% faster but needs the flash's WP/HD pins wired for quad mode, which DIO does not. In a QIO build `CONFIG_ESPTOOLPY_FLASHMODE` still reads "dio" (the bootloader switches modes); the boot log's `SPI Mode : QIO` confirms it.
 - With some 32 Mbit PSRAM chips at 80 MHz, ESP-IDF uses an SPI peripheral (HSPI or VSPI, `CONFIG_SPIRAM_OCCUPY_*_HOST`) to output the PSRAM clock, so the application cannot use it.
 - An existing `build/esp32/sdkconfig` keeps its old clock settings: delete it once to pick up these defaults.
 

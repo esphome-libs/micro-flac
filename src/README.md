@@ -20,14 +20,14 @@ Files are named for the FLAC concept they handle. A concept both directions touc
 
 - `flac_format.h` - Every RFC 9639 constant: code tables, subframe types, channel assignments, field widths and limits (except the CRC lookup tables in `crc.cpp` and the few values the public headers expose)
 - `frame_header.h` / `frame_header.cpp` - Parsing (`compute_frame_header_length()`, `parse_frame_header()`) and writing (`select_sample_rate_code()`, `select_bits_per_sample_code()`, `write_frame_header()`)
-- `pcm_packing.h` / `pcm_packing.cpp` - Packing decoded samples to interleaved PCM (`write_samples()`, see [Output](#output)) and unpacking the encoder's input (`unpack_channel()`, `unpack_stereo()`, `unpack_mid()`, `unpack_side()`, `unpack_sample()`, and the 4-byte `unpack_channel32()`, `unpack_stereo32()`, `unpack_mid32()` and `unpack_side32()`)
+- `pcm_packing.h` / `pcm_packing.cpp` - Packing decoded samples into the frame buffer (`pack_samples()`) and writing it out (`interleave_rows()`, `widen_samples()`, `widen_rows()`; see [Output](#output)) and unpacking the encoder's input (`unpack_channel()`, `unpack_stereo()`, `unpack_mid()`, `unpack_side()`, `unpack_sample()`, and the 4-byte `unpack_channel32()`, `unpack_stereo32()`, `unpack_mid32()` and `unpack_side32()`)
 - `bit_reader.h` / `bit_writer.h` - Header-only MSB-first bit-stream primitives on stack-local state (`BitReaderLocal`, `BitWriterLocal`), including Rice codes. Header-only so `FLAC_ALWAYS_INLINE` is honored at every call site
 - `crc.h` / `crc.cpp` - CRC-8 and CRC-16 functions (see [CRC-16](#crc-16))
 
 ### Decoder
 
 - `flac_decoder.cpp` - State machine, container detection, header/metadata parsing, subframe and residual decoding
-- `decorrelation.h` / `decorrelation.cpp` - `apply_channel_decorrelation()` for the LEFT_SIDE, RIGHT_SIDE, and MID_SIDE joint stereo modes
+- `decorrelation.h` / `decorrelation.cpp` - `decorrelate_packed()` for the LEFT_SIDE, RIGHT_SIDE, and MID_SIDE joint stereo modes
 - `lpc.h` / `lpc.cpp` - Fixed-predictor and LPC restoration: overflow detection, the C loops and the MAC16 dispatch
 - `xtensa/lpc_xtensa.h`, `xtensa/lpc_mac16_xtensa.S` - LPC restoration in Xtensa assembly (ESP32 and ESP32-S3 only)
 
@@ -40,7 +40,7 @@ Files are named for the FLAC concept they handle. A concept both directions touc
 
 ### Utilities
 
-- `alloc.h` - Memory allocation macros (`FLAC_MALLOC` / `FLAC_FREE`) with ESP-IDF PSRAM support
+- `alloc.h` - Memory allocation macros (`FLAC_MALLOC`, `FLAC_MALLOC_SLICE`, `FLAC_FREE`) with ESP-IDF PSRAM support
 - `compiler.h` - Compiler hints (optimization, inlining, branch prediction, aliasing) and bit buffer constants
 - `wrapping_arithmetic.h` - uint32_t-based wrapping arithmetic helpers (`wadd32`, `wsub32`, `wshl32`, `u32`) for FLAC's modulo-2^bps semantics
 
@@ -101,11 +101,11 @@ IDLE ──→ FRAME_HEADER ──→ SUBFRAME ──→ FRAME_FOOTER ──→ 
 
 Each stage is resumable. The decoder saves its position and returns `NEED_MORE_DATA` if the input is exhausted mid-stage.
 
-- **FRAME_HEADER**: Accumulates header bytes, then delegates to `parse_frame_header()` (in `frame_header.cpp`) for parsing and validation. It sizes `block_samples_` for the frame's channel count and flags a frame whose sample rate, channel count, or bit depth differs from `stream_info_`
+- **FRAME_HEADER**: Accumulates header bytes, then delegates to `parse_frame_header()` (in `frame_header.cpp`) for parsing and validation. It sizes the [sample buffers](#sample-buffers) for the frame (`reserve_sample_buffers()`) and flags a frame whose sample rate, channel count, or bit depth differs from `stream_info_`
 - **SUBFRAME**: Decodes all channels' subframes (constant, verbatim, fixed, LPC + residuals)
 - **FRAME_FOOTER**: Reads CRC-16 and validates frame integrity
 
-**Mid-stream format changes.** A flagged frame decodes like any other, so its format is adopted only after it passes its CRC. In place of writing output, `decode_frame()` then updates `stream_info_` (`FLACStreamInfo::set_format()`), marks the whole frame as pending output (`pending_output_offset_` 0, `pending_output_frames_` the block size), and returns `STREAM_INFO_CHANGED`. From there it is ordinary pending output: `decode_impl()` checks the caller's buffer against the new format's interleaved frame size at the API boundary and drains the frame before touching the container path, consuming no input, across several calls when the buffer is smaller than the frame. Holding a fully decoded frame, rather than stopping at its header, keeps the Ogg path's rule that every packet is consumed whole. `set_format()` changes only the rate, channel count and depth: the total sample count and MD5 describe the whole stream and stay as the file states them. Fields a later frame header codes as "see STREAMINFO" resolve against the block's own rate and depth, which `read_header()` keeps (`streaminfo_sample_rate_`, `streaminfo_bits_per_sample_`; 0 with no STREAMINFO, which makes those codes invalid). With `enable_format_change_` off (the default), FRAME_HEADER returns `FRAME_MISMATCH` for a flagged frame instead, right after the CRC-8 check and before `reserve_buffer()` sizes `block_samples_` for it; only in the AUDIO phase, so a stream with no STREAMINFO still takes its first frame's format. `decode_ogg()` latches it, since the demuxer has handed over the rest of the packet.
+**Mid-stream format changes.** A flagged frame decodes like any other, so its format is adopted only after it passes its CRC. In place of writing output, `decode_frame()` then updates `stream_info_` (`FLACStreamInfo::set_format()`), marks the whole frame as pending output (`pending_output_offset_` 0, `pending_output_frames_` the block size), and returns `STREAM_INFO_CHANGED`. From there it is ordinary pending output: `decode_impl()` checks the caller's buffer against the new format's interleaved frame size at the API boundary and drains the frame before touching the container path, consuming no input, across several calls when the buffer is smaller than the frame. Holding a fully decoded frame, rather than stopping at its header, keeps the Ogg path's rule that every packet is consumed whole. `set_format()` changes only the rate, channel count and depth: the total sample count and MD5 describe the whole stream and stay as the file states them. Fields a later frame header codes as "see STREAMINFO" resolve against the block's own rate and depth, which `read_header()` keeps (`streaminfo_sample_rate_`, `streaminfo_bits_per_sample_`; 0 with no STREAMINFO, which makes those codes invalid). With `enable_format_change_` off (the default), FRAME_HEADER returns `FRAME_MISMATCH` for a flagged frame instead, right after the CRC-8 check and before `reserve_sample_buffers()` allocates for it; only in the AUDIO phase, so a stream with no STREAMINFO still takes its first frame's format. `decode_ogg()` latches it, since the demuxer has handed over the rest of the packet.
 
 **Streams with no STREAMINFO.** `find_first_frame()` runs the HEADER phase. `scan_frame_header()` shifts bytes, starting with the 4 detection bytes, through `frame_.header_buffer` until it holds a sync code and a header that parses and passes its CRC-8, dropping the first byte whenever they can't start one. The candidate then goes to `decode_frame()` at `FRAME_HEADER` with `frame_.check_crc` forced on (every frame otherwise copies `enable_crc_check_` into it at `IDLE`), so its CRC-16 decides whether it is a frame. `stream_info_` starts empty, so a frame that passes reports a format change: `decode_frame()` adopts its format and leaves it pending, and `find_first_frame()` sets the block sizes and returns `HEADER_READY` in place of `STREAM_INFO_CHANGED`. A candidate that fails resets the frame state, and the scan resumes where its decode stopped: right after the byte where it failed, since a subframe failure in the HEADER phase hands back the bit reader's read-ahead first (`unread_lookahead()`), which would otherwise depend on the input chunking. The decoder streams, so the bytes the candidate consumed are gone and a real frame starting inside them is lost. The header window loses one too: after drops, a buffer holding more bytes than its new candidate's header can't pass the extra bytes on, so it drops them, and a real header among them. A failed candidate also frees the sample buffers its header sized (`free_sample_buffers()`). `search_consumed_` counts every byte consumed in the search; once the bytes before the current candidate exceed `sync_search_limit_`, `fail_search()` ends it with `INPUT_INVALID`, or `MEMORY_ALLOCATION` if any candidate couldn't be allocated (`search_allocation_failed_`). Each candidate may consume at most the largest frame its header describes, its samples stored uncompressed plus subframe headers (`max_frame_bytes()`, tracked in `candidate_bytes_left_`): `find_first_frame()` hands `decode_frame()` no more input than that, and a candidate still unfinished there fails, so data that keeps a Rice unary run going can't hold the search open. `scan_frame_header()` enforces the limit itself: it stops the moment the bytes it skips pass it, and bounds its `memchr()` to one byte past it, so the search fails at the same byte however the input is chunked, and one large input buffer isn't read through to its end. The search functions sit in `FLAC_COLD_SECTION`, out of the hot decoder text. With no STREAMINFO, FRAME_HEADER accepts a frame longer than `max_block_size()`, up to 65535 (`frame_.longer_block`; with CRC checking off, only if its header passes its CRC-8, as for a format change), and the output phase raises `max_block_size()` once it has decoded.
 
@@ -128,7 +128,20 @@ Subframe types:
 - **Fixed**: Fixed-order linear prediction (orders 0-4)
 - **LPC**: Arbitrary-order linear prediction with encoded coefficients
 
-After all subframes are decoded, channel decorrelation is applied via `apply_channel_decorrelation()` (in `decorrelation.cpp`) for mid-side, left-side, or right-side stereo, followed by CRC-16 validation of the frame.
+### Sample Buffers
+
+Two buffers hold a frame while it is decoded:
+
+- **The working slice** (`slice_buffer_`): 512 samples of one channel (`SLICE_SAMPLES`) after up to 32 samples of history, as `int32_t`, or `int64_t` for a 33-bit side channel. Every sample passes through it several times, so `FLAC_MALLOC_SLICE` prefers internal RAM and falls back to PSRAM, unless the build is `PSRAM_ONLY` or `INTERNAL_ONLY`
+- **The frame buffer** (`frame_buffer_`): the whole frame, packed to `ceil(bps / 8)` bytes a sample and left-justified. It holds the frame until its CRC-16 has passed and all of it is output, so no sample leaves the decoder early and none is kept in the caller's buffer
+
+For each slice of a channel, `decode_residuals()` fills the slice, `restore_slice()` turns residuals into samples and keeps the last ones as the next slice's history, and `store_slice()` packs the slice into the frame buffer. The history is at full precision and from before the wasted bits are shifted back in. A Rice partition may end anywhere in a slice (`ResidualState::partition_left`), and running out of input leaves the slice as it is for the next call. The predictor is prepared once a subframe (`LpcState`).
+
+Mono and stereo frames are packed interleaved, as they are output. With three or more channels, each has a row of its own, 4-byte aligned: FLAC codes one channel after another, so interleaved storage would walk the whole frame once per channel, more than the original ESP32's cache holds.
+
+Joint stereo is decorrelated as its second channel is packed (`decorrelate_packed()`). The result is needed only modulo the packed size, so the first channel is read back without sign extension. Mid-side does need the side channel at its full width, for `side >> 1`; that is always the second channel, still in the slice.
+
+The `int64_t` instances and header parsing are kept out of the per-frame code with `FLAC_COLD_INSTANCE` and `FLAC_COLD_SECTION` (`compiler.h`). Streams with short blocks run all of that code every few hundred samples, and the ESP32's cache has only two lines per set for code, tables and PSRAM together.
 
 ## Encoding
 
@@ -186,7 +199,7 @@ The bit-stream primitives live in `bit_reader.h` as header-only `FLAC_ALWAYS_INL
 
 The decoder uses a platform-sized bit buffer: 64-bit on host/64-bit platforms (refilled 8 bytes at a time) and 32-bit on ESP32/32-bit platforms (refilled 4 bytes at a time). This avoids unnecessary 64-bit arithmetic on embedded targets while reducing refill frequency on desktop. The encoder's bit writer uses the same width. Hosts test the 32-bit one when `MICRO_FLAC_FORCE_32BIT_BUFFER` is defined globally, as CI's `embedded-paths` job does.
 
-On Xtensa, `decode_rice_partition()` hands most of a partition to `decode_rice_window()`, which reads codes from a 32-bit window over two loaded words instead (`FLAC_RICE_WINDOW`). `SSL`/`SRC` extracts the window at any bit position in two instructions, so it always holds 32 unread bits: a code of up to 31 bits takes one leading-zero count and one field extraction, with no fields split across a refill, and one check afterwards for whether to load the next word. The bit buffer's reader (`read_rice_sint_local()`) takes the longer codes, those near either end of the input buffer, and partitions with a parameter above 28, where too many codes are longer. The windowed loop has not been measured on RISC-V.
+On Xtensa, `decode_rice_samples()` hands most of a partition to `decode_rice_window()`, which reads codes from a 32-bit window over two loaded words instead (`FLAC_RICE_WINDOW`). `SSL`/`SRC` extracts the window at any bit position in two instructions, so it always holds 32 unread bits: a code of up to 31 bits takes one leading-zero count and one field extraction, with no fields split across a refill, and one check afterwards for whether to load the next word. The bit buffer's reader (`read_rice_sint_local()`) takes the longer codes, those near either end of the input buffer, and partitions with a parameter above 28, where too many codes are longer. The windowed loop has not been measured on RISC-V.
 
 ### CRC-16
 
@@ -207,9 +220,9 @@ Xtensa (`NSAU`), Zbb, x86 and ARM keep the builtins, and new code counts leading
 
 ### LPC Restoration
 
-The public `restore_lpc()` function dispatches LPC subframes to a specialized implementation based on overflow analysis, buffer type and platform:
+`restore_lpc()` restores one slice of a subframe, with a specialized implementation chosen by overflow analysis, sample type and platform:
 
-1. **Overflow Detection** (`can_use_lpc_32bit()`):
+1. **Overflow Detection** (`lpc_has_small_sums()`, once a subframe):
    - Analyzes sample depth, LPC coefficients, order, and quantization shift
    - Calculates maximum possible values before and after shift
    - Determines if 32-bit arithmetic will overflow
@@ -220,8 +233,8 @@ The public `restore_lpc()` function dispatches LPC subframes to a specialized im
 
 3. **MAC16 Path** (`restore_lpc_mac16()`, ESP32 and ESP32-S3, every `int32_t` subframe):
    - The MAC16 unit multiplies, accumulates and loads the next sample in one instruction, but its operands are 16 bits wide, and a sample often isn't: a 16-bit stream's side channel has 17. Which loop runs therefore depends on the samples themselves, not only on the stream's bit depth
-   - The **narrow loop** treats samples as 16 bits. It starts only if the order is at most 12, the prediction fits in 32 bits and the whole starting window fits in 16, and it checks every sample it restores. The first that doesn't fit is stored, still exact, and ends the loop
-   - The **split loop** takes over from there, and takes every other subframe from the start. It holds each sample as `x ^ 0x8000`, whose two halves are signed 16-bit numbers for every 32-bit `x`, and sums each half on its own. The flip shifts every prediction by the same constant, which the loop adds back, so it is exact without checking any sample
+   - The **narrow loop** treats samples as 16 bits. It starts only if the order is at most 12, the prediction fits in 32 bits and the whole starting window fits in 16, and it checks every sample it restores. The first that doesn't fit is stored, still exact, and ends the loop for the slice; the next slice tries it again
+   - The **split loop** takes over from there, and takes every other slice from the start. It holds each sample as `x ^ 0x8000`, whose two halves are signed 16-bit numbers for every 32-bit `x`, and sums each half on its own. The flip shifts every prediction by the same constant, which the loop adds back, so it is exact without checking any sample
    - The residual is added after the shift, never through a 16-bit multiply
    - FreeRTOS saves the MAC16 registers when it switches tasks. An interrupt handler above level 3 that uses MAC16 must save them itself, or it corrupts the frame being decoded
    - The loops exist for a few tap counts; leading zero coefficients pad an order up to the next one
@@ -229,34 +242,31 @@ The public `restore_lpc()` function dispatches LPC subframes to a specialized im
 4. **33-bit Side Channel** (`restore_lpc()` with `int64_t*` buffer):
    - Used for the side channel of 32-bit joint stereo, whose samples can need 33 bits
    - C loop with 64-bit accumulation (`restore_lpc_wide()`)
-   - On the ESP32 and ESP32-S3, `restore_lpc_mac16_side()` first packs the subframe to 32 bits and runs the **side loop**, the split loop with a check on each sample. It takes orders up to 12 whose coefficients' absolute values add up to less than 2^(14 + shift), which the check relies on. At the first sample that needs the 33rd bit, the C loop takes over for the rest of the subframe
+   - On the ESP32 and ESP32-S3, `restore_lpc_mac16_side()` first packs the slice to 32 bits and runs the **side loop**, the split loop with a check on each sample. It takes orders up to 12 whose coefficients' absolute values add up to less than 2^(14 + shift), which the check relies on. At the first sample that needs the 33rd bit, the C loop takes over for the rest of the slice
 
 The MAC16 loops are scheduled for the ESP32-S3, where they do not stall; the latencies are in `lpc_mac16_xtensa.S`. On the ESP32 they stall for 1 to 5 cycles a sample in the narrow loop and 2 to 16 in the split loop, and the `MEMW` after each store (`STORE_BARRIER`), in builds that need it, adds 5 cycles a sample.
 
 ### Output
 
-Output packing converts the internal planar 32-bit representation to interleaved PCM in the user's output buffer. The implementation is in `pcm_packing.cpp` with optimized fast paths dispatched by `write_samples()`, which packs any range of the block: it takes the first frame's samples, the channel stride (the block size) and the frame count separately.
+Once a frame's CRC-16 has passed, `output_block()` copies the frame buffer to the user's:
 
-An output buffer smaller than the frame gets as many whole interleaved frames as fit (`output_block()`). The rest stays in `block_samples_` as pending output (`pending_output_offset_`, `pending_output_frames_`), and `decode_impl()` drains it at the top of each later call, before reading input or pulling an Ogg packet, so the frame is never decoded twice and `FLAC_DECODER_END_OF_STREAM` never comes while samples are pending. A full-size buffer costs one compare over the old path.
+| | `uint8_t*` output | `int32_t*` output |
+| --- | --- | --- |
+| Mono, stereo | `memcpy()` | `widen_samples()` |
+| 3 or more channels | `interleave_rows()` | `widen_rows()` |
 
-**Native output mode** (bytes per sample matches bit depth):
+An output buffer smaller than the frame gets as many whole interleaved frames as fit. The rest stays in `frame_buffer_` as pending output (`pending_output_offset_`, `pending_output_frames_`), and `decode_impl()` drains it at the top of each later call, before reading input or pulling an Ogg packet, so the frame is never decoded twice and `FLAC_DECODER_END_OF_STREAM` never comes while samples are pending.
 
-- **16-bit mono, 2-byte aligned**: Pointer-cast to `int16_t*`, 4-sample unrolled loop
-- **16-bit stereo, 2-byte aligned**: Pointer-cast to `int16_t*`, 4-sample unrolled loop
-- **24-bit stereo, 4-byte aligned**: Two frames packed into three `uint32_t` stores
-- **24-bit mono, 4-byte aligned**: Four samples packed into three `uint32_t` stores
-- **25-32-bit, 4-byte aligned**: The 32-bit output mode's paths
-- **Everything else**: One channel at a time, as native stores where the depth and alignment allow and bytes otherwise. Depths that are not whole bytes are zero-padded at the LSBs. Each pass covers a slice of 256 frames, because one over a whole large multichannel block would evict the output from the cache before the next channel's
+The loops in `pcm_packing.cpp` and `decorrelation.cpp` that packed samples pass through:
 
-Native output is little-endian on every host. In this mode the `int16_t`, `int32_t` and `uint32_t` paths, which store native words, are taken only on little-endian targets (`FLAC_LITTLE_ENDIAN`, compiler.h); big-endian targets write bytes. The encoder's unpacking does the same in reverse: its 16-bit loads, aligned 24-bit word reads and aligned 32-bit loads are little-endian only, and big-endian targets read bytes.
+- **16 and 32 bits**: native stores, unrolled with their loads first
+- **24 bits**: whole words where the layout allows, four samples to three words in a row and two frames to three words in stereo; a 2-byte and a 1-byte store otherwise
+- **Other depths**: the same number of bytes, shifted to the top; zero-padded at the LSBs
+- **Three or more channels**: one channel at a time in slices of 256 frames, because a pass over a whole large block would evict the output from the cache before the next channel's. An output buffer that isn't aligned for native stores is written in bytes
 
-**32-bit output mode** (all samples left-justified to 32 bits):
+Native output is little-endian on every host. So is the frame buffer, and the `int16_t`, `int32_t` and `uint32_t` paths, which access native words, are taken only on little-endian targets (`FLAC_LITTLE_ENDIAN`, compiler.h); big-endian targets write bytes. The encoder's unpacking does the same in reverse: its 16-bit loads, aligned 24-bit word reads and aligned 32-bit loads are little-endian only, and big-endian targets read bytes.
 
-- **32-bit mono**: Pointer-cast to `int32_t*`, shift in place
-- **32-bit stereo**: Pointer-cast to `int32_t*`, shift-and-interleave
-- **Other channel counts**: One channel at a time in slices, as above
-
-32-bit output is native `int32_t` values (only the `int32_t*` `decode()` overload uses it), so it is in the host's byte order.
+`int32_t*` output is left-justified to 32 bits, as native `int32_t` values in the host's byte order.
 
 ## References
 

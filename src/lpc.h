@@ -20,48 +20,81 @@
 
 #pragma once
 
+#include "xtensa/lpc_xtensa.h"  // IWYU pragma: keep (contents only visible on Xtensa builds)
+
 #include <cstddef>
 #include <cstdint>
 
 namespace micro_flac {
 
-/// @brief Restore an LPC subframe, exact for every valid stream
-///
-/// Runs the fastest loop that stays exact for the given parameters.
-///
-/// @param sub_frame_buffer Buffer containing warm-up samples followed by residuals (modified
-/// in-place)
-/// @param num_of_samples Total number of samples in the buffer
-/// @param bits_per_sample Bit depth of the audio samples
-/// @param coefs Pointer to array of LPC coefficients. Stored as int16_t because the FLAC
-///        spec bounds precision to <= 15 bits (RFC 9639 §9.2.6, values in [-16384, 16383]).
-/// @param order Number of LPC coefficients (predictor order)
-/// @param shift Right shift to apply after prediction (0-15)
-void restore_lpc(int32_t* sub_frame_buffer, size_t num_of_samples, uint32_t bits_per_sample,
-                 const int16_t* coefs, uint32_t order, int32_t shift);
+#if (FLAC_LPC_XTENSA_ENABLED == 1)
+// The MAC16 loops' tap counts: every even one up to MAC16_FINE_TAPS, and above that, for the split
+// loop only, multiples of 4
+static constexpr uint32_t MAC16_MIN_TAPS = 4;
+static constexpr uint32_t MAC16_FINE_TAPS = 12;
+#endif
 
-/// @brief Restore an LPC subframe of a 33-bit side channel (32-bit joint stereo)
-///
-/// Overload for int64_t buffers where samples may be up to 33 bits wide. Exact for every valid
-/// stream, like the int32_t overload.
-/// The bits_per_sample parameter is accepted for API symmetry but not used.
-///
-/// @param sub_frame_buffer Buffer containing int64_t warm-up samples followed by int64_t residuals
-/// @param num_of_samples Total number of samples in the buffer
-/// @param bits_per_sample Accepted for API symmetry with int32_t overload (unused)
-/// @param coefs Pointer to array of LPC coefficients (see int32_t overload for type rationale)
-/// @param order Number of LPC coefficients (predictor order)
-/// @param shift Right shift to apply after prediction (0-15)
-void restore_lpc(int64_t* sub_frame_buffer, size_t num_of_samples, uint32_t bits_per_sample,
-                 const int16_t* coefs, uint32_t order, int32_t shift);
+/// @brief A subframe's LPC predictor, as restore_lpc() takes it
+struct LpcFilter {
+    /// lpc_history(order) coefficients, oldest sample's first, 4-byte aligned: the subframe's
+    /// `order`, after zeros. They have at most 15 bits (RFC 9639 §9.2.6)
+    const int16_t* coefs;
+    uint32_t order;            ///< Number of the subframe's coefficients (1-32)
+    int32_t shift;             ///< Right shift of a prediction (0-15)
+    int32_t coef_sum;          ///< Sum of the coefficients
+    uint32_t bits_per_sample;  ///< Depth of the subframe's samples
+    bool small_sums;           ///< lpc_has_small_sums()
+};
 
-/// @brief Restore a fixed predictor's subframe (RFC 9639 §9.2.5) without multiplying
+/// @brief Samples before the one to predict that restore_lpc()'s fastest loops read: the order, or
+///        on Xtensa the next tap count there is a loop for
+inline uint32_t lpc_history(uint32_t order) {
+#if (FLAC_LPC_XTENSA_ENABLED == 1)
+    // Leading zero coefficients pad the order
+    if (order <= MAC16_FINE_TAPS) {
+        return (order <= MAC16_MIN_TAPS) ? MAC16_MIN_TAPS : (order + 1) & ~1U;
+    }
+    return (order + 3) & ~3U;
+#else
+    return order;
+#endif
+}
+
+/// @brief Whether every prediction for samples of a subframe's depth takes the narrower sums
+///
+/// For int32_t samples, whether they stay exact in 32 bits. For a 33-bit side channel, whether the
+/// Xtensa side loop takes the predictor, at any depth: wasted bits can leave the subframe 32 or
+/// fewer.
+///
+/// @tparam SampleT  The type restore_lpc() will restore
+template <typename SampleT>
+bool lpc_has_small_sums(const int16_t* coefs, uint32_t order, int32_t shift,
+                        uint32_t bits_per_sample);
+
+/// @brief Restore the next samples of an LPC subframe, exact for every valid stream
+///
+/// A subframe may be restored in pieces of any length: the result does not depend on how it was
+/// cut. Runs the fastest loop that stays exact for the given parameters and samples.
+///
+/// @tparam SampleT  int32_t, or int64_t for the 33-bit side channel of 32-bit joint stereo
+/// @param samples   `count` residuals, replaced by the samples. The restored samples before them
+///                  come right before, at full precision; they are unchanged on return
+/// @param count     Number of residuals
+/// @param history   How many restored samples come before `samples`: at least the order, and
+///                  lpc_history(order) for speed
+/// @param filter    The subframe's predictor
+void restore_lpc(int32_t* samples, size_t count, uint32_t history, const LpcFilter& filter);
+void restore_lpc(int64_t* samples, size_t count, uint32_t history, const LpcFilter& filter);
+
+/// @brief Restore the next samples of a fixed predictor's subframe (RFC 9639 §9.2.5) without
+///        multiplying
 ///
 /// @tparam SampleT int32_t, or int64_t for a 33-bit side channel
-/// @param buffer Warm-up samples followed by residuals (modified in-place)
-/// @param num_of_samples Total number of samples in the buffer, at least `order`
-/// @param order Predictor order (0-4)
+/// @param samples  `count` residuals, replaced by the samples; the `order` restored samples before
+///                 them come right before
+/// @param count    Number of residuals
+/// @param order    Predictor order (0-4)
 template <typename SampleT>
-void restore_fixed(SampleT* buffer, size_t num_of_samples, uint32_t order);
+void restore_fixed(SampleT* samples, size_t count, uint32_t order);
 
 }  // namespace micro_flac

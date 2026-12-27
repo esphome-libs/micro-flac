@@ -15,13 +15,13 @@
 /// @file pcm_packing.h
 /// @brief Interleaved PCM packing (decoder output) and unpacking (encoder input)
 ///
-/// Packing converts planar decoded samples to interleaved PCM, with fast paths
-/// for common formats (16-, 24- and 32-bit mono and stereo).
+/// Packing stores decoded samples as interleaved PCM a slice of one channel at a time.
 /// Unpacking reads the encoder's packed input (PcmFormat's layout) into
 /// int32_t samples.
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 namespace micro_flac {
@@ -30,27 +30,53 @@ namespace micro_flac {
 // Packing
 // ============================================================================
 
-/// @brief Write decoded block samples to an interleaved PCM output buffer
+// The decoder's frame buffer holds packed samples: little-endian, left-justified in the fewest
+// bytes that hold them, the format of decode()'s uint8_t* output. Mono and stereo are interleaved
+// like that output. More channels are in rows, one channel after the other, each 4-byte aligned: a
+// channel is decoded in a pass of its own, which would go over a whole interleaved frame.
+
+/// @brief Pack a slice of one channel into the frame buffer
 ///
-/// Dispatches to fast paths for common formats in aligned buffers (16-, 24- and
-/// 32-bit mono and stereo) and writes every other configuration one channel at a
-/// time.
+/// Only a sample's low bits, as many as the output keeps, are stored, so one wider than the
+/// stream's depth wraps. The int64_t overload takes a 33-bit side channel: 4-byte samples, no
+/// shift.
 ///
-/// Packs `count` interleaved frames starting at `block_samples`, so a caller
-/// outputs part of a block by offsetting `block_samples` to the first frame
-/// and passing the block size as `stride`.
+/// @param output           Where the first sample goes. A slice starts at a multiple of 4 samples
+///                         in its channel. For the first channel of 3-byte stereo, the second
+///                         channel's bytes may be zeroed
+/// @param samples          The channel's samples, right-justified
+/// @param count            Number of samples
+/// @param stride           Samples from one of the channel's samples to the next: 1, or 2 for
+/// stereo
+/// @param bytes_per_sample Bytes per packed sample (1-4)
+/// @param shift            Left shift that justifies a sample in its bytes (0-7)
+void pack_samples(uint8_t* output, const int32_t* samples, uint32_t count, uint32_t stride,
+                  uint32_t bytes_per_sample, uint32_t shift);
+void pack_samples(uint8_t* output, const int64_t* samples, uint32_t count, uint32_t stride,
+                  uint32_t bytes_per_sample, uint32_t shift);
+
+/// @brief Interleave channels stored in rows, as decode()'s uint8_t* output
 ///
-/// @param output_buffer    Destination for interleaved PCM samples
-/// @param block_samples    First decoded sample of channel 0 to pack, in planar layout:
-///                         channel j's sample i is at block_samples[j * stride + i]
-/// @param stride           Distance between channels in block_samples (the block size)
-/// @param count            Number of samples per channel (interleaved frames) to pack
-/// @param bits_per_sample  Bit depth of the decoded samples (e.g. 16, 24)
-/// @param num_channels     Number of audio channels
-/// @param output_32bit     If true, output all samples as 32-bit left-justified values
-void write_samples(uint8_t* output_buffer, const int32_t* block_samples, uint32_t stride,
-                   uint32_t count, uint32_t bits_per_sample, uint32_t num_channels,
-                   bool output_32bit);
+/// @param output           Destination, at any alignment
+/// @param rows             First sample to output of the first channel
+/// @param row_bytes        Distance from one channel to the next, a multiple of 4
+/// @param count            Number of samples per channel
+/// @param num_channels     Number of channels
+/// @param bytes_per_sample Bytes per packed sample (1-4)
+void interleave_rows(uint8_t* output, const uint8_t* rows, size_t row_bytes, uint32_t count,
+                     uint32_t num_channels, uint32_t bytes_per_sample);
+
+/// @brief Widen interleaved packed samples to decode()'s int32_t* output, left-justified in 32 bits
+///
+/// @param output           Destination, in the target's own byte order
+/// @param packed           First packed sample; 2- and 4-byte ones are aligned to their size
+/// @param count            Number of samples, over all channels
+/// @param bytes_per_sample Bytes per packed sample (1-4)
+void widen_samples(int32_t* output, const uint8_t* packed, size_t count, uint32_t bytes_per_sample);
+
+/// @brief interleave_rows() and widen_samples() in one
+void widen_rows(int32_t* output, const uint8_t* rows, size_t row_bytes, uint32_t count,
+                uint32_t num_channels, uint32_t bytes_per_sample);
 
 // ============================================================================
 // Unpacking

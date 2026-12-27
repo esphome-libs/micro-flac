@@ -14,84 +14,195 @@
 
 #include "decorrelation.h"
 
+#include "compiler.h"
 #include "flac_format.h"
 #include "wrapping_arithmetic.h"
 
 #include <cstddef>
+#include <type_traits>
 
 namespace micro_flac {
 
-template <typename SideT>
-void apply_channel_decorrelation(int32_t* block_samples, const SideT* side_channel,
-                                 uint32_t block_size, uint32_t channel_assignment) {
-    // Channel decorrelation arithmetic uses uint32_t to avoid signed integer overflow UB.
-    // The FLAC spec defines these operations with modulo-2^bps wrapping semantics.
-    // SideT is int32_t for the normal path, int64_t for the wide path (32-bit audio).
+struct StereoPair {
+    uint32_t left;
+    uint32_t right;
+};
 
-    if (channel_assignment == CHANNEL_LEFT_SIDE) {
-        // LEFT_SIDE: Right = Left - Side
-        // Process 4 samples at a time
-        size_t i = 0;
-        for (; i + 3 < block_size; i += 4) {
-            block_samples[block_size + i] = wsub32(block_samples[i], side_channel[i]);
-            block_samples[block_size + i + 1] = wsub32(block_samples[i + 1], side_channel[i + 1]);
-            block_samples[block_size + i + 2] = wsub32(block_samples[i + 2], side_channel[i + 2]);
-            block_samples[block_size + i + 3] = wsub32(block_samples[i + 3], side_channel[i + 3]);
-        }
-        for (; i < block_size; i++) {
-            block_samples[block_size + i] = wsub32(block_samples[i], side_channel[i]);
-        }
-    } else if (channel_assignment == CHANNEL_RIGHT_SIDE) {
-        // RIGHT_SIDE: Left = Side + Right
-        // Process 4 samples at a time
-        size_t i = 0;
-        for (; i + 3 < block_size; i += 4) {
-            block_samples[i] = wadd32(side_channel[i], block_samples[block_size + i]);
-            block_samples[i + 1] = wadd32(side_channel[i + 1], block_samples[block_size + i + 1]);
-            block_samples[i + 2] = wadd32(side_channel[i + 2], block_samples[block_size + i + 2]);
-            block_samples[i + 3] = wadd32(side_channel[i + 3], block_samples[block_size + i + 3]);
-        }
-        for (; i < block_size; i++) {
-            block_samples[i] = wadd32(side_channel[i], block_samples[block_size + i]);
-        }
-    } else {
-        // MID_SIDE (caller guarantees channel_assignment is 8, 9, or 10).
-        // Left = Mid + Side/2, Right = Mid - Side/2
-        // Arithmetic right shift for side>>1 is required by the FLAC spec.
-        // With SideT=int64_t, the shift operates on the full 33-bit value.
-        // Process 4 samples at a time
-        size_t i = 0;
-        for (; i + 3 < block_size; i += 4) {
-            SideT side0 = side_channel[i];
-            uint32_t right0 = u32(block_samples[i]) - u32(side0 >> 1);
-            block_samples[block_size + i] = static_cast<int32_t>(right0);
-            block_samples[i] = static_cast<int32_t>(right0 + u32(side0));
+// Left and right from the first channel, as packed (left-justified, any bits above it), and the
+// second, not justified. Unsigned, so everything wraps, and exact in the bits that are packed.
+template <uint32_t ASSIGNMENT, typename SampleT, typename Shift>
+static FLAC_ALWAYS_INLINE StereoPair decorrelate(uint32_t first, SampleT second, Shift shift) {
+    if (ASSIGNMENT == CHANNEL_LEFT_SIDE) {
+        return {first, first - (u32(second) << shift)};
+    }
+    if (ASSIGNMENT == CHANNEL_RIGHT_SIDE) {
+        const uint32_t right = u32(second) << shift;
+        return {first + right, right};
+    }
+    // Mid-side: right = mid - (side >> 1), left = right + side. The shift is arithmetic, and on a
+    // 33-bit side takes all of it.
+    const uint32_t right = first - (u32(static_cast<SampleT>(second >> 1)) << shift);
+    return {right + (u32(second) << shift), right};
+}
 
-            SideT side1 = side_channel[i + 1];
-            uint32_t right1 = u32(block_samples[i + 1]) - u32(side1 >> 1);
-            block_samples[block_size + i + 1] = static_cast<int32_t>(right1);
-            block_samples[i + 1] = static_cast<int32_t>(right1 + u32(side1));
+template <uint32_t BYTES>
+static FLAC_ALWAYS_INLINE uint32_t load_bytes(const uint8_t* p) {
+    uint32_t value = p[0];
+    if (BYTES > 1) {
+        value |= static_cast<uint32_t>(p[1]) << 8;
+    }
+    if (BYTES > 2) {
+        value |= static_cast<uint32_t>(p[2]) << 16;
+    }
+    if (BYTES > 3) {
+        value |= static_cast<uint32_t>(p[3]) << 24;
+    }
+    return value;
+}
 
-            SideT side2 = side_channel[i + 2];
-            uint32_t right2 = u32(block_samples[i + 2]) - u32(side2 >> 1);
-            block_samples[block_size + i + 2] = static_cast<int32_t>(right2);
-            block_samples[i + 2] = static_cast<int32_t>(right2 + u32(side2));
-
-            SideT side3 = side_channel[i + 3];
-            uint32_t right3 = u32(block_samples[i + 3]) - u32(side3 >> 1);
-            block_samples[block_size + i + 3] = static_cast<int32_t>(right3);
-            block_samples[i + 3] = static_cast<int32_t>(right3 + u32(side3));
-        }
-        for (; i < block_size; i++) {
-            SideT side = side_channel[i];
-            uint32_t right = u32(block_samples[i]) - u32(side >> 1);
-            block_samples[block_size + i] = static_cast<int32_t>(right);
-            block_samples[i] = static_cast<int32_t>(right + u32(side));
-        }
+template <uint32_t BYTES>
+static FLAC_ALWAYS_INLINE void store_bytes(uint8_t* p, uint32_t value) {
+    p[0] = static_cast<uint8_t>(value);
+    if (BYTES > 1) {
+        p[1] = static_cast<uint8_t>(value >> 8);
+    }
+    if (BYTES > 2) {
+        p[2] = static_cast<uint8_t>(value >> 16);
+    }
+    if (BYTES > 3) {
+        p[3] = static_cast<uint8_t>(value >> 24);
     }
 }
 
-template void apply_channel_decorrelation<int32_t>(int32_t*, const int32_t*, uint32_t, uint32_t);
-template void apply_channel_decorrelation<int64_t>(int32_t*, const int64_t*, uint32_t, uint32_t);
+template <uint32_t ASSIGNMENT, uint32_t BYTES, typename SampleT, typename Shift>
+static FLAC_ALWAYS_INLINE void decorrelate_bytes(uint8_t* frames, const SampleT* second,
+                                                 uint32_t count, Shift shift) {
+    for (uint32_t i = 0; i < count; i++) {
+        const StereoPair out = decorrelate<ASSIGNMENT>(load_bytes<BYTES>(frames), second[i], shift);
+        store_bytes<BYTES>(frames, out.left);
+        store_bytes<BYTES>(frames + BYTES, out.right);
+        frames += 2 * static_cast<size_t>(BYTES);
+    }
+}
+
+#if FLAC_LITTLE_ENDIAN
+// NOLINTBEGIN(readability-magic-numbers) -- byte positions
+// Two frames at a time, all loads first: the compiler cannot move one ahead of a store that may
+// alias it
+template <uint32_t ASSIGNMENT, typename SampleT, typename Shift>
+static FLAC_ALWAYS_INLINE void decorrelate_16bit(uint8_t* frames, const SampleT* second,
+                                                 uint32_t count, Shift shift) {
+    aliased_int16_t* out = reinterpret_cast<aliased_int16_t*>(frames);
+    for (uint32_t pairs = count / 2; pairs > 0; pairs--) {
+        const uint32_t first0 = static_cast<uint16_t>(out[0]);
+        const SampleT second0 = second[0];
+        const uint32_t first1 = static_cast<uint16_t>(out[2]);
+        const SampleT second1 = second[1];
+        second += 2;
+        const StereoPair out0 = decorrelate<ASSIGNMENT>(first0, second0, shift);
+        const StereoPair out1 = decorrelate<ASSIGNMENT>(first1, second1, shift);
+        out[0] = static_cast<int16_t>(out0.left);
+        out[1] = static_cast<int16_t>(out0.right);
+        out[2] = static_cast<int16_t>(out1.left);
+        out[3] = static_cast<int16_t>(out1.right);
+        out += 4;
+    }
+    decorrelate_bytes<ASSIGNMENT, 2>(reinterpret_cast<uint8_t*>(out), second, count % 2, shift);
+}
+
+// Two frames are three words
+template <uint32_t ASSIGNMENT, typename SampleT, typename Shift>
+static FLAC_ALWAYS_INLINE void decorrelate_24bit(uint8_t* frames, const SampleT* second,
+                                                 uint32_t count, Shift shift) {
+    aliased_uint32_t* words = reinterpret_cast<aliased_uint32_t*>(frames);
+    const uint32_t pair_count = count & ~1U;
+    for (uint32_t i = 0; i < pair_count; i += 2) {
+        const uint32_t word0 = words[0];
+        const uint32_t word1 = words[1];
+        const uint32_t word2 = words[2];
+        const SampleT second0 = second[i];
+        const SampleT second1 = second[i + 1];
+        const uint32_t first1 = (word1 >> 16) | (word2 << 16);
+        const StereoPair out0 = decorrelate<ASSIGNMENT>(word0, second0, shift);
+        const StereoPair out1 = decorrelate<ASSIGNMENT>(first1, second1, shift);
+        words[0] = (out0.left & 0xFFFFFFU) | (out0.right << 24);
+        words[1] = ((out0.right >> 8) & 0xFFFFU) | (out1.left << 16);
+        words[2] = ((out1.left >> 16) & 0xFFU) | (out1.right << 8);
+        words += 3;
+    }
+    decorrelate_bytes<ASSIGNMENT, 3>(reinterpret_cast<uint8_t*>(words), second + pair_count,
+                                     count - pair_count, shift);
+}
+
+template <uint32_t ASSIGNMENT, typename SampleT, typename Shift>
+static FLAC_ALWAYS_INLINE void decorrelate_32bit(uint8_t* frames, const SampleT* second,
+                                                 uint32_t count, Shift shift) {
+    aliased_uint32_t* words = reinterpret_cast<aliased_uint32_t*>(frames);
+    for (uint32_t i = 0; i < count; i++) {
+        const StereoPair out = decorrelate<ASSIGNMENT>(words[0], second[i], shift);
+        words[0] = out.left;
+        words[1] = out.right;
+        words += 2;
+    }
+}
+// NOLINTEND(readability-magic-numbers)
+#else
+template <uint32_t ASSIGNMENT, typename SampleT, typename Shift>
+static void decorrelate_16bit(uint8_t* frames, const SampleT* second, uint32_t count, Shift shift) {
+    decorrelate_bytes<ASSIGNMENT, 2>(frames, second, count, shift);
+}
+template <uint32_t ASSIGNMENT, typename SampleT, typename Shift>
+static void decorrelate_24bit(uint8_t* frames, const SampleT* second, uint32_t count, Shift shift) {
+    decorrelate_bytes<ASSIGNMENT, 3>(frames, second, count, shift);
+}
+template <uint32_t ASSIGNMENT, typename SampleT, typename Shift>
+static void decorrelate_32bit(uint8_t* frames, const SampleT* second, uint32_t count, Shift shift) {
+    decorrelate_bytes<ASSIGNMENT, 4>(frames, second, count, shift);
+}
+#endif  // FLAC_LITTLE_ENDIAN
+
+// Full 16- and 24-bit depths get loops of their own, which don't shift
+template <uint32_t ASSIGNMENT>
+static void decorrelate_assignment(uint8_t* frames, const int32_t* second, uint32_t count,
+                                   uint32_t bytes_per_sample, uint32_t shift) {
+    const std::integral_constant<uint32_t, 0> no_shift{};
+    if (bytes_per_sample == 1) {
+        decorrelate_bytes<ASSIGNMENT, 1>(frames, second, count, shift);
+    } else if (bytes_per_sample == 2 && shift == 0) {
+        decorrelate_16bit<ASSIGNMENT>(frames, second, count, no_shift);
+    } else if (bytes_per_sample == 2) {
+        decorrelate_16bit<ASSIGNMENT>(frames, second, count, shift);
+    } else if (bytes_per_sample == 3 && shift == 0) {
+        decorrelate_24bit<ASSIGNMENT>(frames, second, count, no_shift);
+    } else if (bytes_per_sample == 3) {
+        decorrelate_24bit<ASSIGNMENT>(frames, second, count, shift);
+    } else {
+        decorrelate_32bit<ASSIGNMENT>(frames, second, count, shift);
+    }
+}
+
+// A 33-bit side channel: 32-bit samples
+template <uint32_t ASSIGNMENT>
+static void decorrelate_assignment(uint8_t* frames, const int64_t* second, uint32_t count,
+                                   uint32_t /*bytes_per_sample*/, uint32_t /*shift*/) {
+    decorrelate_32bit<ASSIGNMENT>(frames, second, count, std::integral_constant<uint32_t, 0>{});
+}
+
+template <typename SampleT>
+void decorrelate_packed(uint8_t* frames, const SampleT* second, uint32_t count,
+                        uint32_t channel_assignment, uint32_t bytes_per_sample, uint32_t shift) {
+    if (channel_assignment == CHANNEL_LEFT_SIDE) {
+        decorrelate_assignment<CHANNEL_LEFT_SIDE>(frames, second, count, bytes_per_sample, shift);
+    } else if (channel_assignment == CHANNEL_RIGHT_SIDE) {
+        decorrelate_assignment<CHANNEL_RIGHT_SIDE>(frames, second, count, bytes_per_sample, shift);
+    } else {
+        decorrelate_assignment<CHANNEL_MID_SIDE>(frames, second, count, bytes_per_sample, shift);
+    }
+}
+
+template void decorrelate_packed<int32_t>(uint8_t*, const int32_t*, uint32_t, uint32_t, uint32_t,
+                                          uint32_t);
+template void decorrelate_packed<int64_t>(uint8_t*, const int64_t*, uint32_t, uint32_t, uint32_t,
+                                          uint32_t);
 
 }  // namespace micro_flac

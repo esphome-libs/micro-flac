@@ -309,7 +309,8 @@ void test_ogg_change(const RunConfig& cfg) {
 #endif
 
 // A rejected 8-channel frame in a mono stream allocates nothing: the sample buffer keeps the
-// stream's one channel of BLOCK_SIZE samples. Enabled, the same frame grows it to 8 channels.
+// stream's one channel of BLOCK_SIZE 2-byte samples. Enabled, the same frame grows it to 8
+// channels.
 void test_rejected_change_allocates_nothing() {
     const Format octo{44100, 8, 16};
     SyntheticStream stream = build_stream(MONO_16_44K, {MONO_16_44K, octo});
@@ -318,17 +319,17 @@ void test_rejected_change_allocates_nothing() {
         FLACDecoder rejecting;
         DecodeRun run = run_decoder(rejecting, stream, cfg);
         expect_rejected_at(run, stream, 1, cfg);
-        EXPECT(rejecting.block_samples_capacity_ == BLOCK_SIZE,
-               "a rejected frame grew the sample buffer to %zu samples (chunk %zu)",
-               rejecting.block_samples_capacity_, chunk_size);
+        EXPECT(rejecting.frame_buffer_capacity_ == BLOCK_SIZE * 2,
+               "a rejected frame grew the sample buffer to %zu bytes (chunk %zu)",
+               rejecting.frame_buffer_capacity_, chunk_size);
 
         FLACDecoder decoding;
         decoding.set_format_change_enabled(true);
         DecodeRun decoded = run_decoder(decoding, stream, cfg);
         expect_frames(decoded, stream, all_frames(stream), cfg);
-        EXPECT(decoding.block_samples_capacity_ == BLOCK_SIZE * octo.channels,
-               "a decoded 8-channel frame left the sample buffer at %zu samples (chunk %zu)",
-               decoding.block_samples_capacity_, chunk_size);
+        EXPECT(decoding.frame_buffer_capacity_ == BLOCK_SIZE * octo.channels * 2,
+               "a decoded 8-channel frame left the sample buffer at %zu bytes (chunk %zu)",
+               decoding.frame_buffer_capacity_, chunk_size);
     }
 }
 

@@ -775,8 +775,9 @@ FLACDecoderResult FLACDecoder::decode_ogg(const uint8_t* input, size_t input_len
 // Header Parsing
 // ============================================================================
 
-FLACDecoderResult FLACDecoder::read_header(const uint8_t* buffer, size_t buffer_length,
-                                           size_t& bytes_consumed) {
+FLAC_COLD_SECTION FLACDecoderResult FLACDecoder::read_header(const uint8_t* buffer,
+                                                             size_t buffer_length,
+                                                             size_t& bytes_consumed) {
     static_assert(FLACStreamInfo::RAW_SIZE == STREAMINFO_SIZE, "STREAMINFO size mismatch");
 
     size_t pos = 0;
@@ -979,21 +980,6 @@ FLACDecoderResult FLACDecoder::read_header(const uint8_t* buffer, size_t buffer_
     return FLAC_DECODER_SUCCESS;
 }
 
-/// Makes `buffer` hold at least `count` elements, reallocating only when it holds fewer;
-/// `capacity` is in elements and is 0 after a failed allocation. Returns false on that failure.
-template <typename T>
-static bool reserve_buffer(T** buffer, size_t* capacity, size_t count) {
-    if (*buffer != nullptr && *capacity >= count) {
-        return true;
-    }
-    if (*buffer != nullptr) {
-        FLAC_FREE(*buffer);
-    }
-    *buffer = static_cast<T*>(FLAC_MALLOC(count * sizeof(T)));
-    *capacity = (*buffer != nullptr) ? count : 0;
-    return *buffer != nullptr;
-}
-
 FLAC_HOT FLACDecoderResult FLACDecoder::decode_frame(const uint8_t* buffer, size_t buffer_length,
                                                      uint8_t* output_buffer, size_t output_size,
                                                      uint32_t* num_samples, bool output_32bit) {
@@ -1102,6 +1088,23 @@ FLAC_HOT FLACDecoderResult FLACDecoder::decode_frame(const uint8_t* buffer, size
     return FLAC_DECODER_ERROR_INTERNAL;
 }
 
+// Bytes from one channel to the next in frame_buffer_, where more than two channels are in rows
+static size_t packed_row_bytes(size_t block_size, uint32_t bytes_per_sample) {
+    return (block_size * bytes_per_sample + 3) & ~static_cast<size_t>(3);
+}
+
+uint8_t* FLACDecoder::get_packed(uint32_t channel, uint32_t index) const {
+    const uint32_t bytes_per_sample = (this->curr_frame_bits_per_sample_ + 7) / 8;
+    const uint32_t num_channels = this->curr_frame_channels_;
+    if (num_channels <= 2) {
+        return this->frame_buffer_ +
+               (((static_cast<size_t>(index) * num_channels) + channel) * bytes_per_sample);
+    }
+    return this->frame_buffer_ +
+           (channel * packed_row_bytes(this->curr_frame_block_size_, bytes_per_sample)) +
+           (static_cast<size_t>(index) * bytes_per_sample);
+}
+
 uint32_t FLACDecoder::output_block(uint8_t* output, size_t output_size, uint32_t first,
                                    uint32_t count, bool output_32bit) {
     // The caller has checked that output_size holds at least one interleaved frame
@@ -1111,9 +1114,25 @@ uint32_t FLACDecoder::output_block(uint8_t* output, size_t output_size, uint32_t
         frames = static_cast<uint32_t>(output_size / frame_bytes);
     }
 
-    write_samples(output, this->block_samples_ + first, this->curr_frame_block_size_, frames,
-                  this->curr_frame_bits_per_sample_, this->stream_info_.num_channels(),
-                  output_32bit);
+    const uint32_t num_channels = this->curr_frame_channels_;
+    const uint32_t bytes_per_sample = this->stream_info_.bytes_per_sample();
+    const uint8_t* const packed = this->get_packed(0, first);
+    if (num_channels <= 2) {
+        const size_t samples = static_cast<size_t>(frames) * num_channels;
+        if (output_32bit) {
+            widen_samples(reinterpret_cast<int32_t*>(output), packed, samples, bytes_per_sample);
+        } else {
+            std::memcpy(output, packed, samples * bytes_per_sample);
+        }
+    } else {
+        const size_t row_bytes = packed_row_bytes(this->curr_frame_block_size_, bytes_per_sample);
+        if (output_32bit) {
+            widen_rows(reinterpret_cast<int32_t*>(output), packed, row_bytes, frames, num_channels,
+                       bytes_per_sample);
+        } else {
+            interleave_rows(output, packed, row_bytes, frames, num_channels, bytes_per_sample);
+        }
+    }
 
     this->pending_output_offset_ = first + frames;
     this->pending_output_frames_ = count - frames;
@@ -1237,12 +1256,7 @@ FLAC_HOT FLACDecoderResult FLACDecoder::decode_frame_header_phase(const uint8_t*
         return FLAC_DECODER_ERROR_FRAME_MISMATCH;
     }
 
-    // Size block_samples_ for this frame's channels, which exceed the stream's after a change,
-    // and its block, which can exceed max_block_size() in a stream with no STREAMINFO
-    const size_t block_capacity =
-        std::max(this->curr_frame_block_size_, this->stream_info_.max_block_size());
-    if (!reserve_buffer(&this->block_samples_, &this->block_samples_capacity_,
-                        block_capacity * this->curr_frame_channels_)) {
+    if (!this->reserve_sample_buffers()) {
         this->buffer_index_ = buf_offset;  // this call's consumed count
         this->reset_frame_state();
         return FLAC_DECODER_ERROR_MEMORY_ALLOCATION;
@@ -1259,7 +1273,7 @@ FLAC_HOT FLACDecoderResult FLACDecoder::decode_frame_header_phase(const uint8_t*
     this->frame_.stage = FrameDecodeStage::SUBFRAME;
     this->frame_.resuming = false;
     this->frame_.channel_idx = 0;
-    this->frame_.block_samples_offset = 0;
+    this->subframe_.slice_start = 0;
 
     this->buffer_index_ = buf_offset;
 
@@ -1271,9 +1285,7 @@ FLAC_HOT FLACDecoderResult FLACDecoder::decode_frame_subframe_phase(const uint8_
     bool resuming = this->frame_.resuming;
     this->set_buffer(buffer, buffer_length, !resuming);
 
-    FLACDecoderResult sf_ret =
-        this->decode_subframes(this->curr_frame_block_size_, this->curr_frame_bits_per_sample_,
-                               this->curr_frame_channel_assign_);
+    FLACDecoderResult sf_ret = this->decode_subframes();
 
     if (sf_ret == FLAC_DECODER_NEED_MORE_DATA) {
         this->drain_remaining_to_bit_buffer();
@@ -1337,108 +1349,69 @@ FLAC_HOT FLACDecoderResult FLACDecoder::decode_frame_footer_phase(const uint8_t*
     return FLAC_DECODER_SUCCESS;
 }
 
-FLAC_HOT FLACDecoderResult FLACDecoder::decode_subframes(uint32_t block_size,
-                                                         uint32_t bits_per_sample,
-                                                         uint32_t channel_assignment) {
-    bool resuming = this->frame_.resuming;
+bool FLACDecoder::is_wide_side(uint32_t channel) const {
+    // With 32-bit audio, all three joint stereo modes produce a 33-bit side channel: the first
+    // channel in right-side, the second in the others. Its warm-up samples and predictions need
+    // the full 33 bits.
+    const uint32_t assignment = this->curr_frame_channel_assign_;
+    return assignment >= CHANNEL_LEFT_SIDE && this->curr_frame_bits_per_sample_ == 32 &&
+           channel == ((assignment == CHANNEL_RIGHT_SIDE) ? 0U : 1U);
+}
 
-    // Compute per-channel sample depths
-    // For stereo decorrelation (8-10), the side channel needs +1 bit
-    uint32_t num_channels = (channel_assignment <= 7) ? channel_assignment + 1 : 2;
-    uint32_t depths[8] = {};
-    for (uint32_t ch = 0; ch < num_channels; ch++) {
-        depths[ch] = bits_per_sample;
-    }
-    if (channel_assignment == CHANNEL_LEFT_SIDE || channel_assignment == CHANNEL_MID_SIDE) {
-        depths[1] += 1;  // LEFT_SIDE or MID_SIDE: side channel is ch 1
-    } else if (channel_assignment == CHANNEL_RIGHT_SIDE) {
-        depths[0] += 1;  // RIGHT_SIDE: side channel is ch 0
-    }
-
-    // With 32-bit audio, all three joint stereo modes produce a 33-bit side channel.
-    // LEFT_SIDE (8) and RIGHT_SIDE (9) warm-up samples decoded by LPC would be truncated
-    // to int32_t at lpc_.shift > 0, producing wrong results. We use a separate int64_t
-    // buffer (side_subframe_) to preserve the full 33-bit value for all joint stereo modes
-    // when bps == 32. Decorrelation for LEFT_SIDE and RIGHT_SIDE uses only add/subtract
-    // (which wraps safely in uint32_t), but MID_SIDE additionally needs the arithmetic
-    // right shift to operate on the full int64_t value.
-    bool wide_side = false;
-    if (resuming) {
-        wide_side = this->frame_.wide_side;
-    } else {
-        wide_side = (channel_assignment >= 8 && bits_per_sample == 32);
-        this->frame_.wide_side = wide_side;
+bool FLACDecoder::reserve_sample_buffers() {
+    // The frame can have more channels or bytes per sample than the stream after a format change,
+    // and a longer block than max_block_size() in a stream with no STREAMINFO
+    const size_t block_capacity =
+        std::max(this->curr_frame_block_size_, this->stream_info_.max_block_size());
+    const size_t frame_bytes =
+        packed_row_bytes(block_capacity, (this->curr_frame_bits_per_sample_ + 7) / 8) *
+        this->curr_frame_channels_;
+    if (this->frame_buffer_capacity_ < frame_bytes) {
+        this->free_frame_buffer();
+        this->frame_buffer_ = static_cast<uint8_t*>(FLAC_MALLOC(frame_bytes));
+        this->frame_buffer_capacity_ = (this->frame_buffer_ != nullptr) ? frame_bytes : 0;
     }
 
-    // Lazily allocate the wide side buffer when needed
-    if (wide_side && !reserve_buffer(&this->side_subframe_, &this->side_subframe_capacity_,
-                                     std::max(block_size, this->stream_info_.max_block_size()))) {
-        return FLAC_DECODER_ERROR_MEMORY_ALLOCATION;
+    const bool wide = this->is_wide_side(0) || this->is_wide_side(1);
+    const size_t slice_bytes = (SLICE_HISTORY + std::min(block_capacity, size_t{SLICE_SAMPLES})) *
+                               (wide ? sizeof(int64_t) : sizeof(int32_t));
+    if (this->slice_buffer_capacity_ < slice_bytes) {
+        this->free_slice_buffer();
+        this->slice_buffer_ = FLAC_MALLOC_SLICE(slice_bytes);
+        this->slice_buffer_capacity_ = (this->slice_buffer_ != nullptr) ? slice_bytes : 0;
     }
+    return this->frame_buffer_ != nullptr && this->slice_buffer_ != nullptr;
+}
 
-    // side_ch: index of the side channel within the stereo pair
-    // RIGHT_SIDE has the side on ch 0; LEFT_SIDE and MID_SIDE have it on ch 1
-    const uint32_t side_ch = (channel_assignment == CHANNEL_RIGHT_SIDE) ? 0U : 1U;
-
-    uint32_t i = resuming ? this->frame_.channel_idx : 0;
-    size_t offset = resuming ? this->frame_.block_samples_offset : 0;
-
-    // Resume the interrupted channel if applicable
-    if (resuming) {
-        FLACDecoderResult result =
-            wide_side && i == side_ch
-                ? this->decode_subframe_impl<int64_t>(block_size, depths[i], 0)
-                : this->decode_subframe_impl<int32_t>(block_size, depths[i], offset);
+FLAC_HOT FLACDecoderResult FLACDecoder::decode_subframes() {
+    while (this->frame_.channel_idx < this->curr_frame_channels_) {
+        const uint32_t channel = this->frame_.channel_idx;
+        const uint32_t assignment = this->curr_frame_channel_assign_;
+        uint32_t depth = this->curr_frame_bits_per_sample_;
+        // A side channel has one more bit
+        if (assignment >= CHANNEL_LEFT_SIDE &&
+            channel == ((assignment == CHANNEL_RIGHT_SIDE) ? 0U : 1U)) {
+            depth++;
+        }
+        const FLACDecoderResult result = FLAC_UNLIKELY(depth > 32)
+                                             ? this->decode_subframe_impl<int64_t>(channel, depth)
+                                             : this->decode_subframe_impl<int32_t>(channel, depth);
         if (result != FLAC_DECODER_SUCCESS) {
-            this->frame_.channel_idx = static_cast<uint8_t>(i);
-            this->frame_.block_samples_offset = offset;
             return result;
         }
-        i++;
-        offset += block_size;
+        this->subframe_.stage = SubframeDecodeStage::SUBFRAME_HEADER;
+        this->subframe_.slice_start = 0;
+        this->frame_.channel_idx++;
     }
-
-    // Continue with remaining channels
-    for (; i < num_channels; i++) {
-        FLACDecoderResult result =
-            wide_side && i == side_ch
-                ? this->decode_subframe_impl<int64_t>(block_size, depths[i], 0)
-                : this->decode_subframe_impl<int32_t>(block_size, depths[i], offset);
-        if (result != FLAC_DECODER_SUCCESS) {
-            this->frame_.channel_idx = static_cast<uint8_t>(i);
-            this->frame_.block_samples_offset = offset;
-            return result;
-        }
-        offset += block_size;
-    }
-
-    // Apply stereo channel decorrelation if needed (no I/O, always completes)
-    if (channel_assignment >= 8) {
-        if (wide_side) {
-            apply_channel_decorrelation(this->block_samples_, this->side_subframe_, block_size,
-                                        channel_assignment);
-        } else {
-            const int32_t* side_ptr = (channel_assignment == CHANNEL_RIGHT_SIDE)
-                                          ? this->block_samples_
-                                          : (this->block_samples_ + block_size);
-            apply_channel_decorrelation(this->block_samples_, side_ptr, block_size,
-                                        channel_assignment);
-        }
-    }
-
     return FLAC_DECODER_SUCCESS;
 }
 
 template <typename SampleT>
-FLAC_HOT FLACDecoderResult FLACDecoder::decode_subframe_impl(uint32_t block_size,
-                                                             uint32_t bits_per_sample,
-                                                             size_t block_samples_offset) {
-    constexpr bool IS_WIDE = std::is_same<SampleT, int64_t>::value;
+FLAC_HOT FLACDecoderResult FLACDecoder::decode_subframe_impl(uint32_t channel,
+                                                             uint32_t bits_per_sample) {
     using UnsignedT = typename std::make_unsigned<SampleT>::type;
-    FLACDecoderResult result = FLAC_DECODER_SUCCESS;
-    SampleT* dest = IS_WIDE
-                        ? reinterpret_cast<SampleT*>(this->side_subframe_)
-                        : reinterpret_cast<SampleT*>(this->block_samples_ + block_samples_offset);
+    const uint32_t block_size = this->curr_frame_block_size_;
+    SampleT* const slice = this->get_slice<SampleT>();
 
     while (true) {
         switch (this->subframe_.stage) {
@@ -1456,7 +1429,7 @@ FLAC_HOT FLACDecoderResult FLACDecoder::decode_subframe_impl(uint32_t block_size
                     this->subframe_.type =
                         (header_byte >> 1) & 0x3F;  // NOLINT(readability-magic-numbers)
                     this->subframe_.shift = header_byte & 1;
-                    this->subframe_.sample_idx = 0;
+                    this->subframe_.slice_pos = 0;
                 }
 
                 // Handle wasted bits: each read_uint(1) is atomic.
@@ -1496,7 +1469,6 @@ FLAC_HOT FLACDecoderResult FLACDecoder::decode_subframe_impl(uint32_t block_size
                     if (this->lpc_.order >= block_size) {
                         return FLAC_DECODER_ERROR_BAD_LPC_PARAMS;
                     }
-                    this->subframe_.sample_idx = 0;
                     this->subframe_.stage = SubframeDecodeStage::SUBFRAME_WARMUP;
                 } else if (this->subframe_.type >= SUBFRAME_TYPE_LPC_MIN &&
                            this->subframe_.type <= SUBFRAME_TYPE_LPC_MAX) {
@@ -1504,7 +1476,6 @@ FLAC_HOT FLACDecoderResult FLACDecoder::decode_subframe_impl(uint32_t block_size
                     if (this->lpc_.order >= block_size) {
                         return FLAC_DECODER_ERROR_BAD_LPC_PARAMS;
                     }
-                    this->subframe_.sample_idx = 0;
                     this->subframe_.stage = SubframeDecodeStage::SUBFRAME_WARMUP;
                 } else {
                     return FLAC_DECODER_ERROR_RESERVED_SUBFRAME_TYPE;
@@ -1520,50 +1491,47 @@ FLAC_HOT FLACDecoderResult FLACDecoder::decode_subframe_impl(uint32_t block_size
                 }
                 value =
                     static_cast<SampleT>(static_cast<UnsignedT>(value) << this->subframe_.shift);
-                std::fill(dest, dest + block_size, static_cast<SampleT>(value));
-                this->subframe_.stage = SubframeDecodeStage::SUBFRAME_HEADER;
-                this->subframe_.wasted_pending = false;
+                std::fill(slice, slice + this->get_slice_length(), value);
+                while (const uint32_t length = this->get_slice_length()) {
+                    this->store_slice(slice, channel, length);
+                }
                 return FLAC_DECODER_SUCCESS;
             }
 
             case SubframeDecodeStage::SUBFRAME_VERBATIM: {
-                size_t i = this->subframe_.sample_idx;
-
-                for (; i < block_size; i++) {
-                    SampleT val = this->read_sint_t<SampleT>(
-                        static_cast<uint8_t>(this->subframe_.bits_per_sample));
-                    if (FLAC_UNLIKELY(this->out_of_data_)) {
-                        this->subframe_.sample_idx = i;
-                        return FLAC_DECODER_NEED_MORE_DATA;
+                while (const uint32_t length = this->get_slice_length()) {
+                    for (uint32_t i = this->subframe_.slice_pos; i < length; i++) {
+                        SampleT val = this->read_sint_t<SampleT>(
+                            static_cast<uint8_t>(this->subframe_.bits_per_sample));
+                        if (FLAC_UNLIKELY(this->out_of_data_)) {
+                            this->subframe_.slice_pos = i;
+                            return FLAC_DECODER_NEED_MORE_DATA;
+                        }
+                        slice[i] = static_cast<SampleT>(static_cast<UnsignedT>(val)
+                                                        << this->subframe_.shift);
                     }
-                    dest[i] =
-                        static_cast<SampleT>(static_cast<UnsignedT>(val) << this->subframe_.shift);
+                    this->store_slice(slice, channel, length);
                 }
-                this->subframe_.stage = SubframeDecodeStage::SUBFRAME_HEADER;
-                this->subframe_.wasted_pending = false;
                 return FLAC_DECODER_SUCCESS;
             }
 
             case SubframeDecodeStage::SUBFRAME_WARMUP: {
-                size_t i = this->subframe_.sample_idx;
-
-                for (; i < this->lpc_.order; i++) {
+                // All in the first slice: the order is below the block size, and at most 32
+                for (uint32_t i = this->subframe_.slice_pos; i < this->lpc_.order; i++) {
                     SampleT val = this->read_sint_t<SampleT>(
                         static_cast<uint8_t>(this->subframe_.bits_per_sample));
                     if (FLAC_UNLIKELY(this->out_of_data_)) {
-                        this->subframe_.sample_idx = i;
+                        this->subframe_.slice_pos = i;
                         return FLAC_DECODER_NEED_MORE_DATA;
                     }
-                    dest[i] = static_cast<SampleT>(val);
+                    slice[i] = val;
                 }
-                this->subframe_.sample_idx = 0;
+                this->subframe_.slice_pos = this->lpc_.order;
 
-                if (this->subframe_.type >= SUBFRAME_TYPE_LPC_MIN &&
-                    this->subframe_.type <= SUBFRAME_TYPE_LPC_MAX) {
+                if (this->subframe_.type >= SUBFRAME_TYPE_LPC_MIN) {
                     this->lpc_.precision = 0;
                     this->subframe_.stage = SubframeDecodeStage::LPC_PARAMS;
                 } else {
-                    this->residual_.out_ptr_offset = this->lpc_.order;
                     this->subframe_.stage = SubframeDecodeStage::RESIDUAL_HEADER;
                 }
                 continue;
@@ -1599,6 +1567,8 @@ FLAC_HOT FLACDecoderResult FLACDecoder::decode_subframe_impl(uint32_t block_size
                     this->lpc_.coef_idx = 0;
                 }
 
+                // The bitstream has the newest sample's coefficient first
+                const uint32_t history = lpc_history(this->lpc_.order);
                 uint32_t i = this->lpc_.coef_idx;
                 for (; i < this->lpc_.order; i++) {
                     // LPC coefficients are always <=15 bits, use int32_t path
@@ -1609,10 +1579,17 @@ FLAC_HOT FLACDecoderResult FLACDecoder::decode_subframe_impl(uint32_t block_size
                         return FLAC_DECODER_NEED_MORE_DATA;
                     }
                     // coef value range [-16384, 16383] (precision <= 15 bits) fits int16_t.
-                    this->lpc_.coefs[this->lpc_.order - i - 1] = static_cast<int16_t>(coef);
+                    this->lpc_.coefs[history - 1 - i] = static_cast<int16_t>(coef);
                 }
+                std::fill(this->lpc_.coefs, this->lpc_.coefs + history - this->lpc_.order,
+                          static_cast<int16_t>(0));
+                this->lpc_.coef_sum = 0;
+                for (uint32_t j = 0; j < history; j++) {
+                    this->lpc_.coef_sum += this->lpc_.coefs[j];
+                }
+                this->lpc_.small_sums = lpc_has_small_sums<SampleT>(
+                    this->lpc_.coefs, history, this->lpc_.shift, this->subframe_.bits_per_sample);
 
-                this->residual_.out_ptr_offset = this->lpc_.order;
                 this->subframe_.stage = SubframeDecodeStage::RESIDUAL_HEADER;
                 continue;
             }
@@ -1621,42 +1598,85 @@ FLAC_HOT FLACDecoderResult FLACDecoder::decode_subframe_impl(uint32_t block_size
             case SubframeDecodeStage::RESIDUAL_PARTITION_PARAM:
             case SubframeDecodeStage::RESIDUAL_ESCAPE_BITS:
             case SubframeDecodeStage::RESIDUAL_SAMPLES: {
-                // Decode residuals directly into the destination buffer
-                result = this->decode_residuals(dest, this->lpc_.order, block_size);
-                if (result != FLAC_DECODER_SUCCESS) {
-                    return result;
-                }
-
-                if (this->subframe_.type >= SUBFRAME_TYPE_FIXED_MIN &&
-                    this->subframe_.type <= SUBFRAME_TYPE_FIXED_MAX) {
-                    restore_fixed(dest, block_size, this->lpc_.order);
-                } else {
-                    restore_lpc(dest, block_size, this->subframe_.bits_per_sample, this->lpc_.coefs,
-                                this->lpc_.order, this->lpc_.shift);
-                }
-
-                if (this->subframe_.shift > 0) {
-                    for (size_t i = 0; i < block_size; i++) {
-                        dest[i] = static_cast<SampleT>(static_cast<UnsignedT>(dest[i])
-                                                       << this->subframe_.shift);
+                while (const uint32_t length = this->get_slice_length()) {
+                    const FLACDecoderResult result = this->decode_residuals(slice, length);
+                    if (result != FLAC_DECODER_SUCCESS) {
+                        return result;
                     }
+                    this->restore_slice(slice, length);
+                    this->store_slice(slice, channel, length);
                 }
-
-                this->subframe_.stage = SubframeDecodeStage::SUBFRAME_HEADER;
-                this->subframe_.wasted_pending = false;
                 return FLAC_DECODER_SUCCESS;
             }
         }
     }
 }
 
-template FLACDecoderResult FLACDecoder::decode_subframe_impl<int32_t>(uint32_t, uint32_t, size_t);
-template FLACDecoderResult FLACDecoder::decode_subframe_impl<int64_t>(uint32_t, uint32_t, size_t);
+template FLACDecoderResult FLACDecoder::decode_subframe_impl<int32_t>(uint32_t, uint32_t);
+template FLAC_COLD_INSTANCE FLACDecoderResult FLACDecoder::decode_subframe_impl<int64_t>(uint32_t,
+                                                                                         uint32_t);
 
-template <typename OutputT>
-FLAC_OPTIMIZE_O3 FLACDecoderResult FLACDecoder::decode_residuals(OutputT* sub_frame_buffer,
-                                                                 uint32_t warm_up_samples,
-                                                                 uint32_t block_size) {
+template <typename SampleT>
+void FLACDecoder::restore_slice(SampleT* slice, uint32_t length) {
+    // A subframe's first slice starts with its warm-up samples, a later one right after the history
+    // the last one left
+    const bool first = this->subframe_.slice_start == 0;
+    const uint32_t order = this->lpc_.order;
+    const uint32_t begin = first ? order : 0;
+    uint32_t history = order;
+    if (this->subframe_.type >= SUBFRAME_TYPE_LPC_MIN) {
+        history = lpc_history(order);
+        const LpcFilter filter{this->lpc_.coefs,
+                               order,
+                               this->lpc_.shift,
+                               this->lpc_.coef_sum,
+                               this->subframe_.bits_per_sample,
+                               this->lpc_.small_sums};
+        restore_lpc(slice + begin, length - begin, first ? order : history, filter);
+    } else {
+        restore_fixed(slice + begin, length - begin, order);
+    }
+
+    // The history is at full precision and before the wasted bits come back. No slice but the last
+    // is shorter than it.
+    static_assert(SLICE_SAMPLES >= SLICE_HISTORY && SLICE_SAMPLES % 4 == 0, "unusable slice size");
+    if (length == SLICE_SAMPLES) {
+        std::memcpy(slice - history, slice + length - history, history * sizeof(SampleT));
+    }
+
+    if (this->subframe_.shift > 0) {
+        using UnsignedT = typename std::make_unsigned<SampleT>::type;
+        for (uint32_t i = 0; i < length; i++) {
+            slice[i] =
+                static_cast<SampleT>(static_cast<UnsignedT>(slice[i]) << this->subframe_.shift);
+        }
+    }
+}
+
+template <typename SampleT>
+void FLACDecoder::store_slice(const SampleT* slice, uint32_t channel, uint32_t length) {
+    const uint32_t bits_per_sample = this->curr_frame_bits_per_sample_;
+    const uint32_t bytes_per_sample = (bits_per_sample + 7) / 8;
+    const uint32_t shift = (bytes_per_sample * 8) - bits_per_sample;
+    const uint32_t start = this->subframe_.slice_start;
+    if (channel == 1 && this->curr_frame_channel_assign_ >= CHANNEL_LEFT_SIDE) {
+        decorrelate_packed(this->get_packed(0, start), slice, length,
+                           this->curr_frame_channel_assign_, bytes_per_sample, shift);
+    } else {
+        pack_samples(this->get_packed(channel, start), slice, length,
+                     (this->curr_frame_channels_ == 2) ? 2 : 1, bytes_per_sample, shift);
+    }
+    this->subframe_.slice_start += length;
+    this->subframe_.slice_pos = 0;
+}
+
+// Only the 33-bit side channel of 32-bit stereo runs the int64_t instances: out of the hot code
+template FLAC_COLD_INSTANCE void FLACDecoder::restore_slice<int64_t>(int64_t*, uint32_t);
+template FLAC_COLD_INSTANCE void FLACDecoder::store_slice<int64_t>(const int64_t*, uint32_t,
+                                                                   uint32_t);
+
+template <typename SampleT>
+FLAC_OPTIMIZE_O3 FLACDecoderResult FLACDecoder::decode_residuals(SampleT* slice, uint32_t length) {
     while (true) {
         switch (this->subframe_.stage) {
             case SubframeDecodeStage::RESIDUAL_HEADER: {
@@ -1676,14 +1696,14 @@ FLAC_OPTIMIZE_O3 FLACDecoderResult FLACDecoder::decode_residuals(OutputT* sub_fr
                 this->residual_.escape_param = (method == 1) ? 0x1F : 0xF;
                 this->residual_.partition_order =
                     method_and_order & 0xF;  // NOLINT(readability-magic-numbers)
-                this->residual_.num_partitions = 1 << this->residual_.partition_order;
 
-                if ((block_size % this->residual_.num_partitions) != 0) {
+                const uint32_t num_partitions = 1U << this->residual_.partition_order;
+                if ((this->curr_frame_block_size_ % num_partitions) != 0) {
                     return FLAC_DECODER_ERROR_BLOCK_SIZE_NOT_DIVISIBLE_RICE;
                 }
 
                 this->residual_.partition_idx = 0;
-                this->residual_.out_ptr_offset = warm_up_samples;
+                this->residual_.partition_left = 0;
                 this->residual_.is_escape = false;
                 this->rice_.pending = false;
 
@@ -1693,8 +1713,7 @@ FLAC_OPTIMIZE_O3 FLACDecoderResult FLACDecoder::decode_residuals(OutputT* sub_fr
 
             case SubframeDecodeStage::RESIDUAL_PARTITION_PARAM:
             case SubframeDecodeStage::RESIDUAL_ESCAPE_BITS: {
-                FLACDecoderResult param_ret =
-                    this->read_partition_param(block_size, warm_up_samples);
+                FLACDecoderResult param_ret = this->read_partition_param();
                 if (param_ret != FLAC_DECODER_SUCCESS) {
                     return param_ret;
                 }
@@ -1702,46 +1721,28 @@ FLAC_OPTIMIZE_O3 FLACDecoderResult FLACDecoder::decode_residuals(OutputT* sub_fr
             }
 
             case SubframeDecodeStage::RESIDUAL_SAMPLES: {
-                OutputT* out_ptr = sub_frame_buffer + this->residual_.out_ptr_offset;
-
+                // As much of the partition as the slice takes
+                const uint32_t slice_pos = this->subframe_.slice_pos;
+                const uint32_t count = std::min(this->residual_.partition_left, length - slice_pos);
+                FLACDecoderResult ret = FLAC_DECODER_SUCCESS;
                 if (this->residual_.is_escape) {
-                    uint32_t sample_idx_e = this->residual_.sample_idx;
-                    const uint32_t partition_count_e = this->residual_.partition_count;
-
-                    if (this->residual_.escape_bits == 0) {
-                        size_t remaining = partition_count_e - sample_idx_e;
-                        std::memset(out_ptr + sample_idx_e, 0, remaining * sizeof(OutputT));
-                        sample_idx_e = partition_count_e;
-                    } else {
-                        const uint8_t escape_bits =
-                            static_cast<uint8_t>(this->residual_.escape_bits);
-                        for (; sample_idx_e < partition_count_e; sample_idx_e++) {
-                            int32_t val = this->read_sint_t<int32_t>(escape_bits);
-                            if (FLAC_UNLIKELY(this->out_of_data_)) {
-                                this->residual_.sample_idx = sample_idx_e;
-                                return FLAC_DECODER_NEED_MORE_DATA;
-                            }
-                            out_ptr[sample_idx_e] = val;
-                        }
-                    }
-                    this->residual_.sample_idx = sample_idx_e;
+                    ret = this->decode_escaped_samples(slice + slice_pos, count);
                 } else {
-                    const uint8_t rice_param = static_cast<uint8_t>(this->residual_.param);
-                    FLACDecoderResult ret = this->decode_rice_partition<OutputT>(
-                        out_ptr, rice_param, this->residual_.partition_count);
-                    if (ret != FLAC_DECODER_SUCCESS) {
-                        return ret;
-                    }
+                    ret = this->decode_rice_samples(
+                        slice + slice_pos, static_cast<uint8_t>(this->residual_.param), count);
+                }
+                if (ret != FLAC_DECODER_SUCCESS) {
+                    return ret;
                 }
 
-                this->residual_.out_ptr_offset += this->residual_.partition_count;
-                this->residual_.partition_idx++;
-
-                if (this->residual_.partition_idx >= this->residual_.num_partitions) {
+                // The next parameter is read when its samples are wanted: there is none after the
+                // block's last partition
+                if (this->residual_.partition_left == 0) {
+                    this->subframe_.stage = SubframeDecodeStage::RESIDUAL_PARTITION_PARAM;
+                }
+                if (this->subframe_.slice_pos == length) {
                     return FLAC_DECODER_SUCCESS;
                 }
-
-                this->subframe_.stage = SubframeDecodeStage::RESIDUAL_PARTITION_PARAM;
                 continue;
             }
 
@@ -1752,21 +1753,45 @@ FLAC_OPTIMIZE_O3 FLACDecoderResult FLACDecoder::decode_residuals(OutputT* sub_fr
     }
 }
 
-template FLACDecoderResult FLACDecoder::decode_residuals<int32_t>(int32_t*, uint32_t, uint32_t);
-template FLACDecoderResult FLACDecoder::decode_residuals<int64_t>(int64_t*, uint32_t, uint32_t);
+template FLACDecoderResult FLACDecoder::decode_residuals<int32_t>(int32_t*, uint32_t);
+template FLAC_COLD_INSTANCE FLACDecoderResult FLACDecoder::decode_residuals<int64_t>(int64_t*,
+                                                                                     uint32_t);
+
+template <typename SampleT>
+FLACDecoderResult FLACDecoder::decode_escaped_samples(SampleT* out_ptr, uint32_t count) {
+    FLACDecoderResult result = FLAC_DECODER_SUCCESS;
+    uint32_t sample_idx = 0;
+    if (this->residual_.escape_bits == 0) {
+        std::memset(out_ptr, 0, count * sizeof(SampleT));
+        sample_idx = count;
+    }
+    const uint8_t escape_bits = static_cast<uint8_t>(this->residual_.escape_bits);
+    for (; sample_idx < count; sample_idx++) {
+        const int32_t val = this->read_sint_t<int32_t>(escape_bits);
+        if (FLAC_UNLIKELY(this->out_of_data_)) {
+            result = FLAC_DECODER_NEED_MORE_DATA;
+            break;
+        }
+        out_ptr[sample_idx] = val;
+    }
+    this->subframe_.slice_pos += sample_idx;
+    this->residual_.partition_left -= sample_idx;
+    return result;
+}
 
 // Non-inline so the hot Rice sample loop gets a fresh register file. The
 // surrounding subframe state machine holds many live values; isolating this
 // loop in its own function lets the compiler allocate registers just for
 // bit-reader state + partition locals.
-template <typename OutputT>
-FLAC_HOT FLAC_NOINLINE FLACDecoderResult
-FLACDecoder::decode_rice_partition(OutputT* out_ptr, uint8_t rice_param, uint32_t partition_count) {
+template <typename SampleT>
+FLAC_HOT FLAC_NOINLINE FLACDecoderResult FLACDecoder::decode_rice_samples(SampleT* out_ptr,
+                                                                          uint8_t rice_param,
+                                                                          uint32_t count) {
     // Residuals are always decoded as int32_t even on the int64_t (wide-side) path.
     // Per RFC 9639 §9.2.7.3, Rice-coded residuals must fit in a signed 32-bit two's
     // complement integer (excluding INT32_MIN), so int32_t is sufficient regardless
     // of the output sample type.
-    uint32_t sample_idx = this->residual_.sample_idx;
+    uint32_t sample_idx = 0;
 
     // Hoist bit-reader state into a stack-local struct so the compiler can
     // keep it in registers across the loop instead of reloading through this->
@@ -1803,7 +1828,8 @@ FLACDecoder::decode_rice_partition(OutputT* out_ptr, uint8_t rice_param, uint32_
             this->out_of_data_ = true;
             this->rice_.unary_count = unary_pending;
             this->rice_.binary_pending = binary_pending;
-            this->residual_.sample_idx = sample_idx;
+            this->subframe_.slice_pos += sample_idx;
+            this->residual_.partition_left -= sample_idx;
             return FLAC_DECODER_NEED_MORE_DATA;
         }
         out_ptr[sample_idx] = val;
@@ -1811,16 +1837,15 @@ FLACDecoder::decode_rice_partition(OutputT* out_ptr, uint8_t rice_param, uint32_
         this->rice_.pending = false;
     }
 
-    for (; sample_idx < partition_count; sample_idx++) {
+    for (; sample_idx < count; sample_idx++) {
 #if FLAC_RICE_WINDOW
         if (FLAC_LIKELY(rice_param <= RICE_WINDOW_MAX_PARAM) &&
             FLAC_LIKELY(st.bytes_left >= RICE_WINDOW_MARGIN) &&
             FLAC_LIKELY(st.buffer_index >= RICE_WINDOW_MARGIN)) {
-            sample_idx =
-                static_cast<uint32_t>(decode_rice_window(st, out_ptr + sample_idx,
-                                                         out_ptr + partition_count, rice_param) -
-                                      out_ptr);
-            if (sample_idx == partition_count) {
+            sample_idx = static_cast<uint32_t>(
+                decode_rice_window(st, out_ptr + sample_idx, out_ptr + count, rice_param) -
+                out_ptr);
+            if (sample_idx == count) {
                 break;
             }
         }
@@ -1836,7 +1861,8 @@ FLACDecoder::decode_rice_partition(OutputT* out_ptr, uint8_t rice_param, uint32_
             this->rice_.unary_count = unary_pending;
             this->rice_.binary_pending = binary_pending;
             this->rice_.pending = true;
-            this->residual_.sample_idx = sample_idx;
+            this->subframe_.slice_pos += sample_idx;
+            this->residual_.partition_left -= sample_idx;
             return FLAC_DECODER_NEED_MORE_DATA;
         }
         out_ptr[sample_idx] = val;
@@ -1846,29 +1872,33 @@ FLACDecoder::decode_rice_partition(OutputT* out_ptr, uint8_t rice_param, uint32_
     this->bit_buffer_length_ = static_cast<uint8_t>(st.bit_buffer_length);
     this->buffer_index_ = st.buffer_index;
     this->bytes_left_ = st.bytes_left;
-    this->residual_.sample_idx = sample_idx;
+    this->subframe_.slice_pos += sample_idx;
+    this->residual_.partition_left -= sample_idx;
     return FLAC_DECODER_SUCCESS;
 }
 
-template FLACDecoderResult FLACDecoder::decode_rice_partition<int32_t>(int32_t*, uint8_t, uint32_t);
-template FLACDecoderResult FLACDecoder::decode_rice_partition<int64_t>(int64_t*, uint8_t, uint32_t);
+template FLACDecoderResult FLACDecoder::decode_rice_samples<int32_t>(int32_t*, uint8_t, uint32_t);
+template FLAC_COLD_INSTANCE FLACDecoderResult FLACDecoder::decode_rice_samples<int64_t>(int64_t*,
+                                                                                        uint8_t,
+                                                                                        uint32_t);
 
-FLAC_HOT FLACDecoderResult FLACDecoder::read_partition_param(uint32_t block_size,
-                                                             uint32_t warm_up_samples) {
+FLAC_HOT FLACDecoderResult FLACDecoder::read_partition_param() {
     if (this->subframe_.stage == SubframeDecodeStage::RESIDUAL_PARTITION_PARAM) {
         this->residual_.param = this->read_uint(this->residual_.param_bits);
         if (FLAC_UNLIKELY(this->out_of_data_)) {
             return FLAC_DECODER_NEED_MORE_DATA;
         }
 
-        this->residual_.partition_count = block_size >> this->residual_.partition_order;
+        uint32_t partition_count = this->curr_frame_block_size_ >> this->residual_.partition_order;
         if (this->residual_.partition_idx == 0) {
-            if (this->residual_.partition_count < warm_up_samples) {
+            // The first partition's count includes the warm-up samples
+            if (partition_count < this->lpc_.order) {
                 return FLAC_DECODER_ERROR_BAD_RICE_PARTITION;
             }
-            this->residual_.partition_count -= warm_up_samples;
+            partition_count -= this->lpc_.order;
         }
-        this->residual_.sample_idx = 0;
+        this->residual_.partition_left = partition_count;
+        this->residual_.partition_idx++;
 
         if (this->residual_.param < this->residual_.escape_param) {
             this->residual_.is_escape = false;
@@ -1965,7 +1995,7 @@ FLAC_ALWAYS_INLINE SampleT FLACDecoder::read_sint_t(uint8_t num_bits) {
 }
 
 template int32_t FLACDecoder::read_sint_t<int32_t>(uint8_t num_bits);
-template int64_t FLACDecoder::read_sint_t<int64_t>(uint8_t num_bits);
+template FLAC_COLD_INSTANCE int64_t FLACDecoder::read_sint_t<int64_t>(uint8_t num_bits);
 
 FLAC_COLD_SECTION void FLACDecoder::unread_lookahead() {
     // Whole bytes still in the bit buffer were loaded from this call's buffer: a read that
@@ -2009,17 +2039,24 @@ void FLACDecoder::free_buffers() {
 }
 
 void FLACDecoder::free_sample_buffers() {
-    if (this->block_samples_) {
-        FLAC_FREE(this->block_samples_);
-        this->block_samples_ = nullptr;
-    }
-    this->block_samples_capacity_ = 0;
+    this->free_frame_buffer();
+    this->free_slice_buffer();
+}
 
-    if (this->side_subframe_) {
-        FLAC_FREE(this->side_subframe_);
-        this->side_subframe_ = nullptr;
+void FLACDecoder::free_frame_buffer() {
+    if (this->frame_buffer_) {
+        FLAC_FREE(this->frame_buffer_);
+        this->frame_buffer_ = nullptr;
     }
-    this->side_subframe_capacity_ = 0;
+    this->frame_buffer_capacity_ = 0;
+}
+
+void FLACDecoder::free_slice_buffer() {
+    if (this->slice_buffer_) {
+        FLAC_FREE(this->slice_buffer_);
+        this->slice_buffer_ = nullptr;
+    }
+    this->slice_buffer_capacity_ = 0;
 }
 
 void FLACDecoder::free_stream_buffers() {
