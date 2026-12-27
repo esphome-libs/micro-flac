@@ -124,10 +124,4 @@ else()
     # Apply host configuration
     flac_configure_host(micro_flac ${CMAKE_CURRENT_SOURCE_DIR})
 
-    # Optional: dump LPC test vectors during decoding (for assembly testing)
-    option(MICRO_FLAC_DUMP_LPC_VECTORS "Dump LPC test vectors during decoding" OFF)
-    if(MICRO_FLAC_DUMP_LPC_VECTORS)
-        target_compile_definitions(micro_flac PRIVATE MICRO_FLAC_DUMP_LPC_VECTORS)
-    endif()
-
 endif()

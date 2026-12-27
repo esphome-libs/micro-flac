@@ -23,7 +23,7 @@ awk '
         store = ""
     }
     FNR == 1 { report() }
-    { sub(/^[ \t]*[A-Za-z0-9_.$]+:/, "") }  # A label on the same line
+    { sub(/^[ \t]*[^ \t:]+:/, "") }  # A label on the same line, in a macro or not
     store != "" && $1 == "STORE_BARRIER" { store = ""; next }
     { report() }
     tolower($1) ~ /^_?s(8|16|32)[a-z0-9]*(\.n)?$/ { store = FILENAME ":" FNR }

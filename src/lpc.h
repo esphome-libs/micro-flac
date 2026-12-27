@@ -39,11 +39,10 @@ struct LpcFilter {
     /// lpc_history(order) coefficients, oldest sample's first, 4-byte aligned: the subframe's
     /// `order`, after zeros. They have at most 15 bits (RFC 9639 §9.2.6)
     const int16_t* coefs;
-    uint32_t order;            ///< Number of the subframe's coefficients (1-32)
-    int32_t shift;             ///< Right shift of a prediction (0-15)
-    int32_t coef_sum;          ///< Sum of the coefficients
-    uint32_t bits_per_sample;  ///< Depth of the subframe's samples
-    bool small_sums;           ///< lpc_has_small_sums()
+    uint32_t order;    ///< Number of the subframe's coefficients (1-32)
+    int32_t shift;     ///< Right shift of a prediction (0-15)
+    int32_t coef_sum;  ///< Sum of the coefficients
+    bool small_sums;   ///< lpc_has_small_sums()
 };
 
 /// @brief Samples before the one to predict that restore_lpc()'s fastest loops read: the order, or

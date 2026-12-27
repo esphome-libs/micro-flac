@@ -24,39 +24,6 @@
 #include <cstdlib>
 #include <type_traits>
 
-#ifdef MICRO_FLAC_DUMP_LPC_VECTORS
-#include <cstdio>
-#include <cstring>
-
-static FILE* lpc_dump_file() {
-    static FILE* f = std::fopen("lpc_vectors.bin", "ab");
-    return f;
-}
-
-static void dump_lpc_vector(uint8_t is_64bit, uint32_t order, int32_t shift,
-                            uint32_t bits_per_sample, uint32_t num_samples, const int16_t* coefs,
-                            const int32_t* input_buffer, const int32_t* output_buffer) {
-    const uint32_t max_dump_samples = 256;
-    uint32_t dump_samples = (num_samples < max_dump_samples) ? num_samples : max_dump_samples;
-
-    FILE* f = lpc_dump_file();
-    if (!f)
-        return;
-
-    uint32_t magic = 0x4C504356;  // "LPCV"
-    std::fwrite(&magic, 4, 1, f);
-    std::fwrite(&is_64bit, 1, 1, f);
-    std::fwrite(&order, 4, 1, f);
-    std::fwrite(&shift, 4, 1, f);
-    std::fwrite(&bits_per_sample, 4, 1, f);
-    std::fwrite(&dump_samples, 4, 1, f);
-    // Coefs are int16_t in storage; downstream parsers must read 'order' int16_t values.
-    std::fwrite(coefs, sizeof(int16_t), order, f);
-    std::fwrite(input_buffer, 4, dump_samples, f);
-    std::fwrite(output_buffer, 4, dump_samples, f);
-}
-#endif  // MICRO_FLAC_DUMP_LPC_VECTORS
-
 namespace micro_flac {
 
 // Sum of the coefficients' magnitudes, each at most 2^14 (their precision is at most 15 bits)
@@ -98,101 +65,58 @@ static bool can_use_lpc_32bit(uint32_t bits_per_sample, const int16_t* coefs, ui
 // templates take, not ORDER: GCC before 14 rejects a template parameter there,
 // and a loop of fewer iterations still unrolls fully.
 #define FLAC_LPC_MAX_UNROLLED_ORDER 12
-template <uint32_t ORDER>
-static void restore_lpc_32bit_order(int32_t* sub_frame_buffer, size_t num_of_samples,
-                                    const int16_t* coefs, int32_t shift) {
+
+// SumT is uint32_t for predictions that fit in 32 bits, or int64_t for any other. That is exact,
+// since |sample| <= 2^31, |coef| <= 2^14 and there are at most 32 products: only the final add can
+// wrap.
+template <typename SumT, uint32_t ORDER>
+static void restore_lpc_order(int32_t* sub_frame_buffer, size_t num_of_samples,
+                              const int16_t* coefs, int32_t shift) {
     static_assert(ORDER <= FLAC_LPC_MAX_UNROLLED_ORDER, "raise FLAC_LPC_MAX_UNROLLED_ORDER");
+    using SignedT = typename std::make_signed<SumT>::type;
     const size_t outer_loop_bound = num_of_samples - ORDER;
 
     for (size_t i = 0; i < outer_loop_bound; ++i) {
-        uint32_t sum = 0;
+        SumT sum = 0;
         FLAC_UNROLL(FLAC_LPC_MAX_UNROLLED_ORDER)
         for (uint32_t j = 0; j < ORDER; ++j) {
-            sum += u32(sub_frame_buffer[i + j]) * static_cast<uint32_t>(coefs[j]);
+            sum += static_cast<SumT>(sub_frame_buffer[i + j]) * static_cast<SumT>(coefs[j]);
         }
         sub_frame_buffer[i + ORDER] =
-            wadd32(sub_frame_buffer[i + ORDER], static_cast<int32_t>(sum) >> shift);
+            wadd32(static_cast<SignedT>(sum) >> shift, sub_frame_buffer[i + ORDER]);
     }
 }
 
-static void restore_lpc_32bit(int32_t* sub_frame_buffer, size_t num_of_samples,
-                              const int16_t* coefs, uint32_t order, int32_t shift) {
+template <typename SumT>
+static void restore_lpc_c(int32_t* sub_frame_buffer, size_t num_of_samples, const int16_t* coefs,
+                          uint32_t order, int32_t shift) {
     switch (order) {
             // clang-format off
             // NOLINTBEGIN(readability-magic-numbers) -- LPC prediction order dispatch
-        case 1:  restore_lpc_32bit_order<1>(sub_frame_buffer, num_of_samples, coefs, shift);  break;
-        case 2:  restore_lpc_32bit_order<2>(sub_frame_buffer, num_of_samples, coefs, shift);  break;
-        case 3:  restore_lpc_32bit_order<3>(sub_frame_buffer, num_of_samples, coefs, shift);  break;
-        case 4:  restore_lpc_32bit_order<4>(sub_frame_buffer, num_of_samples, coefs, shift);  break;
-        case 5:  restore_lpc_32bit_order<5>(sub_frame_buffer, num_of_samples, coefs, shift);  break;
-        case 6:  restore_lpc_32bit_order<6>(sub_frame_buffer, num_of_samples, coefs, shift);  break;
-        case 7:  restore_lpc_32bit_order<7>(sub_frame_buffer, num_of_samples, coefs, shift);  break;
-        case 8:  restore_lpc_32bit_order<8>(sub_frame_buffer, num_of_samples, coefs, shift);  break;
-        case 9:  restore_lpc_32bit_order<9>(sub_frame_buffer, num_of_samples, coefs, shift);  break;
-        case 10: restore_lpc_32bit_order<10>(sub_frame_buffer, num_of_samples, coefs, shift); break;
-        case 11: restore_lpc_32bit_order<11>(sub_frame_buffer, num_of_samples, coefs, shift); break;
-        case 12: restore_lpc_32bit_order<12>(sub_frame_buffer, num_of_samples, coefs, shift); break;
+        case 1:  restore_lpc_order<SumT, 1>(sub_frame_buffer, num_of_samples, coefs, shift);  break;
+        case 2:  restore_lpc_order<SumT, 2>(sub_frame_buffer, num_of_samples, coefs, shift);  break;
+        case 3:  restore_lpc_order<SumT, 3>(sub_frame_buffer, num_of_samples, coefs, shift);  break;
+        case 4:  restore_lpc_order<SumT, 4>(sub_frame_buffer, num_of_samples, coefs, shift);  break;
+        case 5:  restore_lpc_order<SumT, 5>(sub_frame_buffer, num_of_samples, coefs, shift);  break;
+        case 6:  restore_lpc_order<SumT, 6>(sub_frame_buffer, num_of_samples, coefs, shift);  break;
+        case 7:  restore_lpc_order<SumT, 7>(sub_frame_buffer, num_of_samples, coefs, shift);  break;
+        case 8:  restore_lpc_order<SumT, 8>(sub_frame_buffer, num_of_samples, coefs, shift);  break;
+        case 9:  restore_lpc_order<SumT, 9>(sub_frame_buffer, num_of_samples, coefs, shift);  break;
+        case 10: restore_lpc_order<SumT, 10>(sub_frame_buffer, num_of_samples, coefs, shift); break;
+        case 11: restore_lpc_order<SumT, 11>(sub_frame_buffer, num_of_samples, coefs, shift); break;
+        case 12: restore_lpc_order<SumT, 12>(sub_frame_buffer, num_of_samples, coefs, shift); break;
             // NOLINTEND(readability-magic-numbers)
         // clang-format on
         default:
+            using SignedT = typename std::make_signed<SumT>::type;
             const size_t outer_loop_bound = num_of_samples - order;
             for (size_t i = 0; i < outer_loop_bound; ++i) {
-                uint32_t sum = 0;
+                SumT sum = 0;
                 for (size_t j = 0; j < order; ++j) {
-                    sum += u32(sub_frame_buffer[i + j]) * static_cast<uint32_t>(coefs[j]);
+                    sum += static_cast<SumT>(sub_frame_buffer[i + j]) * static_cast<SumT>(coefs[j]);
                 }
                 sub_frame_buffer[i + order] =
-                    wadd32(sub_frame_buffer[i + order], static_cast<int32_t>(sum) >> shift);
-            }
-            break;
-    }
-}
-
-template <uint32_t ORDER>
-static void restore_lpc_64bit_order(int32_t* sub_frame_buffer, size_t num_of_samples,
-                                    const int16_t* coefs, int32_t shift) {
-    static_assert(ORDER <= FLAC_LPC_MAX_UNROLLED_ORDER, "raise FLAC_LPC_MAX_UNROLLED_ORDER");
-    const size_t outer_loop_bound = num_of_samples - ORDER;
-
-    // |sample| <= 2^31 and |coef| <= 2^14, so 32 products sum exactly; only the final add can wrap
-    for (size_t i = 0; i < outer_loop_bound; ++i) {
-        int64_t sum = 0;
-        FLAC_UNROLL(FLAC_LPC_MAX_UNROLLED_ORDER)  // as in restore_lpc_32bit_order()
-        for (uint32_t j = 0; j < ORDER; ++j) {
-            sum += static_cast<int64_t>(sub_frame_buffer[i + j]) * static_cast<int64_t>(coefs[j]);
-        }
-        sub_frame_buffer[i + ORDER] = wadd32(sum >> shift, sub_frame_buffer[i + ORDER]);
-    }
-}
-
-static void restore_lpc_64bit(int32_t* sub_frame_buffer, size_t num_of_samples,
-                              const int16_t* coefs, uint32_t order, int32_t shift) {
-    switch (order) {
-            // clang-format off
-            // NOLINTBEGIN(readability-magic-numbers) -- LPC prediction order dispatch
-        case 1:  restore_lpc_64bit_order<1>(sub_frame_buffer, num_of_samples, coefs, shift);  break;
-        case 2:  restore_lpc_64bit_order<2>(sub_frame_buffer, num_of_samples, coefs, shift);  break;
-        case 3:  restore_lpc_64bit_order<3>(sub_frame_buffer, num_of_samples, coefs, shift);  break;
-        case 4:  restore_lpc_64bit_order<4>(sub_frame_buffer, num_of_samples, coefs, shift);  break;
-        case 5:  restore_lpc_64bit_order<5>(sub_frame_buffer, num_of_samples, coefs, shift);  break;
-        case 6:  restore_lpc_64bit_order<6>(sub_frame_buffer, num_of_samples, coefs, shift);  break;
-        case 7:  restore_lpc_64bit_order<7>(sub_frame_buffer, num_of_samples, coefs, shift);  break;
-        case 8:  restore_lpc_64bit_order<8>(sub_frame_buffer, num_of_samples, coefs, shift);  break;
-        case 9:  restore_lpc_64bit_order<9>(sub_frame_buffer, num_of_samples, coefs, shift);  break;
-        case 10: restore_lpc_64bit_order<10>(sub_frame_buffer, num_of_samples, coefs, shift); break;
-        case 11: restore_lpc_64bit_order<11>(sub_frame_buffer, num_of_samples, coefs, shift); break;
-        case 12: restore_lpc_64bit_order<12>(sub_frame_buffer, num_of_samples, coefs, shift); break;
-            // NOLINTEND(readability-magic-numbers)
-        // clang-format on
-        default:
-            const size_t outer_loop_bound = num_of_samples - order;
-            for (size_t i = 0; i < outer_loop_bound; ++i) {
-                int64_t sum = 0;
-                for (size_t j = 0; j < order; ++j) {
-                    sum += static_cast<int64_t>(sub_frame_buffer[i + j]) *
-                           static_cast<int64_t>(coefs[j]);
-                }
-                sub_frame_buffer[i + order] = wadd32(sum >> shift, sub_frame_buffer[i + order]);
+                    wadd32(static_cast<SignedT>(sum) >> shift, sub_frame_buffer[i + order]);
             }
             break;
     }
@@ -385,15 +309,6 @@ template FLAC_COLD_INSTANCE void restore_fixed<int64_t>(int64_t*, size_t, uint32
 
 // cppcheck-suppress constParameterPointer -- the C loops write through `window`
 void restore_lpc(int32_t* samples, size_t count, uint32_t history, const LpcFilter& filter) {
-#ifdef MICRO_FLAC_DUMP_LPC_VECTORS
-    // From the order's worth of samples before the residuals on, as the test vectors have them
-    const uint32_t max_dump = 256;
-    const size_t total = filter.order + count;
-    const uint32_t save_count = (total < max_dump) ? static_cast<uint32_t>(total) : max_dump;
-    int32_t input_copy[256];
-    std::memcpy(input_copy, samples - filter.order, save_count * sizeof(int32_t));
-#endif
-
 #if (FLAC_LPC_XTENSA_ENABLED == 1)
     // The samples before the loops' longer window is full: at a subframe's start only
     const uint32_t taps = lpc_history(filter.order);
@@ -410,15 +325,10 @@ void restore_lpc(int32_t* samples, size_t count, uint32_t history, const LpcFilt
     int32_t* const window = samples - filter.order;
     const size_t window_count = filter.order + count;
     if (filter.small_sums) {
-        restore_lpc_32bit(window, window_count, filter.coefs, filter.order, filter.shift);
+        restore_lpc_c<uint32_t>(window, window_count, filter.coefs, filter.order, filter.shift);
     } else {
-        restore_lpc_64bit(window, window_count, filter.coefs, filter.order, filter.shift);
+        restore_lpc_c<int64_t>(window, window_count, filter.coefs, filter.order, filter.shift);
     }
-#endif
-
-#ifdef MICRO_FLAC_DUMP_LPC_VECTORS
-    dump_lpc_vector(filter.small_sums ? 0 : 1, filter.order, filter.shift, filter.bits_per_sample,
-                    static_cast<uint32_t>(total), filter.coefs, input_copy, samples - filter.order);
 #endif
 }
 

@@ -1676,11 +1676,7 @@ void FLACDecoder::restore_slice(SampleT* slice, uint32_t length) {
     uint32_t history = order;
     if (this->subframe_.type >= SUBFRAME_TYPE_LPC_MIN) {
         history = lpc_history(order);
-        const LpcFilter filter{this->lpc_.coefs,
-                               order,
-                               this->lpc_.shift,
-                               this->lpc_.coef_sum,
-                               this->subframe_.bits_per_sample,
+        const LpcFilter filter{this->lpc_.coefs, order, this->lpc_.shift, this->lpc_.coef_sum,
                                this->lpc_.small_sums};
         restore_lpc(slice + begin, length - begin, first ? order : history, filter);
     } else {

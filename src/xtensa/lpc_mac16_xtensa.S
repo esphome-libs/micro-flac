@@ -49,12 +49,281 @@
  * - RSR.ACCLO right after the last MAC does not stall; its result is ready two instructions later
  * On the ESP32 the loaded sample takes one instruction longer, and with only m0 and m1 to take
  * turns the loops stall. Instruction counts and timings leave out STORE_BARRIER.
+ *
+ * The loops are macros, fully unrolled for each tap count. To read one in full, disassemble the
+ * object file.
  */
 
 #include "lpc_xtensa.h"
 #if (FLAC_LPC_XTENSA_ENABLED == 1)
 
 .section .text
+.altmacro                                   // for %(expression) arguments
+
+// ------------------------------------------------------------------------------------------------
+// Steps the loops share
+// ------------------------------------------------------------------------------------------------
+//
+// Coefficient pair p is taps 2p and 2p + 1. A loop sets PAIRS, and IN_REGS, how many of them stay
+// in registers, from a8 up. The rest are in memory at a15 and take turns in a3 (odd) and a5 (even).
+
+// Refuse to assemble a loop for a tap count its registers do not allow
+.macro CHECK_TAPS taps, most
+    .if (\taps) < 4 || (\taps) > \most || (\taps) % 2
+    .error "no loop for this tap count"
+    .endif
+.endm
+
+.macro LOAD_WORD reg, base, offset
+    l32i a\reg, a\base, \offset
+.endm
+
+// Load the coefficients that stay in registers
+.macro LOAD_COEFFICIENTS
+    .set pair, 0
+    .rept IN_REGS
+    LOAD_WORD %(8 + pair), 4, %(4 * pair)
+    .set pair, pair + 1
+    .endr
+.endm
+
+// Load a pair that does not stay in a register; nothing for one that does
+.macro RELOAD pair
+    .if \pair >= IN_REGS
+    .if (\pair) % 2
+    l32i a3, a15, 4 * (\pair)
+    .else
+    l32i a5, a15, 4 * (\pair)
+    .endif
+    .endif
+.endm
+
+// Run the macro `step` with the number of the register that holds `pair`
+.macro WITH_PAIR step, pair
+    .if \pair < IN_REGS
+    \step %(8 + \pair)
+    .elseif (\pair) % 2
+    \step 3
+    .else
+    \step 5
+    .endif
+.endm
+
+.macro LOAD_FIRST_SAMPLES
+    ldinc m2, a2                            // s[0]
+    ldinc m0, a2                            // s[1]
+    ldinc m1, a2                            // s[2]
+.endm
+
+// Low halves of a pair, up the window. Each tap loads the sample two taps on.
+.macro LOW_PAIR reg
+    mula.da.ll.ldinc m1, a2, m1, a\reg
+    mula.da.lh.ldinc m0, a2, m0, a\reg
+.endm
+
+// Low halves of every pair but the last. That one's MACs load differently in each loop.
+.macro LOW_PAIRS
+    mul.ad.ll a8, m2                        // tap 0
+    mula.da.lh.ldinc m0, a2, m0, a8         // tap 1, load s[3]
+    .set pair, 1
+    .rept PAIRS - 2
+    RELOAD %(pair + 1)
+    WITH_PAIR LOW_PAIR, %(pair)
+    .set pair, pair + 1
+    .endr
+.endm
+
+// ------------------------------------------------------------------------------------------------
+// Narrow loop
+// ------------------------------------------------------------------------------------------------
+
+.macro NARROW_LAST_PAIR reg
+    mula.da.ll.ldinc m2, a2, m1, a\reg      // load the next sample's s[0]
+    mula.da.lh.ldinc m0, a2, m0, a\reg      // load its s[1]
+.endm
+
+.macro NARROW_LOOP taps
+    CHECK_TAPS \taps, 12
+    .set PAIRS, \taps / 2
+    .set IN_REGS, PAIRS
+    .align 4
+.Lnarrow_\taps:
+    LOAD_COEFFICIENTS
+    LOAD_FIRST_SAMPLES
+    loop a3, .Lnarrow_\taps\()_end
+    LOW_PAIRS
+    addi a2, a2, 4 - 4 * \taps              // back to s[0]
+    WITH_PAIR NARROW_LAST_PAIR, %(PAIRS - 1)
+    l32i a4, a2, 4 * \taps - 8              // residual
+    rsr.acclo a5
+    ldinc m1, a2                            // load the next sample's s[2]
+    sra a5, a5                              // prediction
+    add a4, a4, a5
+    clamps a5, a4, 15
+    bne a5, a4, .Lnarrow_\taps\()_exit      // does not fit 16 bits
+    s32i a4, a2, 4 * \taps - 12
+    STORE_BARRIER
+.Lnarrow_\taps\()_end:
+    mov a2, a7
+    retw
+.Lnarrow_\taps\()_exit:
+    s32i a4, a2, 4 * \taps - 12
+    STORE_BARRIER
+    addi a2, a2, -8                         // the next window's s[0]
+    sub a2, a2, a6
+    srli a2, a2, 2
+    retw
+.endm
+
+// ------------------------------------------------------------------------------------------------
+// Split and side loops
+// ------------------------------------------------------------------------------------------------
+
+// Low halves of the last pair, turning around: skip the sample already in m1, then load downwards
+.macro LOW_LAST_PAIR reg
+    addi a2, a2, -4
+    mula.da.ll.lddec m2, a2, m1, a\reg
+    mula.da.lh.lddec m3, a2, m0, a\reg
+.endm
+
+// High halves of a pair, back down the window. Each tap loads the next sample down.
+.macro HIGH_PAIR reg
+    mula.da.hh.lddec m0, a2, m0, a\reg
+    mula.da.hl.lddec m1, a2, m1, a\reg
+.endm
+
+// High halves of the pass's last pair, loading the next sample's s[0] and s[1]
+.macro HIGH_LAST_PAIR reg
+    mula.da.hh.ldinc m2, a2, m0, a\reg
+    mula.da.hl.ldinc m0, a2, m1, a\reg
+.endm
+
+// High halves of the pair before the window's last, whose samples LOW_LAST_PAIR left in m2 and m3.
+// Its two taps go around the last pair's, which need the time to load.
+.macro HIGH_ODD_TAP reg
+    mul.ad.hh a\reg, m2
+.endm
+.macro HIGH_EVEN_TAP reg
+    mula.ad.lh a\reg, m3
+.endm
+
+// Both sums of a prediction: the low halves' >> shift in a4, the high halves' in the accumulator
+// and its low word in a5
+.macro SPLIT_SUMS
+    LOW_PAIRS
+    WITH_PAIR LOW_LAST_PAIR, %(PAIRS - 1)
+    rsr.acclo a4
+    .if PAIRS > IN_REGS                     // a5 holds a coefficient pair: borrow the seventh's
+    rsr.acchi a14
+    WITH_PAIR HIGH_ODD_TAP, %(PAIRS - 2)
+    src a4, a14, a4                         // low sum >> shift
+    l32i a14, a15, 24
+    .else
+    rsr.acchi a5
+    WITH_PAIR HIGH_ODD_TAP, %(PAIRS - 2)
+    src a4, a5, a4                          // low sum >> shift
+    .endif
+    .if PAIRS == 2
+    WITH_PAIR HIGH_LAST_PAIR, 1
+    WITH_PAIR HIGH_EVEN_TAP, 0
+    .else
+    WITH_PAIR HIGH_PAIR, %(PAIRS - 1)
+    RELOAD %(PAIRS - 3)
+    WITH_PAIR HIGH_EVEN_TAP, %(PAIRS - 2)
+    .set pair, PAIRS - 3
+    .rept PAIRS - 3
+    RELOAD %(pair - 1)
+    WITH_PAIR HIGH_PAIR, %(pair)
+    .set pair, pair - 1
+    .endr
+    WITH_PAIR HIGH_LAST_PAIR, 0
+    .endif
+    ldinc m1, a2                            // load the next sample's s[2]
+    rsr.acclo a5
+.endm
+
+.macro SPLIT_LOOP taps
+    CHECK_TAPS \taps, 32
+    .if \taps > 12 && \taps % 4            // above 16 taps, the last pair must be in a3
+    .error "no loop for this tap count"
+    .endif
+    .set PAIRS, \taps / 2
+    .align 4
+.Lsplit_\taps:
+    .if \taps > 16
+    .set IN_REGS, 7
+    LOAD_COEFFICIENTS
+    mov a15, a4                             // the other coefficients stay in memory
+    .else
+    .set IN_REGS, PAIRS
+    LOAD_COEFFICIENTS
+    .if \taps < 16
+    mov a15, a5                             // bias
+    .endif
+    .endif
+    LOAD_FIRST_SAMPLES
+    loop a3, .Lsplit_\taps\()_end
+    SPLIT_SUMS
+    l32i a3, a2, 4 * \taps - 12             // residual
+    mull a5, a5, a6                         // high sum << (16 - shift)
+    add a3, a3, a4
+    .if \taps < 16
+    add a3, a3, a5
+    add a3, a3, a15                         // + bias
+    .else
+    l32i a4, a1, 0                          // bias
+    add a3, a3, a5
+    add a3, a3, a4                          // + bias
+    .endif
+    xor a3, a3, a7                          // split it
+    s32i a3, a2, 4 * \taps - 12
+    STORE_BARRIER
+.Lsplit_\taps\()_end:
+    retw
+.endm
+
+.macro SIDE_LOOP taps
+    CHECK_TAPS \taps, 12
+    .set PAIRS, \taps / 2
+    .set IN_REGS, PAIRS
+    .align 4
+.Lside_\taps:
+    LOAD_COEFFICIENTS
+    mov a15, a5                             // bias
+    LOAD_FIRST_SAMPLES
+    loop a3, .Lside_\taps\()_end
+    SPLIT_SUMS
+    rsr.acchi a14
+    l32i a3, a2, 4 * \taps - 12             // residual
+    src a14, a14, a5                        // high sum >> shift
+    mull a5, a5, a6                         // high sum << (16 - shift)
+    add a4, a4, a15                         // + bias
+    add a4, a4, a5                          // prediction, low 32 bits
+    srai a5, a3, 16
+    add a14, a14, a5
+    add a3, a3, a4                          // sample, low 32 bits
+    srai a5, a3, 16
+    sub a14, a14, a5                        // near 0, unless the sample wrapped
+    abs a14, a14
+    bgeui a14, 32768, .Lside_\taps\()_exit  // needs 33 bits
+    xor a3, a3, a7                          // split it
+    s32i a3, a2, 4 * \taps - 12
+    STORE_BARRIER
+.Lside_\taps\()_end:
+    l32i a2, a1, 4                          // count
+    retw
+.Lside_\taps\()_exit:
+    addi a2, a2, 4 * \taps - 12             // the sample that does not fit
+    l32i a3, a1, 0                          // first residual
+    sub a2, a2, a3
+    srli a2, a2, 2
+    retw
+.endm
+
+// ------------------------------------------------------------------------------------------------
+// Functions
+// ------------------------------------------------------------------------------------------------
+
     .global restore_lpc_mac16_narrow_asm
     .type restore_lpc_mac16_narrow_asm, @function
     .align 4
@@ -73,205 +342,9 @@ restore_lpc_mac16_narrow_asm:
 .Lnarrow_table:
     .word .Lnarrow_4, .Lnarrow_6, .Lnarrow_8, .Lnarrow_10, .Lnarrow_12
 
-// 4 taps
-    .align 4
-.Lnarrow_4:
-    l32i a8, a4, 0                          // coef[0], coef[1]
-    l32i a9, a4, 4                          // coef[2], coef[3]
-    ldinc m2, a2                            // s[0]
-    ldinc m0, a2                            // s[1]
-    ldinc m1, a2                            // s[2]
-    loop a3, .Lnarrow_4_end
-    mul.ad.ll a8, m2                        // tap 0
-    mula.da.lh.ldinc m0, a2, m0, a8         // tap 1, load s[3]
-    addi a2, a2, -12                        // back to s[0]
-    mula.da.ll.ldinc m2, a2, m1, a9         // tap 2, load the next sample's s[0]
-    mula.da.lh.ldinc m0, a2, m0, a9         // tap 3, load its s[1]
-    l32i a4, a2, 8                          // residual
-    rsr.acclo a5
-    ldinc m1, a2                            // load its s[2]
-    sra a5, a5                              // prediction
-    add a4, a4, a5
-    clamps a5, a4, 15
-    bne a5, a4, .Lnarrow_4_exit             // does not fit 16 bits
-    s32i a4, a2, 4
-    STORE_BARRIER
-.Lnarrow_4_end:
-    mov a2, a7
-    retw
-.Lnarrow_4_exit:
-    s32i a4, a2, 4
-    STORE_BARRIER
-    addi a2, a2, -8                         // the next window's s[0]
-    sub a2, a2, a6
-    srli a2, a2, 2
-    retw
-
-// 6 taps
-    .align 4
-.Lnarrow_6:
-    l32i a8, a4, 0                          // coef[0], coef[1]
-    l32i a9, a4, 4                          // coef[2], coef[3]
-    l32i a10, a4, 8                         // coef[4], coef[5]
-    ldinc m2, a2                            // s[0]
-    ldinc m0, a2                            // s[1]
-    ldinc m1, a2                            // s[2]
-    loop a3, .Lnarrow_6_end
-    mul.ad.ll a8, m2                        // tap 0
-    mula.da.lh.ldinc m0, a2, m0, a8         // tap 1, load s[3]
-    mula.da.ll.ldinc m1, a2, m1, a9         // tap 2, load s[4]
-    mula.da.lh.ldinc m0, a2, m0, a9         // tap 3, load s[5]
-    addi a2, a2, -20                        // back to s[0]
-    mula.da.ll.ldinc m2, a2, m1, a10        // tap 4, load the next sample's s[0]
-    mula.da.lh.ldinc m0, a2, m0, a10        // tap 5, load its s[1]
-    l32i a4, a2, 16                         // residual
-    rsr.acclo a5
-    ldinc m1, a2                            // load its s[2]
-    sra a5, a5                              // prediction
-    add a4, a4, a5
-    clamps a5, a4, 15
-    bne a5, a4, .Lnarrow_6_exit             // does not fit 16 bits
-    s32i a4, a2, 12
-    STORE_BARRIER
-.Lnarrow_6_end:
-    mov a2, a7
-    retw
-.Lnarrow_6_exit:
-    s32i a4, a2, 12
-    STORE_BARRIER
-    addi a2, a2, -8                         // the next window's s[0]
-    sub a2, a2, a6
-    srli a2, a2, 2
-    retw
-
-// 8 taps
-    .align 4
-.Lnarrow_8:
-    l32i a8, a4, 0                          // coef[0], coef[1]
-    l32i a9, a4, 4                          // coef[2], coef[3]
-    l32i a10, a4, 8                         // coef[4], coef[5]
-    l32i a11, a4, 12                        // coef[6], coef[7]
-    ldinc m2, a2                            // s[0]
-    ldinc m0, a2                            // s[1]
-    ldinc m1, a2                            // s[2]
-    loop a3, .Lnarrow_8_end
-    mul.ad.ll a8, m2                        // tap 0
-    mula.da.lh.ldinc m0, a2, m0, a8         // tap 1, load s[3]
-    mula.da.ll.ldinc m1, a2, m1, a9         // tap 2, load s[4]
-    mula.da.lh.ldinc m0, a2, m0, a9         // tap 3, load s[5]
-    mula.da.ll.ldinc m1, a2, m1, a10        // tap 4, load s[6]
-    mula.da.lh.ldinc m0, a2, m0, a10        // tap 5, load s[7]
-    addi a2, a2, -28                        // back to s[0]
-    mula.da.ll.ldinc m2, a2, m1, a11        // tap 6, load the next sample's s[0]
-    mula.da.lh.ldinc m0, a2, m0, a11        // tap 7, load its s[1]
-    l32i a4, a2, 24                         // residual
-    rsr.acclo a5
-    ldinc m1, a2                            // load its s[2]
-    sra a5, a5                              // prediction
-    add a4, a4, a5
-    clamps a5, a4, 15
-    bne a5, a4, .Lnarrow_8_exit             // does not fit 16 bits
-    s32i a4, a2, 20
-    STORE_BARRIER
-.Lnarrow_8_end:
-    mov a2, a7
-    retw
-.Lnarrow_8_exit:
-    s32i a4, a2, 20
-    STORE_BARRIER
-    addi a2, a2, -8                         // the next window's s[0]
-    sub a2, a2, a6
-    srli a2, a2, 2
-    retw
-
-// 10 taps
-    .align 4
-.Lnarrow_10:
-    l32i a8, a4, 0                          // coef[0], coef[1]
-    l32i a9, a4, 4                          // coef[2], coef[3]
-    l32i a10, a4, 8                         // coef[4], coef[5]
-    l32i a11, a4, 12                        // coef[6], coef[7]
-    l32i a12, a4, 16                        // coef[8], coef[9]
-    ldinc m2, a2                            // s[0]
-    ldinc m0, a2                            // s[1]
-    ldinc m1, a2                            // s[2]
-    loop a3, .Lnarrow_10_end
-    mul.ad.ll a8, m2                        // tap 0
-    mula.da.lh.ldinc m0, a2, m0, a8         // tap 1, load s[3]
-    mula.da.ll.ldinc m1, a2, m1, a9         // tap 2, load s[4]
-    mula.da.lh.ldinc m0, a2, m0, a9         // tap 3, load s[5]
-    mula.da.ll.ldinc m1, a2, m1, a10        // tap 4, load s[6]
-    mula.da.lh.ldinc m0, a2, m0, a10        // tap 5, load s[7]
-    mula.da.ll.ldinc m1, a2, m1, a11        // tap 6, load s[8]
-    mula.da.lh.ldinc m0, a2, m0, a11        // tap 7, load s[9]
-    addi a2, a2, -36                        // back to s[0]
-    mula.da.ll.ldinc m2, a2, m1, a12        // tap 8, load the next sample's s[0]
-    mula.da.lh.ldinc m0, a2, m0, a12        // tap 9, load its s[1]
-    l32i a4, a2, 32                         // residual
-    rsr.acclo a5
-    ldinc m1, a2                            // load its s[2]
-    sra a5, a5                              // prediction
-    add a4, a4, a5
-    clamps a5, a4, 15
-    bne a5, a4, .Lnarrow_10_exit            // does not fit 16 bits
-    s32i a4, a2, 28
-    STORE_BARRIER
-.Lnarrow_10_end:
-    mov a2, a7
-    retw
-.Lnarrow_10_exit:
-    s32i a4, a2, 28
-    STORE_BARRIER
-    addi a2, a2, -8                         // the next window's s[0]
-    sub a2, a2, a6
-    srli a2, a2, 2
-    retw
-
-// 12 taps
-    .align 4
-.Lnarrow_12:
-    l32i a8, a4, 0                          // coef[0], coef[1]
-    l32i a9, a4, 4                          // coef[2], coef[3]
-    l32i a10, a4, 8                         // coef[4], coef[5]
-    l32i a11, a4, 12                        // coef[6], coef[7]
-    l32i a12, a4, 16                        // coef[8], coef[9]
-    l32i a13, a4, 20                        // coef[10], coef[11]
-    ldinc m2, a2                            // s[0]
-    ldinc m0, a2                            // s[1]
-    ldinc m1, a2                            // s[2]
-    loop a3, .Lnarrow_12_end
-    mul.ad.ll a8, m2                        // tap 0
-    mula.da.lh.ldinc m0, a2, m0, a8         // tap 1, load s[3]
-    mula.da.ll.ldinc m1, a2, m1, a9         // tap 2, load s[4]
-    mula.da.lh.ldinc m0, a2, m0, a9         // tap 3, load s[5]
-    mula.da.ll.ldinc m1, a2, m1, a10        // tap 4, load s[6]
-    mula.da.lh.ldinc m0, a2, m0, a10        // tap 5, load s[7]
-    mula.da.ll.ldinc m1, a2, m1, a11        // tap 6, load s[8]
-    mula.da.lh.ldinc m0, a2, m0, a11        // tap 7, load s[9]
-    mula.da.ll.ldinc m1, a2, m1, a12        // tap 8, load s[10]
-    mula.da.lh.ldinc m0, a2, m0, a12        // tap 9, load s[11]
-    addi a2, a2, -44                        // back to s[0]
-    mula.da.ll.ldinc m2, a2, m1, a13        // tap 10, load the next sample's s[0]
-    mula.da.lh.ldinc m0, a2, m0, a13        // tap 11, load its s[1]
-    l32i a4, a2, 40                         // residual
-    rsr.acclo a5
-    ldinc m1, a2                            // load its s[2]
-    sra a5, a5                              // prediction
-    add a4, a4, a5
-    clamps a5, a4, 15
-    bne a5, a4, .Lnarrow_12_exit            // does not fit 16 bits
-    s32i a4, a2, 36
-    STORE_BARRIER
-.Lnarrow_12_end:
-    mov a2, a7
-    retw
-.Lnarrow_12_exit:
-    s32i a4, a2, 36
-    STORE_BARRIER
-    addi a2, a2, -8                         // the next window's s[0]
-    sub a2, a2, a6
-    srli a2, a2, 2
-    retw
+    .irp taps, 4, 6, 8, 10, 12
+    NARROW_LOOP \taps
+    .endr
 
     .size restore_lpc_mac16_narrow_asm, . - restore_lpc_mac16_narrow_asm
 
@@ -299,699 +372,9 @@ restore_lpc_mac16_split_asm:
     .word .Lsplit_4, .Lsplit_6, .Lsplit_8, .Lsplit_10, .Lsplit_12
     .word 0, .Lsplit_16, 0, .Lsplit_20, 0, .Lsplit_24, 0, .Lsplit_28, 0, .Lsplit_32
 
-// 4 taps
-    .align 4
-.Lsplit_4:
-    l32i a8, a4, 0                          // coef[0], coef[1]
-    l32i a9, a4, 4                          // coef[2], coef[3]
-    mov a15, a5                             // bias
-    ldinc m2, a2                            // s[0]
-    ldinc m0, a2                            // s[1]
-    ldinc m1, a2                            // s[2]
-    loop a3, .Lsplit_4_end
-    // Low halves, up the window
-    mul.ad.ll a8, m2                        // tap 0
-    mula.da.lh.ldinc m0, a2, m0, a8         // tap 1, load s[3]
-    addi a2, a2, -4                         // skip the sample already in m1
-    mula.da.ll.lddec m2, a2, m1, a9         // tap 2, load s[1]
-    mula.da.lh.lddec m3, a2, m0, a9         // tap 3, load s[0]
-    rsr.acclo a4
-    rsr.acchi a5
-    // High halves, back down it
-    mul.ad.hh a8, m2                        // tap 1
-    src a4, a5, a4                          // low sum >> shift
-    mula.da.hh.ldinc m2, a2, m0, a9         // tap 3, load the next sample's s[0]
-    mula.da.hl.ldinc m0, a2, m1, a9         // tap 2, load its s[1]
-    mula.ad.lh a8, m3                       // tap 0
-    ldinc m1, a2                            // load its s[2]
-    rsr.acclo a5
-    l32i a3, a2, 4                          // residual
-    mull a5, a5, a6                         // high sum << (16 - shift)
-    add a3, a3, a4
-    add a3, a3, a5
-    add a3, a3, a15                         // + bias
-    xor a3, a3, a7                          // split it
-    s32i a3, a2, 4
-    STORE_BARRIER
-.Lsplit_4_end:
-    retw
-
-// 6 taps
-    .align 4
-.Lsplit_6:
-    l32i a8, a4, 0                          // coef[0], coef[1]
-    l32i a9, a4, 4                          // coef[2], coef[3]
-    l32i a10, a4, 8                         // coef[4], coef[5]
-    mov a15, a5                             // bias
-    ldinc m2, a2                            // s[0]
-    ldinc m0, a2                            // s[1]
-    ldinc m1, a2                            // s[2]
-    loop a3, .Lsplit_6_end
-    // Low halves, up the window
-    mul.ad.ll a8, m2                        // tap 0
-    mula.da.lh.ldinc m0, a2, m0, a8         // tap 1, load s[3]
-    mula.da.ll.ldinc m1, a2, m1, a9         // tap 2, load s[4]
-    mula.da.lh.ldinc m0, a2, m0, a9         // tap 3, load s[5]
-    addi a2, a2, -4                         // skip the sample already in m1
-    mula.da.ll.lddec m2, a2, m1, a10        // tap 4, load s[3]
-    mula.da.lh.lddec m3, a2, m0, a10        // tap 5, load s[2]
-    rsr.acclo a4
-    rsr.acchi a5
-    // High halves, back down it
-    mul.ad.hh a9, m2                        // tap 3
-    src a4, a5, a4                          // low sum >> shift
-    mula.da.hh.lddec m0, a2, m0, a10        // tap 5, load s[1]
-    mula.da.hl.lddec m1, a2, m1, a10        // tap 4, load s[0]
-    mula.ad.lh a9, m3                       // tap 2
-    mula.da.hh.ldinc m2, a2, m0, a8         // tap 1, load the next sample's s[0]
-    mula.da.hl.ldinc m0, a2, m1, a8         // tap 0, load its s[1]
-    ldinc m1, a2                            // load its s[2]
-    rsr.acclo a5
-    l32i a3, a2, 12                         // residual
-    mull a5, a5, a6                         // high sum << (16 - shift)
-    add a3, a3, a4
-    add a3, a3, a5
-    add a3, a3, a15                         // + bias
-    xor a3, a3, a7                          // split it
-    s32i a3, a2, 12
-    STORE_BARRIER
-.Lsplit_6_end:
-    retw
-
-// 8 taps
-    .align 4
-.Lsplit_8:
-    l32i a8, a4, 0                          // coef[0], coef[1]
-    l32i a9, a4, 4                          // coef[2], coef[3]
-    l32i a10, a4, 8                         // coef[4], coef[5]
-    l32i a11, a4, 12                        // coef[6], coef[7]
-    mov a15, a5                             // bias
-    ldinc m2, a2                            // s[0]
-    ldinc m0, a2                            // s[1]
-    ldinc m1, a2                            // s[2]
-    loop a3, .Lsplit_8_end
-    // Low halves, up the window
-    mul.ad.ll a8, m2                        // tap 0
-    mula.da.lh.ldinc m0, a2, m0, a8         // tap 1, load s[3]
-    mula.da.ll.ldinc m1, a2, m1, a9         // tap 2, load s[4]
-    mula.da.lh.ldinc m0, a2, m0, a9         // tap 3, load s[5]
-    mula.da.ll.ldinc m1, a2, m1, a10        // tap 4, load s[6]
-    mula.da.lh.ldinc m0, a2, m0, a10        // tap 5, load s[7]
-    addi a2, a2, -4                         // skip the sample already in m1
-    mula.da.ll.lddec m2, a2, m1, a11        // tap 6, load s[5]
-    mula.da.lh.lddec m3, a2, m0, a11        // tap 7, load s[4]
-    rsr.acclo a4
-    rsr.acchi a5
-    // High halves, back down it
-    mul.ad.hh a10, m2                       // tap 5
-    src a4, a5, a4                          // low sum >> shift
-    mula.da.hh.lddec m0, a2, m0, a11        // tap 7, load s[3]
-    mula.da.hl.lddec m1, a2, m1, a11        // tap 6, load s[2]
-    mula.ad.lh a10, m3                      // tap 4
-    mula.da.hh.lddec m0, a2, m0, a9         // tap 3, load s[1]
-    mula.da.hl.lddec m1, a2, m1, a9         // tap 2, load s[0]
-    mula.da.hh.ldinc m2, a2, m0, a8         // tap 1, load the next sample's s[0]
-    mula.da.hl.ldinc m0, a2, m1, a8         // tap 0, load its s[1]
-    ldinc m1, a2                            // load its s[2]
-    rsr.acclo a5
-    l32i a3, a2, 20                         // residual
-    mull a5, a5, a6                         // high sum << (16 - shift)
-    add a3, a3, a4
-    add a3, a3, a5
-    add a3, a3, a15                         // + bias
-    xor a3, a3, a7                          // split it
-    s32i a3, a2, 20
-    STORE_BARRIER
-.Lsplit_8_end:
-    retw
-
-// 10 taps
-    .align 4
-.Lsplit_10:
-    l32i a8, a4, 0                          // coef[0], coef[1]
-    l32i a9, a4, 4                          // coef[2], coef[3]
-    l32i a10, a4, 8                         // coef[4], coef[5]
-    l32i a11, a4, 12                        // coef[6], coef[7]
-    l32i a12, a4, 16                        // coef[8], coef[9]
-    mov a15, a5                             // bias
-    ldinc m2, a2                            // s[0]
-    ldinc m0, a2                            // s[1]
-    ldinc m1, a2                            // s[2]
-    loop a3, .Lsplit_10_end
-    // Low halves, up the window
-    mul.ad.ll a8, m2                        // tap 0
-    mula.da.lh.ldinc m0, a2, m0, a8         // tap 1, load s[3]
-    mula.da.ll.ldinc m1, a2, m1, a9         // tap 2, load s[4]
-    mula.da.lh.ldinc m0, a2, m0, a9         // tap 3, load s[5]
-    mula.da.ll.ldinc m1, a2, m1, a10        // tap 4, load s[6]
-    mula.da.lh.ldinc m0, a2, m0, a10        // tap 5, load s[7]
-    mula.da.ll.ldinc m1, a2, m1, a11        // tap 6, load s[8]
-    mula.da.lh.ldinc m0, a2, m0, a11        // tap 7, load s[9]
-    addi a2, a2, -4                         // skip the sample already in m1
-    mula.da.ll.lddec m2, a2, m1, a12        // tap 8, load s[7]
-    mula.da.lh.lddec m3, a2, m0, a12        // tap 9, load s[6]
-    rsr.acclo a4
-    rsr.acchi a5
-    // High halves, back down it
-    mul.ad.hh a11, m2                       // tap 7
-    src a4, a5, a4                          // low sum >> shift
-    mula.da.hh.lddec m0, a2, m0, a12        // tap 9, load s[5]
-    mula.da.hl.lddec m1, a2, m1, a12        // tap 8, load s[4]
-    mula.ad.lh a11, m3                      // tap 6
-    mula.da.hh.lddec m0, a2, m0, a10        // tap 5, load s[3]
-    mula.da.hl.lddec m1, a2, m1, a10        // tap 4, load s[2]
-    mula.da.hh.lddec m0, a2, m0, a9         // tap 3, load s[1]
-    mula.da.hl.lddec m1, a2, m1, a9         // tap 2, load s[0]
-    mula.da.hh.ldinc m2, a2, m0, a8         // tap 1, load the next sample's s[0]
-    mula.da.hl.ldinc m0, a2, m1, a8         // tap 0, load its s[1]
-    ldinc m1, a2                            // load its s[2]
-    rsr.acclo a5
-    l32i a3, a2, 28                         // residual
-    mull a5, a5, a6                         // high sum << (16 - shift)
-    add a3, a3, a4
-    add a3, a3, a5
-    add a3, a3, a15                         // + bias
-    xor a3, a3, a7                          // split it
-    s32i a3, a2, 28
-    STORE_BARRIER
-.Lsplit_10_end:
-    retw
-
-// 12 taps
-    .align 4
-.Lsplit_12:
-    l32i a8, a4, 0                          // coef[0], coef[1]
-    l32i a9, a4, 4                          // coef[2], coef[3]
-    l32i a10, a4, 8                         // coef[4], coef[5]
-    l32i a11, a4, 12                        // coef[6], coef[7]
-    l32i a12, a4, 16                        // coef[8], coef[9]
-    l32i a13, a4, 20                        // coef[10], coef[11]
-    mov a15, a5                             // bias
-    ldinc m2, a2                            // s[0]
-    ldinc m0, a2                            // s[1]
-    ldinc m1, a2                            // s[2]
-    loop a3, .Lsplit_12_end
-    // Low halves, up the window
-    mul.ad.ll a8, m2                        // tap 0
-    mula.da.lh.ldinc m0, a2, m0, a8         // tap 1, load s[3]
-    mula.da.ll.ldinc m1, a2, m1, a9         // tap 2, load s[4]
-    mula.da.lh.ldinc m0, a2, m0, a9         // tap 3, load s[5]
-    mula.da.ll.ldinc m1, a2, m1, a10        // tap 4, load s[6]
-    mula.da.lh.ldinc m0, a2, m0, a10        // tap 5, load s[7]
-    mula.da.ll.ldinc m1, a2, m1, a11        // tap 6, load s[8]
-    mula.da.lh.ldinc m0, a2, m0, a11        // tap 7, load s[9]
-    mula.da.ll.ldinc m1, a2, m1, a12        // tap 8, load s[10]
-    mula.da.lh.ldinc m0, a2, m0, a12        // tap 9, load s[11]
-    addi a2, a2, -4                         // skip the sample already in m1
-    mula.da.ll.lddec m2, a2, m1, a13        // tap 10, load s[9]
-    mula.da.lh.lddec m3, a2, m0, a13        // tap 11, load s[8]
-    rsr.acclo a4
-    rsr.acchi a5
-    // High halves, back down it
-    mul.ad.hh a12, m2                       // tap 9
-    src a4, a5, a4                          // low sum >> shift
-    mula.da.hh.lddec m0, a2, m0, a13        // tap 11, load s[7]
-    mula.da.hl.lddec m1, a2, m1, a13        // tap 10, load s[6]
-    mula.ad.lh a12, m3                      // tap 8
-    mula.da.hh.lddec m0, a2, m0, a11        // tap 7, load s[5]
-    mula.da.hl.lddec m1, a2, m1, a11        // tap 6, load s[4]
-    mula.da.hh.lddec m0, a2, m0, a10        // tap 5, load s[3]
-    mula.da.hl.lddec m1, a2, m1, a10        // tap 4, load s[2]
-    mula.da.hh.lddec m0, a2, m0, a9         // tap 3, load s[1]
-    mula.da.hl.lddec m1, a2, m1, a9         // tap 2, load s[0]
-    mula.da.hh.ldinc m2, a2, m0, a8         // tap 1, load the next sample's s[0]
-    mula.da.hl.ldinc m0, a2, m1, a8         // tap 0, load its s[1]
-    ldinc m1, a2                            // load its s[2]
-    rsr.acclo a5
-    l32i a3, a2, 36                         // residual
-    mull a5, a5, a6                         // high sum << (16 - shift)
-    add a3, a3, a4
-    add a3, a3, a5
-    add a3, a3, a15                         // + bias
-    xor a3, a3, a7                          // split it
-    s32i a3, a2, 36
-    STORE_BARRIER
-.Lsplit_12_end:
-    retw
-
-// 16 taps
-    .align 4
-.Lsplit_16:
-    l32i a8, a4, 0                          // coef[0], coef[1]
-    l32i a9, a4, 4                          // coef[2], coef[3]
-    l32i a10, a4, 8                         // coef[4], coef[5]
-    l32i a11, a4, 12                        // coef[6], coef[7]
-    l32i a12, a4, 16                        // coef[8], coef[9]
-    l32i a13, a4, 20                        // coef[10], coef[11]
-    l32i a14, a4, 24                        // coef[12], coef[13]
-    l32i a15, a4, 28                        // coef[14], coef[15]
-    ldinc m2, a2                            // s[0]
-    ldinc m0, a2                            // s[1]
-    ldinc m1, a2                            // s[2]
-    loop a3, .Lsplit_16_end
-    // Low halves, up the window
-    mul.ad.ll a8, m2                        // tap 0
-    mula.da.lh.ldinc m0, a2, m0, a8         // tap 1, load s[3]
-    mula.da.ll.ldinc m1, a2, m1, a9         // tap 2, load s[4]
-    mula.da.lh.ldinc m0, a2, m0, a9         // tap 3, load s[5]
-    mula.da.ll.ldinc m1, a2, m1, a10        // tap 4, load s[6]
-    mula.da.lh.ldinc m0, a2, m0, a10        // tap 5, load s[7]
-    mula.da.ll.ldinc m1, a2, m1, a11        // tap 6, load s[8]
-    mula.da.lh.ldinc m0, a2, m0, a11        // tap 7, load s[9]
-    mula.da.ll.ldinc m1, a2, m1, a12        // tap 8, load s[10]
-    mula.da.lh.ldinc m0, a2, m0, a12        // tap 9, load s[11]
-    mula.da.ll.ldinc m1, a2, m1, a13        // tap 10, load s[12]
-    mula.da.lh.ldinc m0, a2, m0, a13        // tap 11, load s[13]
-    mula.da.ll.ldinc m1, a2, m1, a14        // tap 12, load s[14]
-    mula.da.lh.ldinc m0, a2, m0, a14        // tap 13, load s[15]
-    addi a2, a2, -4                         // skip the sample already in m1
-    mula.da.ll.lddec m2, a2, m1, a15        // tap 14, load s[13]
-    mula.da.lh.lddec m3, a2, m0, a15        // tap 15, load s[12]
-    rsr.acclo a4
-    rsr.acchi a5
-    // High halves, back down it
-    mul.ad.hh a14, m2                       // tap 13
-    src a4, a5, a4                          // low sum >> shift
-    mula.da.hh.lddec m0, a2, m0, a15        // tap 15, load s[11]
-    mula.da.hl.lddec m1, a2, m1, a15        // tap 14, load s[10]
-    mula.ad.lh a14, m3                      // tap 12
-    mula.da.hh.lddec m0, a2, m0, a13        // tap 11, load s[9]
-    mula.da.hl.lddec m1, a2, m1, a13        // tap 10, load s[8]
-    mula.da.hh.lddec m0, a2, m0, a12        // tap 9, load s[7]
-    mula.da.hl.lddec m1, a2, m1, a12        // tap 8, load s[6]
-    mula.da.hh.lddec m0, a2, m0, a11        // tap 7, load s[5]
-    mula.da.hl.lddec m1, a2, m1, a11        // tap 6, load s[4]
-    mula.da.hh.lddec m0, a2, m0, a10        // tap 5, load s[3]
-    mula.da.hl.lddec m1, a2, m1, a10        // tap 4, load s[2]
-    mula.da.hh.lddec m0, a2, m0, a9         // tap 3, load s[1]
-    mula.da.hl.lddec m1, a2, m1, a9         // tap 2, load s[0]
-    mula.da.hh.ldinc m2, a2, m0, a8         // tap 1, load the next sample's s[0]
-    mula.da.hl.ldinc m0, a2, m1, a8         // tap 0, load its s[1]
-    ldinc m1, a2                            // load its s[2]
-    rsr.acclo a5
-    l32i a3, a2, 52                         // residual
-    mull a5, a5, a6                         // high sum << (16 - shift)
-    add a3, a3, a4
-    l32i a4, a1, 0                          // bias
-    add a3, a3, a5
-    add a3, a3, a4                          // + bias
-    xor a3, a3, a7                          // split it
-    s32i a3, a2, 52
-    STORE_BARRIER
-.Lsplit_16_end:
-    retw
-
-// 20 taps
-    .align 4
-.Lsplit_20:
-    l32i a8, a4, 0                          // coef[0], coef[1]
-    l32i a9, a4, 4                          // coef[2], coef[3]
-    l32i a10, a4, 8                         // coef[4], coef[5]
-    l32i a11, a4, 12                        // coef[6], coef[7]
-    l32i a12, a4, 16                        // coef[8], coef[9]
-    l32i a13, a4, 20                        // coef[10], coef[11]
-    l32i a14, a4, 24                        // coef[12], coef[13]
-    mov a15, a4                             // the other coefficients stay in memory
-    ldinc m2, a2                            // s[0]
-    ldinc m0, a2                            // s[1]
-    ldinc m1, a2                            // s[2]
-    loop a3, .Lsplit_20_end
-    // Low halves, up the window
-    mul.ad.ll a8, m2                        // tap 0
-    mula.da.lh.ldinc m0, a2, m0, a8         // tap 1, load s[3]
-    mula.da.ll.ldinc m1, a2, m1, a9         // tap 2, load s[4]
-    mula.da.lh.ldinc m0, a2, m0, a9         // tap 3, load s[5]
-    mula.da.ll.ldinc m1, a2, m1, a10        // tap 4, load s[6]
-    mula.da.lh.ldinc m0, a2, m0, a10        // tap 5, load s[7]
-    mula.da.ll.ldinc m1, a2, m1, a11        // tap 6, load s[8]
-    mula.da.lh.ldinc m0, a2, m0, a11        // tap 7, load s[9]
-    mula.da.ll.ldinc m1, a2, m1, a12        // tap 8, load s[10]
-    mula.da.lh.ldinc m0, a2, m0, a12        // tap 9, load s[11]
-    mula.da.ll.ldinc m1, a2, m1, a13        // tap 10, load s[12]
-    mula.da.lh.ldinc m0, a2, m0, a13        // tap 11, load s[13]
-    l32i a3, a15, 28                        // coef[14], coef[15]
-    mula.da.ll.ldinc m1, a2, m1, a14        // tap 12, load s[14]
-    mula.da.lh.ldinc m0, a2, m0, a14        // tap 13, load s[15]
-    l32i a5, a15, 32                        // coef[16], coef[17]
-    mula.da.ll.ldinc m1, a2, m1, a3         // tap 14, load s[16]
-    mula.da.lh.ldinc m0, a2, m0, a3         // tap 15, load s[17]
-    l32i a3, a15, 36                        // coef[18], coef[19]
-    mula.da.ll.ldinc m1, a2, m1, a5         // tap 16, load s[18]
-    mula.da.lh.ldinc m0, a2, m0, a5         // tap 17, load s[19]
-    addi a2, a2, -4                         // skip the sample already in m1
-    mula.da.ll.lddec m2, a2, m1, a3         // tap 18, load s[17]
-    mula.da.lh.lddec m3, a2, m0, a3         // tap 19, load s[16]
-    rsr.acclo a4
-    rsr.acchi a14
-    // High halves, back down it
-    mul.ad.hh a5, m2                        // tap 17
-    src a4, a14, a4                         // low sum >> shift
-    l32i a14, a15, 24                       // coef[12], coef[13]
-    mula.da.hh.lddec m0, a2, m0, a3         // tap 19, load s[15]
-    mula.da.hl.lddec m1, a2, m1, a3         // tap 18, load s[14]
-    l32i a3, a15, 28                        // coef[14], coef[15]
-    mula.ad.lh a5, m3                       // tap 16
-    mula.da.hh.lddec m0, a2, m0, a3         // tap 15, load s[13]
-    mula.da.hl.lddec m1, a2, m1, a3         // tap 14, load s[12]
-    mula.da.hh.lddec m0, a2, m0, a14        // tap 13, load s[11]
-    mula.da.hl.lddec m1, a2, m1, a14        // tap 12, load s[10]
-    mula.da.hh.lddec m0, a2, m0, a13        // tap 11, load s[9]
-    mula.da.hl.lddec m1, a2, m1, a13        // tap 10, load s[8]
-    mula.da.hh.lddec m0, a2, m0, a12        // tap 9, load s[7]
-    mula.da.hl.lddec m1, a2, m1, a12        // tap 8, load s[6]
-    mula.da.hh.lddec m0, a2, m0, a11        // tap 7, load s[5]
-    mula.da.hl.lddec m1, a2, m1, a11        // tap 6, load s[4]
-    mula.da.hh.lddec m0, a2, m0, a10        // tap 5, load s[3]
-    mula.da.hl.lddec m1, a2, m1, a10        // tap 4, load s[2]
-    mula.da.hh.lddec m0, a2, m0, a9         // tap 3, load s[1]
-    mula.da.hl.lddec m1, a2, m1, a9         // tap 2, load s[0]
-    mula.da.hh.ldinc m2, a2, m0, a8         // tap 1, load the next sample's s[0]
-    mula.da.hl.ldinc m0, a2, m1, a8         // tap 0, load its s[1]
-    ldinc m1, a2                            // load its s[2]
-    rsr.acclo a5
-    l32i a3, a2, 68                         // residual
-    mull a5, a5, a6                         // high sum << (16 - shift)
-    add a3, a3, a4
-    l32i a4, a1, 0                          // bias
-    add a3, a3, a5
-    add a3, a3, a4                          // + bias
-    xor a3, a3, a7                          // split it
-    s32i a3, a2, 68
-    STORE_BARRIER
-.Lsplit_20_end:
-    retw
-
-// 24 taps
-    .align 4
-.Lsplit_24:
-    l32i a8, a4, 0                          // coef[0], coef[1]
-    l32i a9, a4, 4                          // coef[2], coef[3]
-    l32i a10, a4, 8                         // coef[4], coef[5]
-    l32i a11, a4, 12                        // coef[6], coef[7]
-    l32i a12, a4, 16                        // coef[8], coef[9]
-    l32i a13, a4, 20                        // coef[10], coef[11]
-    l32i a14, a4, 24                        // coef[12], coef[13]
-    mov a15, a4                             // the other coefficients stay in memory
-    ldinc m2, a2                            // s[0]
-    ldinc m0, a2                            // s[1]
-    ldinc m1, a2                            // s[2]
-    loop a3, .Lsplit_24_end
-    // Low halves, up the window
-    mul.ad.ll a8, m2                        // tap 0
-    mula.da.lh.ldinc m0, a2, m0, a8         // tap 1, load s[3]
-    mula.da.ll.ldinc m1, a2, m1, a9         // tap 2, load s[4]
-    mula.da.lh.ldinc m0, a2, m0, a9         // tap 3, load s[5]
-    mula.da.ll.ldinc m1, a2, m1, a10        // tap 4, load s[6]
-    mula.da.lh.ldinc m0, a2, m0, a10        // tap 5, load s[7]
-    mula.da.ll.ldinc m1, a2, m1, a11        // tap 6, load s[8]
-    mula.da.lh.ldinc m0, a2, m0, a11        // tap 7, load s[9]
-    mula.da.ll.ldinc m1, a2, m1, a12        // tap 8, load s[10]
-    mula.da.lh.ldinc m0, a2, m0, a12        // tap 9, load s[11]
-    mula.da.ll.ldinc m1, a2, m1, a13        // tap 10, load s[12]
-    mula.da.lh.ldinc m0, a2, m0, a13        // tap 11, load s[13]
-    l32i a3, a15, 28                        // coef[14], coef[15]
-    mula.da.ll.ldinc m1, a2, m1, a14        // tap 12, load s[14]
-    mula.da.lh.ldinc m0, a2, m0, a14        // tap 13, load s[15]
-    l32i a5, a15, 32                        // coef[16], coef[17]
-    mula.da.ll.ldinc m1, a2, m1, a3         // tap 14, load s[16]
-    mula.da.lh.ldinc m0, a2, m0, a3         // tap 15, load s[17]
-    l32i a3, a15, 36                        // coef[18], coef[19]
-    mula.da.ll.ldinc m1, a2, m1, a5         // tap 16, load s[18]
-    mula.da.lh.ldinc m0, a2, m0, a5         // tap 17, load s[19]
-    l32i a5, a15, 40                        // coef[20], coef[21]
-    mula.da.ll.ldinc m1, a2, m1, a3         // tap 18, load s[20]
-    mula.da.lh.ldinc m0, a2, m0, a3         // tap 19, load s[21]
-    l32i a3, a15, 44                        // coef[22], coef[23]
-    mula.da.ll.ldinc m1, a2, m1, a5         // tap 20, load s[22]
-    mula.da.lh.ldinc m0, a2, m0, a5         // tap 21, load s[23]
-    addi a2, a2, -4                         // skip the sample already in m1
-    mula.da.ll.lddec m2, a2, m1, a3         // tap 22, load s[21]
-    mula.da.lh.lddec m3, a2, m0, a3         // tap 23, load s[20]
-    rsr.acclo a4
-    rsr.acchi a14
-    // High halves, back down it
-    mul.ad.hh a5, m2                        // tap 21
-    src a4, a14, a4                         // low sum >> shift
-    l32i a14, a15, 24                       // coef[12], coef[13]
-    mula.da.hh.lddec m0, a2, m0, a3         // tap 23, load s[19]
-    mula.da.hl.lddec m1, a2, m1, a3         // tap 22, load s[18]
-    l32i a3, a15, 36                        // coef[18], coef[19]
-    mula.ad.lh a5, m3                       // tap 20
-    l32i a5, a15, 32                        // coef[16], coef[17]
-    mula.da.hh.lddec m0, a2, m0, a3         // tap 19, load s[17]
-    mula.da.hl.lddec m1, a2, m1, a3         // tap 18, load s[16]
-    l32i a3, a15, 28                        // coef[14], coef[15]
-    mula.da.hh.lddec m0, a2, m0, a5         // tap 17, load s[15]
-    mula.da.hl.lddec m1, a2, m1, a5         // tap 16, load s[14]
-    mula.da.hh.lddec m0, a2, m0, a3         // tap 15, load s[13]
-    mula.da.hl.lddec m1, a2, m1, a3         // tap 14, load s[12]
-    mula.da.hh.lddec m0, a2, m0, a14        // tap 13, load s[11]
-    mula.da.hl.lddec m1, a2, m1, a14        // tap 12, load s[10]
-    mula.da.hh.lddec m0, a2, m0, a13        // tap 11, load s[9]
-    mula.da.hl.lddec m1, a2, m1, a13        // tap 10, load s[8]
-    mula.da.hh.lddec m0, a2, m0, a12        // tap 9, load s[7]
-    mula.da.hl.lddec m1, a2, m1, a12        // tap 8, load s[6]
-    mula.da.hh.lddec m0, a2, m0, a11        // tap 7, load s[5]
-    mula.da.hl.lddec m1, a2, m1, a11        // tap 6, load s[4]
-    mula.da.hh.lddec m0, a2, m0, a10        // tap 5, load s[3]
-    mula.da.hl.lddec m1, a2, m1, a10        // tap 4, load s[2]
-    mula.da.hh.lddec m0, a2, m0, a9         // tap 3, load s[1]
-    mula.da.hl.lddec m1, a2, m1, a9         // tap 2, load s[0]
-    mula.da.hh.ldinc m2, a2, m0, a8         // tap 1, load the next sample's s[0]
-    mula.da.hl.ldinc m0, a2, m1, a8         // tap 0, load its s[1]
-    ldinc m1, a2                            // load its s[2]
-    rsr.acclo a5
-    l32i a3, a2, 84                         // residual
-    mull a5, a5, a6                         // high sum << (16 - shift)
-    add a3, a3, a4
-    l32i a4, a1, 0                          // bias
-    add a3, a3, a5
-    add a3, a3, a4                          // + bias
-    xor a3, a3, a7                          // split it
-    s32i a3, a2, 84
-    STORE_BARRIER
-.Lsplit_24_end:
-    retw
-
-// 28 taps
-    .align 4
-.Lsplit_28:
-    l32i a8, a4, 0                          // coef[0], coef[1]
-    l32i a9, a4, 4                          // coef[2], coef[3]
-    l32i a10, a4, 8                         // coef[4], coef[5]
-    l32i a11, a4, 12                        // coef[6], coef[7]
-    l32i a12, a4, 16                        // coef[8], coef[9]
-    l32i a13, a4, 20                        // coef[10], coef[11]
-    l32i a14, a4, 24                        // coef[12], coef[13]
-    mov a15, a4                             // the other coefficients stay in memory
-    ldinc m2, a2                            // s[0]
-    ldinc m0, a2                            // s[1]
-    ldinc m1, a2                            // s[2]
-    loop a3, .Lsplit_28_end
-    // Low halves, up the window
-    mul.ad.ll a8, m2                        // tap 0
-    mula.da.lh.ldinc m0, a2, m0, a8         // tap 1, load s[3]
-    mula.da.ll.ldinc m1, a2, m1, a9         // tap 2, load s[4]
-    mula.da.lh.ldinc m0, a2, m0, a9         // tap 3, load s[5]
-    mula.da.ll.ldinc m1, a2, m1, a10        // tap 4, load s[6]
-    mula.da.lh.ldinc m0, a2, m0, a10        // tap 5, load s[7]
-    mula.da.ll.ldinc m1, a2, m1, a11        // tap 6, load s[8]
-    mula.da.lh.ldinc m0, a2, m0, a11        // tap 7, load s[9]
-    mula.da.ll.ldinc m1, a2, m1, a12        // tap 8, load s[10]
-    mula.da.lh.ldinc m0, a2, m0, a12        // tap 9, load s[11]
-    mula.da.ll.ldinc m1, a2, m1, a13        // tap 10, load s[12]
-    mula.da.lh.ldinc m0, a2, m0, a13        // tap 11, load s[13]
-    l32i a3, a15, 28                        // coef[14], coef[15]
-    mula.da.ll.ldinc m1, a2, m1, a14        // tap 12, load s[14]
-    mula.da.lh.ldinc m0, a2, m0, a14        // tap 13, load s[15]
-    l32i a5, a15, 32                        // coef[16], coef[17]
-    mula.da.ll.ldinc m1, a2, m1, a3         // tap 14, load s[16]
-    mula.da.lh.ldinc m0, a2, m0, a3         // tap 15, load s[17]
-    l32i a3, a15, 36                        // coef[18], coef[19]
-    mula.da.ll.ldinc m1, a2, m1, a5         // tap 16, load s[18]
-    mula.da.lh.ldinc m0, a2, m0, a5         // tap 17, load s[19]
-    l32i a5, a15, 40                        // coef[20], coef[21]
-    mula.da.ll.ldinc m1, a2, m1, a3         // tap 18, load s[20]
-    mula.da.lh.ldinc m0, a2, m0, a3         // tap 19, load s[21]
-    l32i a3, a15, 44                        // coef[22], coef[23]
-    mula.da.ll.ldinc m1, a2, m1, a5         // tap 20, load s[22]
-    mula.da.lh.ldinc m0, a2, m0, a5         // tap 21, load s[23]
-    l32i a5, a15, 48                        // coef[24], coef[25]
-    mula.da.ll.ldinc m1, a2, m1, a3         // tap 22, load s[24]
-    mula.da.lh.ldinc m0, a2, m0, a3         // tap 23, load s[25]
-    l32i a3, a15, 52                        // coef[26], coef[27]
-    mula.da.ll.ldinc m1, a2, m1, a5         // tap 24, load s[26]
-    mula.da.lh.ldinc m0, a2, m0, a5         // tap 25, load s[27]
-    addi a2, a2, -4                         // skip the sample already in m1
-    mula.da.ll.lddec m2, a2, m1, a3         // tap 26, load s[25]
-    mula.da.lh.lddec m3, a2, m0, a3         // tap 27, load s[24]
-    rsr.acclo a4
-    rsr.acchi a14
-    // High halves, back down it
-    mul.ad.hh a5, m2                        // tap 25
-    src a4, a14, a4                         // low sum >> shift
-    l32i a14, a15, 24                       // coef[12], coef[13]
-    mula.da.hh.lddec m0, a2, m0, a3         // tap 27, load s[23]
-    mula.da.hl.lddec m1, a2, m1, a3         // tap 26, load s[22]
-    l32i a3, a15, 44                        // coef[22], coef[23]
-    mula.ad.lh a5, m3                       // tap 24
-    l32i a5, a15, 40                        // coef[20], coef[21]
-    mula.da.hh.lddec m0, a2, m0, a3         // tap 23, load s[21]
-    mula.da.hl.lddec m1, a2, m1, a3         // tap 22, load s[20]
-    l32i a3, a15, 36                        // coef[18], coef[19]
-    mula.da.hh.lddec m0, a2, m0, a5         // tap 21, load s[19]
-    mula.da.hl.lddec m1, a2, m1, a5         // tap 20, load s[18]
-    l32i a5, a15, 32                        // coef[16], coef[17]
-    mula.da.hh.lddec m0, a2, m0, a3         // tap 19, load s[17]
-    mula.da.hl.lddec m1, a2, m1, a3         // tap 18, load s[16]
-    l32i a3, a15, 28                        // coef[14], coef[15]
-    mula.da.hh.lddec m0, a2, m0, a5         // tap 17, load s[15]
-    mula.da.hl.lddec m1, a2, m1, a5         // tap 16, load s[14]
-    mula.da.hh.lddec m0, a2, m0, a3         // tap 15, load s[13]
-    mula.da.hl.lddec m1, a2, m1, a3         // tap 14, load s[12]
-    mula.da.hh.lddec m0, a2, m0, a14        // tap 13, load s[11]
-    mula.da.hl.lddec m1, a2, m1, a14        // tap 12, load s[10]
-    mula.da.hh.lddec m0, a2, m0, a13        // tap 11, load s[9]
-    mula.da.hl.lddec m1, a2, m1, a13        // tap 10, load s[8]
-    mula.da.hh.lddec m0, a2, m0, a12        // tap 9, load s[7]
-    mula.da.hl.lddec m1, a2, m1, a12        // tap 8, load s[6]
-    mula.da.hh.lddec m0, a2, m0, a11        // tap 7, load s[5]
-    mula.da.hl.lddec m1, a2, m1, a11        // tap 6, load s[4]
-    mula.da.hh.lddec m0, a2, m0, a10        // tap 5, load s[3]
-    mula.da.hl.lddec m1, a2, m1, a10        // tap 4, load s[2]
-    mula.da.hh.lddec m0, a2, m0, a9         // tap 3, load s[1]
-    mula.da.hl.lddec m1, a2, m1, a9         // tap 2, load s[0]
-    mula.da.hh.ldinc m2, a2, m0, a8         // tap 1, load the next sample's s[0]
-    mula.da.hl.ldinc m0, a2, m1, a8         // tap 0, load its s[1]
-    ldinc m1, a2                            // load its s[2]
-    rsr.acclo a5
-    l32i a3, a2, 100                        // residual
-    mull a5, a5, a6                         // high sum << (16 - shift)
-    add a3, a3, a4
-    l32i a4, a1, 0                          // bias
-    add a3, a3, a5
-    add a3, a3, a4                          // + bias
-    xor a3, a3, a7                          // split it
-    s32i a3, a2, 100
-    STORE_BARRIER
-.Lsplit_28_end:
-    retw
-
-// 32 taps
-    .align 4
-.Lsplit_32:
-    l32i a8, a4, 0                          // coef[0], coef[1]
-    l32i a9, a4, 4                          // coef[2], coef[3]
-    l32i a10, a4, 8                         // coef[4], coef[5]
-    l32i a11, a4, 12                        // coef[6], coef[7]
-    l32i a12, a4, 16                        // coef[8], coef[9]
-    l32i a13, a4, 20                        // coef[10], coef[11]
-    l32i a14, a4, 24                        // coef[12], coef[13]
-    mov a15, a4                             // the other coefficients stay in memory
-    ldinc m2, a2                            // s[0]
-    ldinc m0, a2                            // s[1]
-    ldinc m1, a2                            // s[2]
-    loop a3, .Lsplit_32_end
-    // Low halves, up the window
-    mul.ad.ll a8, m2                        // tap 0
-    mula.da.lh.ldinc m0, a2, m0, a8         // tap 1, load s[3]
-    mula.da.ll.ldinc m1, a2, m1, a9         // tap 2, load s[4]
-    mula.da.lh.ldinc m0, a2, m0, a9         // tap 3, load s[5]
-    mula.da.ll.ldinc m1, a2, m1, a10        // tap 4, load s[6]
-    mula.da.lh.ldinc m0, a2, m0, a10        // tap 5, load s[7]
-    mula.da.ll.ldinc m1, a2, m1, a11        // tap 6, load s[8]
-    mula.da.lh.ldinc m0, a2, m0, a11        // tap 7, load s[9]
-    mula.da.ll.ldinc m1, a2, m1, a12        // tap 8, load s[10]
-    mula.da.lh.ldinc m0, a2, m0, a12        // tap 9, load s[11]
-    mula.da.ll.ldinc m1, a2, m1, a13        // tap 10, load s[12]
-    mula.da.lh.ldinc m0, a2, m0, a13        // tap 11, load s[13]
-    l32i a3, a15, 28                        // coef[14], coef[15]
-    mula.da.ll.ldinc m1, a2, m1, a14        // tap 12, load s[14]
-    mula.da.lh.ldinc m0, a2, m0, a14        // tap 13, load s[15]
-    l32i a5, a15, 32                        // coef[16], coef[17]
-    mula.da.ll.ldinc m1, a2, m1, a3         // tap 14, load s[16]
-    mula.da.lh.ldinc m0, a2, m0, a3         // tap 15, load s[17]
-    l32i a3, a15, 36                        // coef[18], coef[19]
-    mula.da.ll.ldinc m1, a2, m1, a5         // tap 16, load s[18]
-    mula.da.lh.ldinc m0, a2, m0, a5         // tap 17, load s[19]
-    l32i a5, a15, 40                        // coef[20], coef[21]
-    mula.da.ll.ldinc m1, a2, m1, a3         // tap 18, load s[20]
-    mula.da.lh.ldinc m0, a2, m0, a3         // tap 19, load s[21]
-    l32i a3, a15, 44                        // coef[22], coef[23]
-    mula.da.ll.ldinc m1, a2, m1, a5         // tap 20, load s[22]
-    mula.da.lh.ldinc m0, a2, m0, a5         // tap 21, load s[23]
-    l32i a5, a15, 48                        // coef[24], coef[25]
-    mula.da.ll.ldinc m1, a2, m1, a3         // tap 22, load s[24]
-    mula.da.lh.ldinc m0, a2, m0, a3         // tap 23, load s[25]
-    l32i a3, a15, 52                        // coef[26], coef[27]
-    mula.da.ll.ldinc m1, a2, m1, a5         // tap 24, load s[26]
-    mula.da.lh.ldinc m0, a2, m0, a5         // tap 25, load s[27]
-    l32i a5, a15, 56                        // coef[28], coef[29]
-    mula.da.ll.ldinc m1, a2, m1, a3         // tap 26, load s[28]
-    mula.da.lh.ldinc m0, a2, m0, a3         // tap 27, load s[29]
-    l32i a3, a15, 60                        // coef[30], coef[31]
-    mula.da.ll.ldinc m1, a2, m1, a5         // tap 28, load s[30]
-    mula.da.lh.ldinc m0, a2, m0, a5         // tap 29, load s[31]
-    addi a2, a2, -4                         // skip the sample already in m1
-    mula.da.ll.lddec m2, a2, m1, a3         // tap 30, load s[29]
-    mula.da.lh.lddec m3, a2, m0, a3         // tap 31, load s[28]
-    rsr.acclo a4
-    rsr.acchi a14
-    // High halves, back down it
-    mul.ad.hh a5, m2                        // tap 29
-    src a4, a14, a4                         // low sum >> shift
-    l32i a14, a15, 24                       // coef[12], coef[13]
-    mula.da.hh.lddec m0, a2, m0, a3         // tap 31, load s[27]
-    mula.da.hl.lddec m1, a2, m1, a3         // tap 30, load s[26]
-    l32i a3, a15, 52                        // coef[26], coef[27]
-    mula.ad.lh a5, m3                       // tap 28
-    l32i a5, a15, 48                        // coef[24], coef[25]
-    mula.da.hh.lddec m0, a2, m0, a3         // tap 27, load s[25]
-    mula.da.hl.lddec m1, a2, m1, a3         // tap 26, load s[24]
-    l32i a3, a15, 44                        // coef[22], coef[23]
-    mula.da.hh.lddec m0, a2, m0, a5         // tap 25, load s[23]
-    mula.da.hl.lddec m1, a2, m1, a5         // tap 24, load s[22]
-    l32i a5, a15, 40                        // coef[20], coef[21]
-    mula.da.hh.lddec m0, a2, m0, a3         // tap 23, load s[21]
-    mula.da.hl.lddec m1, a2, m1, a3         // tap 22, load s[20]
-    l32i a3, a15, 36                        // coef[18], coef[19]
-    mula.da.hh.lddec m0, a2, m0, a5         // tap 21, load s[19]
-    mula.da.hl.lddec m1, a2, m1, a5         // tap 20, load s[18]
-    l32i a5, a15, 32                        // coef[16], coef[17]
-    mula.da.hh.lddec m0, a2, m0, a3         // tap 19, load s[17]
-    mula.da.hl.lddec m1, a2, m1, a3         // tap 18, load s[16]
-    l32i a3, a15, 28                        // coef[14], coef[15]
-    mula.da.hh.lddec m0, a2, m0, a5         // tap 17, load s[15]
-    mula.da.hl.lddec m1, a2, m1, a5         // tap 16, load s[14]
-    mula.da.hh.lddec m0, a2, m0, a3         // tap 15, load s[13]
-    mula.da.hl.lddec m1, a2, m1, a3         // tap 14, load s[12]
-    mula.da.hh.lddec m0, a2, m0, a14        // tap 13, load s[11]
-    mula.da.hl.lddec m1, a2, m1, a14        // tap 12, load s[10]
-    mula.da.hh.lddec m0, a2, m0, a13        // tap 11, load s[9]
-    mula.da.hl.lddec m1, a2, m1, a13        // tap 10, load s[8]
-    mula.da.hh.lddec m0, a2, m0, a12        // tap 9, load s[7]
-    mula.da.hl.lddec m1, a2, m1, a12        // tap 8, load s[6]
-    mula.da.hh.lddec m0, a2, m0, a11        // tap 7, load s[5]
-    mula.da.hl.lddec m1, a2, m1, a11        // tap 6, load s[4]
-    mula.da.hh.lddec m0, a2, m0, a10        // tap 5, load s[3]
-    mula.da.hl.lddec m1, a2, m1, a10        // tap 4, load s[2]
-    mula.da.hh.lddec m0, a2, m0, a9         // tap 3, load s[1]
-    mula.da.hl.lddec m1, a2, m1, a9         // tap 2, load s[0]
-    mula.da.hh.ldinc m2, a2, m0, a8         // tap 1, load the next sample's s[0]
-    mula.da.hl.ldinc m0, a2, m1, a8         // tap 0, load its s[1]
-    ldinc m1, a2                            // load its s[2]
-    rsr.acclo a5
-    l32i a3, a2, 116                        // residual
-    mull a5, a5, a6                         // high sum << (16 - shift)
-    add a3, a3, a4
-    l32i a4, a1, 0                          // bias
-    add a3, a3, a5
-    add a3, a3, a4                          // + bias
-    xor a3, a3, a7                          // split it
-    s32i a3, a2, 116
-    STORE_BARRIER
-.Lsplit_32_end:
-    retw
+    .irp taps, 4, 6, 8, 10, 12, 16, 20, 24, 28, 32
+    SPLIT_LOOP \taps
+    .endr
 
     .size restore_lpc_mac16_split_asm, . - restore_lpc_mac16_split_asm
 
@@ -1021,315 +404,9 @@ restore_lpc_mac16_side_asm:
 .Lside_table:
     .word .Lside_4, .Lside_6, .Lside_8, .Lside_10, .Lside_12
 
-// 4 taps
-    .align 4
-.Lside_4:
-    l32i a8, a4, 0                          // coef[0], coef[1]
-    l32i a9, a4, 4                          // coef[2], coef[3]
-    mov a15, a5                             // bias
-    ldinc m2, a2                            // s[0]
-    ldinc m0, a2                            // s[1]
-    ldinc m1, a2                            // s[2]
-    loop a3, .Lside_4_end
-    // Low halves, up the window
-    mul.ad.ll a8, m2                        // tap 0
-    mula.da.lh.ldinc m0, a2, m0, a8         // tap 1, load s[3]
-    addi a2, a2, -4                         // skip the sample already in m1
-    mula.da.ll.lddec m2, a2, m1, a9         // tap 2, load s[1]
-    mula.da.lh.lddec m3, a2, m0, a9         // tap 3, load s[0]
-    rsr.acclo a4
-    rsr.acchi a5
-    // High halves, back down it
-    mul.ad.hh a8, m2                        // tap 1
-    src a4, a5, a4                          // low sum >> shift
-    mula.da.hh.ldinc m2, a2, m0, a9         // tap 3, load the next sample's s[0]
-    mula.da.hl.ldinc m0, a2, m1, a9         // tap 2, load its s[1]
-    mula.ad.lh a8, m3                       // tap 0
-    ldinc m1, a2                            // load its s[2]
-    rsr.acclo a5
-    rsr.acchi a14
-    l32i a3, a2, 4                          // residual
-    src a14, a14, a5                        // high sum >> shift
-    mull a5, a5, a6                         // high sum << (16 - shift)
-    add a4, a4, a15                         // + bias
-    add a4, a4, a5                          // prediction, low 32 bits
-    srai a5, a3, 16
-    add a14, a14, a5
-    add a3, a3, a4                          // sample, low 32 bits
-    srai a5, a3, 16
-    sub a14, a14, a5                        // near 0, unless the sample wrapped
-    abs a14, a14
-    bgeui a14, 32768, .Lside_4_exit         // needs 33 bits
-    xor a3, a3, a7                          // split it
-    s32i a3, a2, 4
-    STORE_BARRIER
-.Lside_4_end:
-    l32i a2, a1, 4                          // count
-    retw
-.Lside_4_exit:
-    addi a2, a2, 4                          // the sample that does not fit
-    l32i a3, a1, 0                          // first residual
-    sub a2, a2, a3
-    srli a2, a2, 2
-    retw
-
-// 6 taps
-    .align 4
-.Lside_6:
-    l32i a8, a4, 0                          // coef[0], coef[1]
-    l32i a9, a4, 4                          // coef[2], coef[3]
-    l32i a10, a4, 8                         // coef[4], coef[5]
-    mov a15, a5                             // bias
-    ldinc m2, a2                            // s[0]
-    ldinc m0, a2                            // s[1]
-    ldinc m1, a2                            // s[2]
-    loop a3, .Lside_6_end
-    // Low halves, up the window
-    mul.ad.ll a8, m2                        // tap 0
-    mula.da.lh.ldinc m0, a2, m0, a8         // tap 1, load s[3]
-    mula.da.ll.ldinc m1, a2, m1, a9         // tap 2, load s[4]
-    mula.da.lh.ldinc m0, a2, m0, a9         // tap 3, load s[5]
-    addi a2, a2, -4                         // skip the sample already in m1
-    mula.da.ll.lddec m2, a2, m1, a10        // tap 4, load s[3]
-    mula.da.lh.lddec m3, a2, m0, a10        // tap 5, load s[2]
-    rsr.acclo a4
-    rsr.acchi a5
-    // High halves, back down it
-    mul.ad.hh a9, m2                        // tap 3
-    src a4, a5, a4                          // low sum >> shift
-    mula.da.hh.lddec m0, a2, m0, a10        // tap 5, load s[1]
-    mula.da.hl.lddec m1, a2, m1, a10        // tap 4, load s[0]
-    mula.ad.lh a9, m3                       // tap 2
-    mula.da.hh.ldinc m2, a2, m0, a8         // tap 1, load the next sample's s[0]
-    mula.da.hl.ldinc m0, a2, m1, a8         // tap 0, load its s[1]
-    ldinc m1, a2                            // load its s[2]
-    rsr.acclo a5
-    rsr.acchi a14
-    l32i a3, a2, 12                         // residual
-    src a14, a14, a5                        // high sum >> shift
-    mull a5, a5, a6                         // high sum << (16 - shift)
-    add a4, a4, a15                         // + bias
-    add a4, a4, a5                          // prediction, low 32 bits
-    srai a5, a3, 16
-    add a14, a14, a5
-    add a3, a3, a4                          // sample, low 32 bits
-    srai a5, a3, 16
-    sub a14, a14, a5                        // near 0, unless the sample wrapped
-    abs a14, a14
-    bgeui a14, 32768, .Lside_6_exit         // needs 33 bits
-    xor a3, a3, a7                          // split it
-    s32i a3, a2, 12
-    STORE_BARRIER
-.Lside_6_end:
-    l32i a2, a1, 4                          // count
-    retw
-.Lside_6_exit:
-    addi a2, a2, 12                         // the sample that does not fit
-    l32i a3, a1, 0                          // first residual
-    sub a2, a2, a3
-    srli a2, a2, 2
-    retw
-
-// 8 taps
-    .align 4
-.Lside_8:
-    l32i a8, a4, 0                          // coef[0], coef[1]
-    l32i a9, a4, 4                          // coef[2], coef[3]
-    l32i a10, a4, 8                         // coef[4], coef[5]
-    l32i a11, a4, 12                        // coef[6], coef[7]
-    mov a15, a5                             // bias
-    ldinc m2, a2                            // s[0]
-    ldinc m0, a2                            // s[1]
-    ldinc m1, a2                            // s[2]
-    loop a3, .Lside_8_end
-    // Low halves, up the window
-    mul.ad.ll a8, m2                        // tap 0
-    mula.da.lh.ldinc m0, a2, m0, a8         // tap 1, load s[3]
-    mula.da.ll.ldinc m1, a2, m1, a9         // tap 2, load s[4]
-    mula.da.lh.ldinc m0, a2, m0, a9         // tap 3, load s[5]
-    mula.da.ll.ldinc m1, a2, m1, a10        // tap 4, load s[6]
-    mula.da.lh.ldinc m0, a2, m0, a10        // tap 5, load s[7]
-    addi a2, a2, -4                         // skip the sample already in m1
-    mula.da.ll.lddec m2, a2, m1, a11        // tap 6, load s[5]
-    mula.da.lh.lddec m3, a2, m0, a11        // tap 7, load s[4]
-    rsr.acclo a4
-    rsr.acchi a5
-    // High halves, back down it
-    mul.ad.hh a10, m2                       // tap 5
-    src a4, a5, a4                          // low sum >> shift
-    mula.da.hh.lddec m0, a2, m0, a11        // tap 7, load s[3]
-    mula.da.hl.lddec m1, a2, m1, a11        // tap 6, load s[2]
-    mula.ad.lh a10, m3                      // tap 4
-    mula.da.hh.lddec m0, a2, m0, a9         // tap 3, load s[1]
-    mula.da.hl.lddec m1, a2, m1, a9         // tap 2, load s[0]
-    mula.da.hh.ldinc m2, a2, m0, a8         // tap 1, load the next sample's s[0]
-    mula.da.hl.ldinc m0, a2, m1, a8         // tap 0, load its s[1]
-    ldinc m1, a2                            // load its s[2]
-    rsr.acclo a5
-    rsr.acchi a14
-    l32i a3, a2, 20                         // residual
-    src a14, a14, a5                        // high sum >> shift
-    mull a5, a5, a6                         // high sum << (16 - shift)
-    add a4, a4, a15                         // + bias
-    add a4, a4, a5                          // prediction, low 32 bits
-    srai a5, a3, 16
-    add a14, a14, a5
-    add a3, a3, a4                          // sample, low 32 bits
-    srai a5, a3, 16
-    sub a14, a14, a5                        // near 0, unless the sample wrapped
-    abs a14, a14
-    bgeui a14, 32768, .Lside_8_exit         // needs 33 bits
-    xor a3, a3, a7                          // split it
-    s32i a3, a2, 20
-    STORE_BARRIER
-.Lside_8_end:
-    l32i a2, a1, 4                          // count
-    retw
-.Lside_8_exit:
-    addi a2, a2, 20                         // the sample that does not fit
-    l32i a3, a1, 0                          // first residual
-    sub a2, a2, a3
-    srli a2, a2, 2
-    retw
-
-// 10 taps
-    .align 4
-.Lside_10:
-    l32i a8, a4, 0                          // coef[0], coef[1]
-    l32i a9, a4, 4                          // coef[2], coef[3]
-    l32i a10, a4, 8                         // coef[4], coef[5]
-    l32i a11, a4, 12                        // coef[6], coef[7]
-    l32i a12, a4, 16                        // coef[8], coef[9]
-    mov a15, a5                             // bias
-    ldinc m2, a2                            // s[0]
-    ldinc m0, a2                            // s[1]
-    ldinc m1, a2                            // s[2]
-    loop a3, .Lside_10_end
-    // Low halves, up the window
-    mul.ad.ll a8, m2                        // tap 0
-    mula.da.lh.ldinc m0, a2, m0, a8         // tap 1, load s[3]
-    mula.da.ll.ldinc m1, a2, m1, a9         // tap 2, load s[4]
-    mula.da.lh.ldinc m0, a2, m0, a9         // tap 3, load s[5]
-    mula.da.ll.ldinc m1, a2, m1, a10        // tap 4, load s[6]
-    mula.da.lh.ldinc m0, a2, m0, a10        // tap 5, load s[7]
-    mula.da.ll.ldinc m1, a2, m1, a11        // tap 6, load s[8]
-    mula.da.lh.ldinc m0, a2, m0, a11        // tap 7, load s[9]
-    addi a2, a2, -4                         // skip the sample already in m1
-    mula.da.ll.lddec m2, a2, m1, a12        // tap 8, load s[7]
-    mula.da.lh.lddec m3, a2, m0, a12        // tap 9, load s[6]
-    rsr.acclo a4
-    rsr.acchi a5
-    // High halves, back down it
-    mul.ad.hh a11, m2                       // tap 7
-    src a4, a5, a4                          // low sum >> shift
-    mula.da.hh.lddec m0, a2, m0, a12        // tap 9, load s[5]
-    mula.da.hl.lddec m1, a2, m1, a12        // tap 8, load s[4]
-    mula.ad.lh a11, m3                      // tap 6
-    mula.da.hh.lddec m0, a2, m0, a10        // tap 5, load s[3]
-    mula.da.hl.lddec m1, a2, m1, a10        // tap 4, load s[2]
-    mula.da.hh.lddec m0, a2, m0, a9         // tap 3, load s[1]
-    mula.da.hl.lddec m1, a2, m1, a9         // tap 2, load s[0]
-    mula.da.hh.ldinc m2, a2, m0, a8         // tap 1, load the next sample's s[0]
-    mula.da.hl.ldinc m0, a2, m1, a8         // tap 0, load its s[1]
-    ldinc m1, a2                            // load its s[2]
-    rsr.acclo a5
-    rsr.acchi a14
-    l32i a3, a2, 28                         // residual
-    src a14, a14, a5                        // high sum >> shift
-    mull a5, a5, a6                         // high sum << (16 - shift)
-    add a4, a4, a15                         // + bias
-    add a4, a4, a5                          // prediction, low 32 bits
-    srai a5, a3, 16
-    add a14, a14, a5
-    add a3, a3, a4                          // sample, low 32 bits
-    srai a5, a3, 16
-    sub a14, a14, a5                        // near 0, unless the sample wrapped
-    abs a14, a14
-    bgeui a14, 32768, .Lside_10_exit        // needs 33 bits
-    xor a3, a3, a7                          // split it
-    s32i a3, a2, 28
-    STORE_BARRIER
-.Lside_10_end:
-    l32i a2, a1, 4                          // count
-    retw
-.Lside_10_exit:
-    addi a2, a2, 28                         // the sample that does not fit
-    l32i a3, a1, 0                          // first residual
-    sub a2, a2, a3
-    srli a2, a2, 2
-    retw
-
-// 12 taps
-    .align 4
-.Lside_12:
-    l32i a8, a4, 0                          // coef[0], coef[1]
-    l32i a9, a4, 4                          // coef[2], coef[3]
-    l32i a10, a4, 8                         // coef[4], coef[5]
-    l32i a11, a4, 12                        // coef[6], coef[7]
-    l32i a12, a4, 16                        // coef[8], coef[9]
-    l32i a13, a4, 20                        // coef[10], coef[11]
-    mov a15, a5                             // bias
-    ldinc m2, a2                            // s[0]
-    ldinc m0, a2                            // s[1]
-    ldinc m1, a2                            // s[2]
-    loop a3, .Lside_12_end
-    // Low halves, up the window
-    mul.ad.ll a8, m2                        // tap 0
-    mula.da.lh.ldinc m0, a2, m0, a8         // tap 1, load s[3]
-    mula.da.ll.ldinc m1, a2, m1, a9         // tap 2, load s[4]
-    mula.da.lh.ldinc m0, a2, m0, a9         // tap 3, load s[5]
-    mula.da.ll.ldinc m1, a2, m1, a10        // tap 4, load s[6]
-    mula.da.lh.ldinc m0, a2, m0, a10        // tap 5, load s[7]
-    mula.da.ll.ldinc m1, a2, m1, a11        // tap 6, load s[8]
-    mula.da.lh.ldinc m0, a2, m0, a11        // tap 7, load s[9]
-    mula.da.ll.ldinc m1, a2, m1, a12        // tap 8, load s[10]
-    mula.da.lh.ldinc m0, a2, m0, a12        // tap 9, load s[11]
-    addi a2, a2, -4                         // skip the sample already in m1
-    mula.da.ll.lddec m2, a2, m1, a13        // tap 10, load s[9]
-    mula.da.lh.lddec m3, a2, m0, a13        // tap 11, load s[8]
-    rsr.acclo a4
-    rsr.acchi a5
-    // High halves, back down it
-    mul.ad.hh a12, m2                       // tap 9
-    src a4, a5, a4                          // low sum >> shift
-    mula.da.hh.lddec m0, a2, m0, a13        // tap 11, load s[7]
-    mula.da.hl.lddec m1, a2, m1, a13        // tap 10, load s[6]
-    mula.ad.lh a12, m3                      // tap 8
-    mula.da.hh.lddec m0, a2, m0, a11        // tap 7, load s[5]
-    mula.da.hl.lddec m1, a2, m1, a11        // tap 6, load s[4]
-    mula.da.hh.lddec m0, a2, m0, a10        // tap 5, load s[3]
-    mula.da.hl.lddec m1, a2, m1, a10        // tap 4, load s[2]
-    mula.da.hh.lddec m0, a2, m0, a9         // tap 3, load s[1]
-    mula.da.hl.lddec m1, a2, m1, a9         // tap 2, load s[0]
-    mula.da.hh.ldinc m2, a2, m0, a8         // tap 1, load the next sample's s[0]
-    mula.da.hl.ldinc m0, a2, m1, a8         // tap 0, load its s[1]
-    ldinc m1, a2                            // load its s[2]
-    rsr.acclo a5
-    rsr.acchi a14
-    l32i a3, a2, 36                         // residual
-    src a14, a14, a5                        // high sum >> shift
-    mull a5, a5, a6                         // high sum << (16 - shift)
-    add a4, a4, a15                         // + bias
-    add a4, a4, a5                          // prediction, low 32 bits
-    srai a5, a3, 16
-    add a14, a14, a5
-    add a3, a3, a4                          // sample, low 32 bits
-    srai a5, a3, 16
-    sub a14, a14, a5                        // near 0, unless the sample wrapped
-    abs a14, a14
-    bgeui a14, 32768, .Lside_12_exit        // needs 33 bits
-    xor a3, a3, a7                          // split it
-    s32i a3, a2, 36
-    STORE_BARRIER
-.Lside_12_end:
-    l32i a2, a1, 4                          // count
-    retw
-.Lside_12_exit:
-    addi a2, a2, 36                         // the sample that does not fit
-    l32i a3, a1, 0                          // first residual
-    sub a2, a2, a3
-    srli a2, a2, 2
-    retw
+    .irp taps, 4, 6, 8, 10, 12
+    SIDE_LOOP \taps
+    .endr
 
     .size restore_lpc_mac16_side_asm, . - restore_lpc_mac16_side_asm
 
