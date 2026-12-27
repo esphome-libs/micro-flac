@@ -81,6 +81,18 @@ PORT=/dev/ttyUSB0 ./ab_run.sh - esp32
 
 An image takes about 170 MB in `build/board/`. For the ESP32, compare several code placements (`esp32_pad1..3`).
 
+The benchmark does not check its output. The `verify` images do: they compare every frame of the clips in `build/clips_verify/`
+(yours to choose, 2 MB in all; needs `flac` and `metaflac`) with the reference decoder's, while cache lines are evicted
+from under the decoder.
+
+```sh
+VARIANTS="release new" ./ab_build.sh esp32_verify
+PORT=/dev/ttyUSB0 VARIANTS="release new" ./ab_run.sh - esp32_verify
+```
+
+On an ESP32 before revision 3.0, "control, stress" must report lost stores, and v0.5.2 must fail on a clip with LPC order 2
+(`flac -l 2` on two sine waves with a little noise). If they don't, a pass proves nothing.
+
 ## Not modelled
 
 Interrupts, the second core, DMA and other tasks using the cache. In `run_tests.py` no second task overwrites the MAC16

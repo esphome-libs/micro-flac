@@ -88,7 +88,7 @@ static void restore_in_slices(SampleT* samples, size_t count, uint32_t bits, con
     }
     const micro_flac::LpcFilter filter{
         padded, order, shift,
-        sum,    bits,  micro_flac::lpc_has_small_sums(padded, history, shift, bits)};
+        sum,    bits,  micro_flac::lpc_has_small_sums<SampleT>(padded, history, shift, bits)};
     for (size_t done = order; done < count;) {
         const size_t left = count - done;
         const size_t length = (next_random() % 4 == 0) ? left : 1 + (next_random() % left);
@@ -341,12 +341,15 @@ static bool run_direct_case(uint32_t taps, uint32_t bits) {
 }
 
 // Coefficients that add up to four times what the side loop accepts, on samples whose low halves
-// hide the overflow from its check: restore_lpc() must not run it
+// hide the overflow from its check: restore_lpc() must not run it. Wasted bits must not change
+// which predictors it takes: 24-bit audio in 32-bit stereo leaves its side channel 25 bits.
 static bool run_side_gain_case() {
     const int16_t coefs[4] = {16383, 16383, 16383, 16383};
     int64_t buffer[5] = {65535, -1, -1, -1, INT32_MAX};
     restore_in_slices(buffer, 5, 33, coefs, 4, 0);
-    return buffer[4] == 3221094403;  // 65532 * 16383 + INT32_MAX
+    return buffer[4] == 3221094403 &&  // 65532 * 16383 + INT32_MAX
+           !micro_flac::lpc_has_small_sums<int64_t>(coefs, 4, 0, 5) &&
+           micro_flac::lpc_has_small_sums<int64_t>(coefs, 4, 3, 25);
 }
 
 static void run_direct_tests(uint32_t& pass_count, uint32_t& fail_count) {

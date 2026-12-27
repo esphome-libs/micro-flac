@@ -5,7 +5,8 @@
 #   ab_build.sh CONFIG     s3 | s3_internal | s3_24bit | s3_16mb | esp32 | esp32_internal | esp32_pad1..3 |
 #                          p4 | p4_24bit | lpc_s3 | lpc_esp32 |
 #                          s3_cases | p4_cases | esp32_cases | esp32_cases_pad1..3 |
-#                          esp32_blocks | esp32_blocks_pad1..3
+#                          esp32_blocks | esp32_blocks_pad1..3 |
+#                          esp32_verify | s3_verify | p4_verify | s3_encode | p4_encode
 #
 # s3_16mb is the benchmark as published, with both whole clips; the other S3 images fit 8 MB of flash.
 # EXTRA="CONFIG_A=y CONFIG_B=n" adds settings; NAME names the image then, in place of CONFIG.
@@ -13,6 +14,7 @@
 # Images go to ../build/board/CONFIG/{base,new,release}.
 # The "cases" decode whole frames of every clip in ../build/clips (mono, 5.1, 32-bit, short blocks),
 # the "blocks" those in ../build/clips_blocks (one clip at several block sizes).
+# The "verify" images time nothing: they check the output of ../build/clips_verify (verify_main.cpp).
 set -Eeuo pipefail
 trap 'echo "ab_build.sh $*: failed at line $LINENO" >&2' ERR
 config=${1:?usage: ab_build.sh CONFIG}
@@ -30,11 +32,13 @@ variants="base new"
 pad=0
 case $config in
     s3) ;;
-    s3_internal | s3_cases) ;;
+    s3_internal | s3_cases | s3_verify) ;;
     s3_24bit | s3_16mb) options=(-DBENCHMARK_INCLUDE_24BIT=ON) ;;
-    esp32 | esp32_internal | esp32_cases | esp32_blocks) target=esp32 ;;
+    esp32 | esp32_internal | esp32_cases | esp32_blocks | esp32_verify) target=esp32 ;;
     esp32_pad[1-3] | esp32_cases_pad[1-3] | esp32_blocks_pad[1-3]) target=esp32; pad=$((${config##*pad} * 4096)) ;;
-    p4 | p4_24bit | p4_cases) target=esp32p4; defaults="$defaults;sdkconfig.defaults.esp32p4_rev1" ;;
+    p4 | p4_24bit | p4_cases | p4_verify) target=esp32p4; defaults="$defaults;sdkconfig.defaults.esp32p4_rev1" ;;
+    s3_encode) app=encode_benchmark ;;
+    p4_encode) app=encode_benchmark; target=esp32p4; defaults="$defaults;sdkconfig.defaults.esp32p4_rev1" ;;
     lpc_s3) app=test_lpc_asm; variants=new ;;
     lpc_esp32) app=test_lpc_asm; target=esp32; variants=new ;;
     *) echo "unknown configuration $config" >&2; exit 2 ;;
@@ -76,6 +80,9 @@ for variant in ${VARIANTS:-$variants}; do
         printf 'CONFIG_ESPTOOLPY_FLASHSIZE_16MB=n\nCONFIG_ESPTOOLPY_FLASHSIZE_8MB=y\nCONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions_8mb.csv"\n' > sdkconfig.8mb
         printf 'nvs, data, nvs, 0x9000, 0x6000,\nphy_init, data, phy, 0xf000, 0x1000,\nfactory, app, factory, 0x10000, 0x7E0000,\n' > partitions_8mb.csv
         these="$these;sdkconfig.defaults.esp32s3;sdkconfig.8mb"
+    fi
+    if [[ $config == *_verify ]]; then
+        python3 "$here/use_verify.py" main "$here/../build/clips_verify"
     fi
     if [[ $config == *_cases* || $config == *_blocks* ]]; then
         clips=clips

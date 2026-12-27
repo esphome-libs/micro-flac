@@ -1586,7 +1586,7 @@ FLAC_HOT FLACDecoderResult FLACDecoder::decode_subframe_impl(uint32_t channel,
                 for (uint32_t j = 0; j < history; j++) {
                     this->lpc_.coef_sum += this->lpc_.coefs[j];
                 }
-                this->lpc_.small_sums = lpc_has_small_sums(
+                this->lpc_.small_sums = lpc_has_small_sums<SampleT>(
                     this->lpc_.coefs, history, this->lpc_.shift, this->subframe_.bits_per_sample);
 
                 this->subframe_.stage = SubframeDecodeStage::RESIDUAL_HEADER;

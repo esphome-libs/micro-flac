@@ -549,8 +549,7 @@ void fill_channel(int32_t* dst, const uint8_t* src, uint32_t n, uint32_t ch, uin
 
 // Read both channels of `n` stereo frames in one pass, handing each frame's
 // samples to store(i, left, right). On little-endian targets, aligned 24-bit
-// input is read a word at a time, the reverse of
-// write_samples_24bit_2ch_aligned(): two frames are exactly three words,
+// input is read a word at a time: two frames are exactly three words,
 //
 //   L0[0] L0[1] L0[2] R0[0]   R0[1] R0[2] L1[0] L1[1]   L1[2] R1[0] R1[1] R1[2]
 //   \------ word0 ------/     \------ word1 ------/     \------ word2 ------/

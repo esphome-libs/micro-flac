@@ -84,12 +84,12 @@ The benchmark runs each chunk size first with CRC disabled, then with CRC enable
                                 CRC Disabled           CRC Enabled
   Test Case              Time (ms) Real-time   Time (ms) Real-time
   --------------------  ---------- ---------  ---------- ---------
-  Full frame                606.65     49.5x      623.61     48.1x
-  1000 byte chunks          614.78     48.8x      640.13     46.9x
-  500 byte chunks           623.83     48.1x      658.94     45.5x
-  100 byte chunks           697.60     43.0x      777.33     38.6x
-  4 byte chunks            2160.92     13.9x     2339.86     12.8x
-  1 byte chunks            6111.61      4.9x     6462.17      4.6x
+  Full frame                606.63     49.5x      623.62     48.1x
+  1000 byte chunks          614.76     48.8x      640.14     46.9x
+  500 byte chunks           623.85     48.1x      658.90     45.5x
+  100 byte chunks           697.62     43.0x      777.33     38.6x
+  4 byte chunks            2160.93     13.9x     2339.86     12.8x
+  1 byte chunks            6111.60      4.9x     6462.18      4.6x
 ```
 
 ### ESP32-S3 @ 240 MHz (24-bit/48 kHz stereo, 30 seconds, packed 24-bit output)
@@ -102,12 +102,12 @@ The benchmark runs each chunk size first with CRC disabled, then with CRC enable
                                 CRC Disabled           CRC Enabled
   Test Case              Time (ms) Real-time   Time (ms) Real-time
   --------------------  ---------- ---------  ---------- ---------
-  Full frame                909.71     33.0x      951.33     31.5x
-  1000 byte chunks          926.63     32.4x      986.36     30.4x
-  500 byte chunks           945.39     31.7x     1024.85     29.3x
-  100 byte chunks          1083.73     27.7x     1262.93     23.8x
-  4 byte chunks            4028.18      7.4x     4425.30      6.8x
-  1 byte chunks           12643.12      2.4x    13416.28      2.2x
+  Full frame                909.68     33.0x      951.30     31.5x
+  1000 byte chunks          926.65     32.4x      986.38     30.4x
+  500 byte chunks           945.37     31.7x     1024.87     29.3x
+  100 byte chunks          1083.73     27.7x     1262.95     23.8x
+  4 byte chunks            4028.12      7.4x     4425.31      6.8x
+  1 byte chunks           12643.10      2.4x    13416.32      2.2x
 ```
 
 ### ESP32-S3 @ 240 MHz (24-bit/48 kHz stereo, 30 seconds, 32-bit output)
@@ -120,12 +120,12 @@ The benchmark runs each chunk size first with CRC disabled, then with CRC enable
                                 CRC Disabled           CRC Enabled
   Test Case              Time (ms) Real-time   Time (ms) Real-time
   --------------------  ---------- ---------  ---------- ---------
-  Full frame                960.89     31.2x     1000.52     30.0x
-  1000 byte chunks          977.94     30.7x     1035.82     29.0x
-  500 byte chunks           995.17     30.1x     1074.11     27.9x
-  100 byte chunks          1133.48     26.5x     1311.28     22.9x
-  4 byte chunks            4051.48      7.4x     4447.24      6.7x
-  1 byte chunks           12583.41      2.4x    13356.14      2.2x
+  Full frame                960.88     31.2x     1000.51     30.0x
+  1000 byte chunks          977.96     30.7x     1035.81     29.0x
+  500 byte chunks           995.15     30.1x     1074.12     27.9x
+  100 byte chunks          1133.46     26.5x     1311.29     22.9x
+  4 byte chunks            4051.49      7.4x     4447.25      6.7x
+  1 byte chunks           12583.37      2.4x    13356.13      2.2x
 ```
 
 Streaming in chunks of 500 bytes or larger adds 1-8% over full-frame decoding (100-byte chunks: 15-33%). On full frames, CRC checking adds roughly 3% for 16-bit and 5% for 24-bit audio. It adds more in small chunks (11% and 17% at 100 bytes), which are too short for the word-at-a-time CRC.
@@ -145,13 +145,13 @@ RTF = decode_time / audio_duration
 | Device | Clock | Bit depth | Frame buffer | Expected RTF | Real-time |
 |--------|-------|-----------|----------------|--------------|-----------|
 | ESP32 | 240 MHz | 16-bit | PSRAM | 0.039-0.054 | 18-26x |
-| ESP32 | 240 MHz | 16-bit | Internal | 0.031-0.040 | 25-32x |
+| ESP32 | 240 MHz | 16-bit | Internal | 0.031-0.041 | 24-32x |
 | ESP32-S3 | 240 MHz | 16-bit | PSRAM | 0.020-0.026 | 38-50x |
 | ESP32-S3 | 240 MHz | 24-bit | PSRAM | 0.030-0.044 | 23-33x |
-| ESP32-P4 (rev < 3.0) | 360 MHz | 16-bit | PSRAM | 0.023-0.026 | 38-44x |
-| ESP32-P4 (rev < 3.0) | 360 MHz | 24-bit | PSRAM | 0.042-0.049 | 20-24x |
+| ESP32-P4 (rev < 3.0) | 360 MHz | 16-bit | PSRAM | 0.023-0.026 | 38-43x |
+| ESP32-P4 (rev < 3.0) | 360 MHz | 24-bit | PSRAM | 0.042-0.049 | 21-24x |
 
-On the original ESP32, PSRAM access is much slower than internal SRAM, so placing the decoder's frame buffer in internal memory (`CONFIG_MICRO_FLAC_PREFER_INTERNAL=y`) is 1.2-1.4x faster. The ESP32 rows run flash and PSRAM at 80 MHz; see [ESP32 flash and PSRAM clocks](#esp32-flash-and-psram-clocks). On the ESP32-S3, the same switch saves only about 1% (16-bit), and on the ESP32-P4 no more. The S3/P4 numbers above are measured with the default PSRAM placement.
+On the original ESP32, PSRAM access is much slower than internal SRAM, so placing the decoder's frame buffer in internal memory (`CONFIG_MICRO_FLAC_PREFER_INTERNAL=y`) is 1.2-1.4x faster. The ESP32 rows run flash and PSRAM at 80 MHz; see [ESP32 flash and PSRAM clocks](#esp32-flash-and-psram-clocks). On the ESP32-S3, the same switch saves only about 1% (16-bit) to 4% (24-bit), and on the ESP32-P4 less than 1%. The S3/P4 numbers above are measured with the default PSRAM placement.
 
 Performance varies based on:
 
@@ -179,8 +179,8 @@ Measured on an ESP32 (rev v1.0), 16-bit clip, full frame, decode speed as a mult
 
 | Frame buffer   | DIO 40 MHz    | DIO 80 MHz (default here) | QIO 80 MHz    |
 | -------------- | ------------- | ------------------------- | ------------- |
-| Internal       | 26.5x / 25.1x | 31.8x / 30.5x             | 35.0x / 33.6x |
-| PSRAM          | 19.7x / 15.7x | 25.9x / 21.9x             | 28.7x / 24.8x |
+| Internal       | 26.5x / 25.1x | 31.8x / 30.3x             | 34.9x / 33.5x |
+| PSRAM          | 19.7x / 15.7x | 25.8x / 21.9x             | 28.7x / 24.8x |
 
 Flash speed matters here mostly because the benchmark reads its FLAC input from flash: a slice copied to internal RAM first decodes at the same speed under all three settings. With the frame buffer in PSRAM, the 80 MHz PSRAM clock helps either way.
 

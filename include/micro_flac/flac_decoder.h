@@ -55,15 +55,15 @@ namespace micro_flac {
 // platforms to reduce refill frequency. MICRO_FLAC_FORCE_32BIT_BUFFER is only
 // for the library's host tests: it moves FLACDecoder's members, so the library
 // and all code that includes this header must be built alike.
-// Samples of one channel the decoder works on at a time
-#ifndef MICRO_FLAC_DECODE_SLICE_SAMPLES
-#define MICRO_FLAC_DECODE_SLICE_SAMPLES 512
-#endif
-
 #if UINTPTR_MAX == 0xFFFFFFFF || defined(MICRO_FLAC_FORCE_32BIT_BUFFER)
 using bit_buffer_t = uint32_t;
 #else
 using bit_buffer_t = uint64_t;
+#endif
+
+// Samples of one channel the decoder works on at a time
+#ifndef MICRO_FLAC_DECODE_SLICE_SAMPLES
+#define MICRO_FLAC_DECODE_SLICE_SAMPLES 512
 #endif
 
 // ============================================================================
@@ -686,7 +686,7 @@ private:
     // LPC coefficient *values* fit in int16_t: FLAC spec bounds coefficient precision to
     // <= 15 bits (RFC 9639 §9.2.6), so values are in [-16384, 16383]. Storing them as
     // int16_t halves this array from 128 bytes to 64 bytes per decoder instance. The MAC16
-    // loops take them two to a register, from an aligned copy; the C++ loops rely on
+    // loops take them two to a register, so they are aligned; the C++ loops rely on
     // implicit int16_t -> int32_t promotion in the multiply step.
     struct LpcState {
         // LPC coefficients (precision <= 15 bits => fits int16_t), after the leading zeros

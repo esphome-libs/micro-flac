@@ -301,9 +301,10 @@ static size_t restore_lpc_mac16_side(int64_t* samples, size_t count, uint32_t ta
 }
 #endif  // FLAC_LPC_XTENSA_ENABLED
 
+template <typename SampleT>
 bool lpc_has_small_sums(const int16_t* coefs, uint32_t order, int32_t shift,
                         uint32_t bits_per_sample) {
-    if (bits_per_sample <= 32) {
+    if (std::is_same<SampleT, int32_t>::value) {
         return can_use_lpc_32bit(bits_per_sample, coefs, order, shift);
     }
 #if (FLAC_LPC_XTENSA_ENABLED == 1)
@@ -312,6 +313,9 @@ bool lpc_has_small_sums(const int16_t* coefs, uint32_t order, int32_t shift,
     return false;
 #endif
 }
+
+template bool lpc_has_small_sums<int32_t>(const int16_t*, uint32_t, int32_t, uint32_t);
+template bool lpc_has_small_sums<int64_t>(const int16_t*, uint32_t, int32_t, uint32_t);
 
 // One running sum per order (see "Fixed-Predictor Restoration" in src/README.md)
 template <uint32_t ORDER, typename SampleT>

@@ -273,15 +273,16 @@ std::vector<Samples> random_signal(uint32_t channels, uint32_t depth, uint32_t c
     const uint32_t period = 4 + pick(200);
     std::vector<Samples> signal(channels, Samples(count));
     for (uint32_t ch = 0; ch < channels; ch++) {
+        const int64_t level = pick(2) != 0 ? random_bits(depth) : 0;
         for (uint32_t i = 0; i < count; i++) {
-            int64_t sample = 0;
+            int64_t sample = level;
             if (kind == 0) {
                 sample = random_bits(depth);
             } else if (kind == 1) {
                 sample = pick(2) != 0 ? top : -top - 1;
             } else if (kind == 2) {  // Mostly quiet, with samples out of the narrow loops' reach
                 sample = pick(100) != 0 ? random_bits(depth) / 8 : (pick(2) != 0 ? top : -top - 1);
-            } else if (kind != 3) {  // A triangle wave with a little noise; kind 3 is silence
+            } else if (kind != 3) {  // A triangle wave with a little noise; kind 3 is constant
                 const int64_t phase = (i + ch * 7) % (2 * period);
                 sample = (phase < period ? phase : 2 * period - phase) * (top / period) * 2 - top;
                 sample += random_bits(3);

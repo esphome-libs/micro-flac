@@ -99,7 +99,7 @@ uint32_t lpc_precision(uint32_t bits_per_sample, uint32_t block_size) {
 
 // Convert unpacked left/right to mid/side in place: mid = (L + R) >> 1 and
 // side = L - R. The arithmetic shift matches the decoder's reconstruction
-// (apply_channel_decorrelation()).
+// (decorrelate_packed()).
 void left_right_to_mid_side(int32_t* left_to_mid, int32_t* right_to_side, uint32_t n) {
     for (uint32_t i = 0; i < n; i++) {
         const int32_t l = left_to_mid[i];

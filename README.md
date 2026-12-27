@@ -310,12 +310,12 @@ Decoding performance for 48kHz stereo audio (full frame, CRC enabled):
 
 | Chip | Clock | 16-bit | 24-bit |
 | ---- | ----- | ------ | ------ |
-| ESP32 (internal SRAM) | 240 MHz | ~31x realtime | n/a |
+| ESP32 (internal SRAM) | 240 MHz | ~30x realtime | n/a |
 | ESP32 (PSRAM) | 240 MHz | ~22x realtime | n/a |
-| ESP32-S3 | 240 MHz | ~48x realtime | ~31x realtime |
-| ESP32-P4 (rev < 3.0) | 360 MHz | ~43x realtime | ~24x realtime |
+| ESP32-S3 | 240 MHz | ~48x realtime | ~32x realtime |
+| ESP32-P4 (rev < 3.0) | 360 MHz | ~43x realtime | ~23x realtime |
 
-ESP32-S3 and ESP32-P4 numbers are measured with the decoder's frame buffer in PSRAM (the default); PSRAM is fast enough on these chips that switching to internal SRAM only saves about 1%. On the original ESP32, PSRAM is much slower than internal SRAM, so placing the frame buffer in internal memory (`CONFIG_MICRO_FLAC_PREFER_INTERNAL=y`) is about 1.4x faster and is recommended for performance-sensitive use. The ESP32 numbers run flash at 80 MHz in DIO mode, which also lets PSRAM run at 80 MHz; at the dev board's default 40 MHz they are ~25x (internal) and ~16x (PSRAM). Not every board's PSRAM runs at 80 MHz; see the benchmark README's notes on ESP32 flash and PSRAM clocks. Performance also varies with block size, prediction order, and sample depth (24-bit takes a slower LPC loop). See [examples/decode_benchmark/README.md](examples/decode_benchmark/README.md) for detailed benchmarks, streaming overhead analysis, and instructions for running your own.
+ESP32-S3 and ESP32-P4 numbers are measured with the decoder's frame buffer in PSRAM (the default); PSRAM is fast enough on these chips that switching to internal SRAM only saves about 1-4% on the S3 and less than 1% on the P4. On the original ESP32, PSRAM is much slower than internal SRAM, so placing the frame buffer in internal memory (`CONFIG_MICRO_FLAC_PREFER_INTERNAL=y`) is about 1.4x faster and is recommended for performance-sensitive use. The ESP32 numbers run flash at 80 MHz in DIO mode, which also lets PSRAM run at 80 MHz; at the dev board's default 40 MHz they are ~25x (internal) and ~16x (PSRAM). Not every board's PSRAM runs at 80 MHz; see the benchmark README's notes on ESP32 flash and PSRAM clocks. Performance also varies with block size, prediction order, and sample depth (24-bit takes a slower LPC loop). See [examples/decode_benchmark/README.md](examples/decode_benchmark/README.md) for detailed benchmarks, streaming overhead analysis, and instructions for running your own.
 
 ### Encoding Performance
 
@@ -334,7 +334,7 @@ Encoding the 30-second 48 kHz stereo clip on an ESP32-S3 at 240 MHz (`examples/e
 
 At 32 bits (the clip's first 20 seconds widened with 16 bits of noise; fixed predictors only), the defaults encode at 5.1x realtime and with `max_rice_partition_order` 6 at 4.7x: 25-32 bit streams are analyzed in 64-bit arithmetic.
 
-On a typical music corpus LPC gains more (7-9%) than on this clip. A host encodes several times faster. LPC on 24-bit audio needs more than 32-bit arithmetic, hence its lower speed.
+On a typical music corpus LPC gains more (7-9%) than on this clip. A desktop CPU encodes some 40-200 times faster. LPC on 24-bit audio needs more than 32-bit arithmetic, hence its lower speed.
 
 ### Memory Usage
 

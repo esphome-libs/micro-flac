@@ -58,8 +58,10 @@ published; the v0.5.3 draft has the same decoder code.
 | 24-bit, 192-sample blocks | +3.2% | -25% | +3.2% | -7% | 0% | -20% |
 
 - With CRC on, every case measured on the ESP32 and the S3 is faster than the release, at every input chunk size and code placement.
-- ESP32, blocks of 384 to 1152 samples: 10% to 20% faster than the release, but 2% to 13% slower than `main` (2 placements, +18% at
-  worst). 2304 samples: 33% and 21% faster.
+- ESP32, blocks of 384 to 1152 samples: 10% to 20% faster than the release. Against `main` they are about even: +2% to +13% in the mean of 2
+  placements, -4% to -12% in a third. 2304 samples: 33% and 21% faster.
+- 24-bit audio padded to 32 bits, with joint stereo (its side channel is a 33-bit one with wasted bits): 31% faster than `main` on the ESP32;
+  15% on the S3, simulated.
 - 16-bit stereo in internal RAM against the release: S3 -34%, ESP32 -22%.
 - P4 against the release with CRC off: 16- and 24-bit stereo, mono and 24-bit short blocks +1% to +3%, `int32_t*` output +4%. With
   CRC on and 100-byte input chunks: +0.8% (16-bit), +1.6% (24-bit), +3.6% (`int32_t*`).
@@ -168,7 +170,21 @@ Ten planted bugs are all caught by the repo's own tests. Six of the nine first t
 One idea is left out because it would speed up `main` as well: unrolling the loop that joins split samples after the MAC16
 split loop takes another 2.3% off 24-bit decoding on the S3 (simulated; nothing on the ESP32).
 
-## Still unproven
+## PSRAM on the ESP32 before revision 3.0
 
-- The PSRAM store erratum of ESP32s before revision 3, for the new C++ loops. The benchmark does not check its output, and
-  the boards had no second core busy in PSRAM.
+These chips lose a store to PSRAM when an interrupt evicts its cache line at the wrong moment, and the compiler's default
+workaround (`memw`) does not cover every case. `board/verify_main.cpp` provokes that on the rev 1.0 board: a timer interrupt evicts the
+PSRAM lines that the interrupted code's registers point to, alone or in pairs a few instructions apart, while the
+other core writes to PSRAM.
+
+| Under that stress | Result |
+| --- | --- |
+| A plain loop that stores and loads back at once | 1,603 stores lost in 26,726 interrupts |
+| v0.5.2, `restore_lpc()` at order 2 | Lost stores in 191 of 29,389 runs |
+| v0.5.2, a clip with LPC order 2 | 34 of 72 frames wrong |
+| The new packing, stereo and restore loops, one at a time | None lost, with 410,000 interrupts in them |
+| The new decoder, 13 clips, each frame against the reference decoder | Every frame right |
+
+The new decoder ran with its working slice in internal RAM and, with `PSRAM_ONLY`, in PSRAM (single interrupts only).
+v0.5.2 loses stores because its LPC assembly had no fences. The S3 and the P4 don't have this fault; the same check, with random lines
+evicted, passes there too.

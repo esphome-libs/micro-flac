@@ -63,7 +63,11 @@ inline uint32_t lpc_history(uint32_t order) {
 /// @brief Whether every prediction for samples of a subframe's depth takes the narrower sums
 ///
 /// For int32_t samples, whether they stay exact in 32 bits. For a 33-bit side channel, whether the
-/// Xtensa side loop takes the predictor.
+/// Xtensa side loop takes the predictor, at any depth: wasted bits can leave the subframe 32 or
+/// fewer.
+///
+/// @tparam SampleT  The type restore_lpc() will restore
+template <typename SampleT>
 bool lpc_has_small_sums(const int16_t* coefs, uint32_t order, int32_t shift,
                         uint32_t bits_per_sample);
 
