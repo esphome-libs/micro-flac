@@ -39,9 +39,7 @@ namespace {
 using micro_flac::FLACDecoder;
 using micro_flac::FLACDecoderResult;
 
-#ifndef STREAMS_PER_RUN  // tests/sim runs fewer, from other seeds
-#define STREAMS_PER_RUN 700
-#endif
+constexpr uint32_t STREAMS_PER_RUN = 700;
 constexpr uint32_t DECODES_PER_STREAM = 4;
 constexpr uint32_t MAX_BLOCK_SIZE = 4608;
 constexpr int64_t MAX_RESIDUAL = INT32_MAX;
@@ -456,9 +454,6 @@ bool decodes_exactly(const Stream& stream, uint32_t number) {
 }  // namespace
 
 int main() {
-#ifdef STREAMS_SEED
-    rng.seed(STREAMS_SEED);
-#endif
     for (uint32_t i = 0; i < STREAMS_PER_RUN; i++) {
         const Stream stream = random_stream();
         for (uint32_t j = 0; j < DECODES_PER_STREAM; j++) {

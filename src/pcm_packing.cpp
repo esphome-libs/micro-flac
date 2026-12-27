@@ -63,7 +63,7 @@ static void pack_bytes(uint8_t* out, const SampleT* samples, uint32_t count, uin
 // store that may alias it
 
 // 2- or 4-byte samples as native stores of T
-template <typename T, uint32_t STRIDE, typename SampleT, typename Shift>
+template <typename T, size_t STRIDE, typename SampleT, typename Shift>
 static FLAC_ALWAYS_INLINE void pack_native_loop(uint8_t* output, const SampleT* samples,
                                                 uint32_t count, Shift shift) {
     typedef T FLAC_MAY_ALIAS aliased_t;  // A template argument would drop the attribute
@@ -78,7 +78,7 @@ static FLAC_ALWAYS_INLINE void pack_native_loop(uint8_t* output, const SampleT* 
         out[STRIDE] = static_cast<T>(s1 << shift);
         out[2 * STRIDE] = static_cast<T>(s2 << shift);
         out[3 * STRIDE] = static_cast<T>(s3 << shift);
-        out += static_cast<size_t>(4) * STRIDE;
+        out += 4 * STRIDE;
     }
     for (uint32_t i = 0; i < count % 4; i++) {
         out[i * STRIDE] = static_cast<T>(u32(samples[i]) << shift);
@@ -240,6 +240,7 @@ template <typename T>
 static void interleave_native(uint8_t* output, const uint8_t* rows, size_t row_bytes,
                               uint32_t count, uint32_t num_channels) {
     typedef T FLAC_MAY_ALIAS aliased_t;
+    const size_t stride = num_channels;
     for_each_row_slice(output, rows, row_bytes, count, num_channels, sizeof(T), sizeof(T),
                        [=](const uint8_t* row, uint8_t* out, uint32_t length) {
                            const aliased_t* in = reinterpret_cast<const aliased_t*>(row);
@@ -251,13 +252,13 @@ static void interleave_native(uint8_t* output, const uint8_t* rows, size_t row_b
                                const T s3 = in[3];
                                in += 4;
                                to[0] = s0;
-                               to[num_channels] = s1;
-                               to[2 * num_channels] = s2;
-                               to[3 * num_channels] = s3;
-                               to += static_cast<size_t>(4) * num_channels;
+                               to[stride] = s1;
+                               to[2 * stride] = s2;
+                               to[3 * stride] = s3;
+                               to += 4 * stride;
                            }
                            for (uint32_t i = 0; i < length % 4; i++) {
-                               to[i * num_channels] = in[i];
+                               to[i * stride] = in[i];
                            }
                        });
 }

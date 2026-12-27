@@ -1384,7 +1384,7 @@ bool FLACDecoder::reserve_sample_buffers() {
 }
 
 FLAC_HOT FLACDecoderResult FLACDecoder::decode_subframes() {
-    for (; this->frame_.channel_idx < this->curr_frame_channels_; this->frame_.channel_idx++) {
+    while (this->frame_.channel_idx < this->curr_frame_channels_) {
         const uint32_t channel = this->frame_.channel_idx;
         const uint32_t assignment = this->curr_frame_channel_assign_;
         uint32_t depth = this->curr_frame_bits_per_sample_;
@@ -1401,6 +1401,7 @@ FLAC_HOT FLACDecoderResult FLACDecoder::decode_subframes() {
         }
         this->subframe_.stage = SubframeDecodeStage::SUBFRAME_HEADER;
         this->subframe_.slice_start = 0;
+        this->frame_.channel_idx++;
     }
     return FLAC_DECODER_SUCCESS;
 }

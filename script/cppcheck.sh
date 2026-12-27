@@ -29,8 +29,6 @@ cd "$ROOT_DIR"
 #   missingInclude* -- system and ESP-IDF headers are not resolvable here;
 #       cppcheck analyzes without them
 #
-# tests/sim stands in for the chip's runtime and ESP-IDF, which cppcheck can't tell from dead code.
-#
 # examples/ compiles against ESP-IDF headers cppcheck can't see; that only
 # shallows the analysis of those files, it doesn't produce false positives.
 cppcheck \
@@ -49,7 +47,6 @@ cppcheck \
     -i host_examples/wav_to_flac/build \
     -i tests/regression/build \
     -i tests/encoder/build \
-    -i tests/sim \
     -i tests/fuzz/build-libfuzzer \
     -i tests/fuzz/build-standalone \
     -i tests/fuzz/build-cov \

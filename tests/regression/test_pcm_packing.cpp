@@ -76,7 +76,7 @@ bool check_pack_and_output(uint32_t bps, uint32_t channels, uint32_t count) {
                 bytes);
         }
         const uint32_t stride = (channels == 2) ? 2 : 1;
-        uint8_t* const out = buffer + ((channels <= 2) ? ch * bytes : ch * row_bytes);
+        uint8_t* const out = buffer + ch * ((channels <= 2) ? size_t{bytes} : row_bytes);
         micro_flac::pack_samples(out, samples.data(), first_slice, stride, bytes, bytes * 8 - bps);
         micro_flac::pack_samples(out + static_cast<size_t>(first_slice) * stride * bytes,
                                  samples.data() + first_slice, count - first_slice, stride, bytes,

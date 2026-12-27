@@ -21,7 +21,6 @@ build-*/
 # ESP-IDF specific
 sdkconfig.*
 !sdkconfig.defaults*
-!tests/sim/stubs/*/sdkconfig.h
 sdkconfig.old
 *.bin
 *.elf

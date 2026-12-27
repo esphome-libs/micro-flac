@@ -61,11 +61,6 @@ using bit_buffer_t = uint32_t;
 using bit_buffer_t = uint64_t;
 #endif
 
-// Samples of one channel the decoder works on at a time
-#ifndef MICRO_FLAC_DECODE_SLICE_SAMPLES
-#define MICRO_FLAC_DECODE_SLICE_SAMPLES 512
-#endif
-
 // ============================================================================
 // Public Types
 // ============================================================================
@@ -937,8 +932,8 @@ private:
 
     // Decode buffers. A channel is decoded and restored a slice at a time in slice_buffer_, at full
     // precision, and then packed into frame_buffer_, which holds the frame until it is output
-    static constexpr uint32_t SLICE_SAMPLES = MICRO_FLAC_DECODE_SLICE_SAMPLES;
-    static constexpr uint32_t SLICE_HISTORY = 32;  // Samples kept from the last slice, at most
+    static constexpr uint32_t SLICE_SAMPLES = 512;  // Of one channel, at a time
+    static constexpr uint32_t SLICE_HISTORY = 32;   // Samples kept from the last slice, at most
     uint8_t* frame_buffer_{nullptr};   // The frame's packed samples (pcm_packing.h has the layout)
     void* slice_buffer_{nullptr};      // History and slice, as int32_t or int64_t samples
     size_t frame_buffer_capacity_{0};  // Bytes frame_buffer_ holds
