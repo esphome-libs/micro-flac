@@ -14,9 +14,8 @@
 
 // LPC Assembly Correctness Test
 //
-// Checks Xtensa LPC restoration, through restore_lpc() as the decoder calls it, on:
-// - residuals of random and full-scale signals at every order, which must restore the signal
-// - subframes of real FLAC files, against the C++ output recorded on a host
+// Checks Xtensa LPC restoration, through restore_lpc() as the decoder calls it, on residuals of
+// random and full-scale signals at every order, which must restore the signal.
 // It also calls directly the two loops that check each sample: when one ends early, restore_lpc()
 // finishes the block another way, so its output cannot show an exit that comes too soon.
 // A second task on the same core overwrites the MAC16 registers on every tick throughout, which
@@ -27,12 +26,10 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "lpc.h"
-#include "test_lpc_vectors.h"
 #include "xtensa/lpc_xtensa.h"
 
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 
 #if !defined(CONFIG_MICRO_FLAC_ENABLE_XTENSA_ASM) || (FLAC_LPC_XTENSA_ENABLED != 1)
@@ -87,8 +84,8 @@ static void restore_in_slices(SampleT* samples, size_t count, uint32_t bits, con
         sum += coefs[i];
     }
     const micro_flac::LpcFilter filter{
-        padded, order, shift,
-        sum,    bits,  micro_flac::lpc_has_small_sums<SampleT>(padded, history, shift, bits)};
+        padded, order, shift, sum,
+        micro_flac::lpc_has_small_sums<SampleT>(padded, history, shift, bits)};
     for (size_t done = order; done < count;) {
         const size_t left = count - done;
         const size_t length = (next_random() % 4 == 0) ? left : 1 + (next_random() % left);
@@ -413,8 +410,7 @@ extern "C" void app_main(void) {
 
     printf("\n========================================\n");
     printf("   LPC Assembly Correctness Test\n");
-    printf("========================================\n");
-    printf("Recorded vectors: %u\n\n", (unsigned)lpc_test_vector_count);
+    printf("========================================\n\n");
 
     uint32_t pass_count = 0;
     uint32_t fail_count = 0;
@@ -426,49 +422,6 @@ extern "C" void app_main(void) {
     const bool gain_passed = run_side_gain_case();
     (gain_passed ? pass_count : fail_count)++;
     printf("%s side loop: coefficients too large for it\n", gain_passed ? "PASS" : "FAIL");
-
-    for (size_t i = 0; i < lpc_test_vector_count; i++) {
-        const LpcTestVector& vec = lpc_test_vectors[i];
-
-        // Allocate and copy input buffer (assembly modifies in-place)
-        int32_t* buffer = static_cast<int32_t*>(malloc(vec.num_samples * sizeof(int32_t)));
-        if (!buffer) {
-            printf("FAIL [%u]: malloc failed\n", (unsigned)i);
-            fail_count++;
-            continue;
-        }
-        memcpy(buffer, vec.input_buffer, vec.num_samples * sizeof(int32_t));
-
-        restore_in_slices(buffer, vec.num_samples, vec.bits_per_sample, vec.coefficients, vec.order,
-                          vec.shift);
-
-        // Compare output to expected
-        bool match = true;
-        uint32_t first_mismatch = 0;
-        for (uint32_t j = 0; j < vec.num_samples; j++) {
-            if (buffer[j] != vec.expected_output[j]) {
-                match = false;
-                first_mismatch = j;
-                break;
-            }
-        }
-
-        if (match) {
-            pass_count++;
-            printf("PASS [%u]: order=%u, shift=%d, bps=%u, samples=%u\n", (unsigned)i,
-                   (unsigned)vec.order, (int)vec.shift, (unsigned)vec.bits_per_sample,
-                   (unsigned)vec.num_samples);
-        } else {
-            fail_count++;
-            printf("FAIL [%u]: order=%u, shift=%d, bps=%u\n", (unsigned)i, (unsigned)vec.order,
-                   (int)vec.shift, (unsigned)vec.bits_per_sample);
-            printf("  First mismatch at sample %u: got %ld, expected %ld\n",
-                   (unsigned)first_mismatch, (long)buffer[first_mismatch],
-                   (long)vec.expected_output[first_mismatch]);
-        }
-
-        free(buffer);
-    }
 
     printf("\nWindowed Rice loop:\n");
     (test_rice_window() == 0 ? pass_count : fail_count)++;

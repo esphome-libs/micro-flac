@@ -229,7 +229,7 @@ Xtensa (`NSAU`), Zbb, x86 and ARM keep the builtins, and new code counts leading
    - Calculates maximum possible values before and after shift
    - Determines if 32-bit arithmetic will overflow
 
-2. **32-bit and 64-bit C Loops** (`restore_lpc_32bit()`, `restore_lpc_64bit()`):
+2. **32-bit and 64-bit C Loops** (`restore_lpc_c<uint32_t>()`, `restore_lpc_c<int64_t>()`):
    - Every platform without the Xtensa assembly; the 64-bit loop takes subframes whose predictions may overflow 32 bits (mostly 24-bit audio)
    - Fully unroll orders 1-12 with `FLAC_UNROLL` (GCC doesn't at -O2), keeping the sample window and most coefficients in registers: on the ESP32-P4 (rev < 3.0), 29% less 16-bit and 19.5% less 24-bit decode time; unrolling the 64-bit loop costs about 2 KB of flash
 
