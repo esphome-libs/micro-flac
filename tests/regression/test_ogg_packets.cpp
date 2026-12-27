@@ -79,7 +79,7 @@ void append_page(Bytes& out, uint8_t flags, uint32_t sequence, const Bytes& laci
 
 // An audio packet (under 255 bytes): a frame, then any extra bytes
 struct Packet {
-    Format format;
+    Format format{};
     Bytes frame;
     Bytes extra;
 };
