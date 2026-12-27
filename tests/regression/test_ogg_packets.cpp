@@ -1,0 +1,365 @@
+// Copyright 2026 Kevin Ahrendt
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Regression tests for malformed Ogg FLAC packets.
+//
+// The Ogg mapping puts exactly one frame in a packet. Bytes after a frame in its packet, or a
+// frame that doesn't decode, cost only that packet: the decoder reports one error and resumes
+// at the next packet. Checks, at each input chunk size, with whole-block and small output
+// buffers, through both decode() overloads, with one packet or several on a page, and with and
+// without the end-of-stream flag:
+//
+//   1. A frame with bytes after it is output whole. Then one SYNC_NOT_FOUND, with no samples,
+//      and the next frame. The extra bytes may be zeros or another valid frame, follow any
+//      frame including the last, and lie on the frame's page or the following ones. A loop that
+//      stops when its input and the pending samples run out sees the error for the last packet
+//      too, since bytes_consumed ends at the frame.
+//   2. A frame in a new format is reported and output before the error too.
+//   3. A corrupt frame returns its own error once, whatever else its packet holds.
+//   4. A valid 255-byte packet, whose end only the next page's empty segment marks, is not
+//      mistaken for one with extra bytes.
+//   5. With no input, a call before the extra bytes are read again asks for more data.
+//   6. reset() forgets the rest of a packet.
+//
+// Exits 0 on success; prints each failure and exits 1 otherwise.
+
+#include "synthetic_stream.h"
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <vector>
+
+int synthetic::g_failures = 0;
+
+#ifndef MICRO_FLAC_DISABLE_OGG
+namespace {
+
+using namespace synthetic;  // NOLINT(google-build-using-namespace)
+
+constexpr size_t STREAMINFO_END = 4 + 4 + 34;  // "fLaC", block header, STREAMINFO
+constexpr uint8_t PAGE_CONTINUED = 0x01;       // The page starts inside a packet
+constexpr uint8_t PAGE_EOS = 0x04;             // The stream's last page
+constexpr Format STEREO_8_48K{48000, 2, 8};
+
+constexpr FLACDecoderResult EXTRA_BYTES = micro_flac::FLAC_DECODER_ERROR_SYNC_NOT_FOUND;
+
+using Bytes = std::vector<uint8_t>;
+
+// A page with the given flags and lacing values, for what append_ogg_page() can't write
+void append_page(Bytes& out, uint8_t flags, uint32_t sequence, const Bytes& lacing,
+                 const Bytes& body) {
+    Bytes page = {'O', 'g', 'g', 'S', 0x00, flags};
+    page.insert(page.end(), 8, 0x00);                 // granule position
+    for (uint32_t field : {0x1234U, sequence, 0U}) {  // serial, sequence, CRC placeholder
+        for (int i = 0; i < 4; ++i) {
+            page.push_back(static_cast<uint8_t>(field >> (8 * i)));
+        }
+    }
+    page.push_back(static_cast<uint8_t>(lacing.size()));
+    page.insert(page.end(), lacing.begin(), lacing.end());
+    page.insert(page.end(), body.begin(), body.end());
+    const uint32_t crc = ogg_crc(page);
+    for (int i = 0; i < 4; ++i) {
+        page[22 + i] = static_cast<uint8_t>(crc >> (8 * i));
+    }
+    out.insert(out.end(), page.begin(), page.end());
+}
+
+// An audio packet (under 255 bytes): a frame, then any extra bytes
+struct Packet {
+    Format format;
+    Bytes frame;
+    Bytes extra;
+};
+
+std::vector<Packet> make_packets(const std::vector<Format>& formats) {
+    std::vector<Packet> packets;
+    for (size_t i = 0; i < formats.size(); ++i) {
+        packets.push_back({formats[i], make_frame(i, formats[i], 0, BLOCK_SIZE), {}});
+    }
+    return packets;
+}
+
+struct Layout {
+    size_t packets_per_page;
+    bool eos;  // The last page has the end-of-stream flag
+};
+
+void append_header_page(SyntheticStream& stream, const Format& streaminfo_format) {
+    const SyntheticStream native = build_stream(streaminfo_format, {});
+    Bytes first = {0x7F, 'F', 'L', 'A', 'C', 0x01, 0x00, 0x00, 0x00};
+    first.insert(first.end(), native.bytes.begin(), native.bytes.begin() + STREAMINFO_END);
+    append_ogg_page(stream.bytes, first, 0, true);
+}
+
+SyntheticStream build_ogg(const std::vector<Packet>& packets, const Layout& layout) {
+    SyntheticStream stream;
+    append_header_page(stream, packets[0].format);
+    uint32_t sequence = 1;
+    for (size_t start = 0; start < packets.size(); start += layout.packets_per_page) {
+        const size_t end = std::min(start + layout.packets_per_page, packets.size());
+        const size_t body_start = stream.bytes.size() + 27 + (end - start);  // Header, lacing
+        Bytes lacing;
+        Bytes body;
+        for (size_t i = start; i < end; ++i) {
+            const Packet& packet = packets[i];
+            lacing.push_back(static_cast<uint8_t>(packet.frame.size() + packet.extra.size()));
+            body.insert(body.end(), packet.frame.begin(), packet.frame.end());
+            stream.frame_ends.push_back(body_start + body.size());
+            body.insert(body.end(), packet.extra.begin(), packet.extra.end());
+            stream.formats.push_back(packet.format);
+            stream.block_sizes.push_back(BLOCK_SIZE);
+        }
+        const bool last_page = end == packets.size();
+        append_page(stream.bytes, (layout.eos && last_page) ? PAGE_EOS : 0, sequence++, lacing,
+                    body);
+    }
+    return stream;
+}
+
+// Decode with the documented loop and expect exactly these frames and errors, then the
+// stream's end
+void expect_decode(const SyntheticStream& stream, const std::vector<size_t>& frames,
+                   const std::vector<FLACDecoderResult>& errors, bool eos, const char* name,
+                   const RunConfig& cfg) {
+    const int failures_before = g_failures;
+    FLACDecoder decoder;
+    decoder.set_format_change_enabled(true);
+    const DecodeRun run = run_decoder(decoder, stream, cfg);
+    EXPECT(!run.invariant_violated, "decode contract violated");
+    expect_frames(run, stream, frames, cfg);
+    EXPECT(run.errors == errors, "%zu errors, first %d, expected %zu", run.errors.size(),
+           run.errors.empty() ? 0 : static_cast<int>(run.errors[0]), errors.size());
+
+    Bytes output(static_cast<size_t>(BLOCK_SIZE) * 8);
+    size_t bytes_consumed = 1;
+    size_t samples_decoded = 1;
+    const FLACDecoderResult result =
+        decoder.decode(nullptr, 0, output.data(), output.size(), bytes_consumed, samples_decoded);
+    EXPECT(result == (eos ? micro_flac::FLAC_DECODER_END_OF_STREAM
+                          : micro_flac::FLAC_DECODER_NEED_MORE_DATA) &&
+               bytes_consumed == 0 && samples_decoded == 0,
+           "%d after the last input", static_cast<int>(result));
+    if (g_failures != failures_before) {
+        std::printf("  ^ %s (chunk %zu, frames %u, 32-bit %d, eos %d)\n", name, cfg.chunk_size,
+                    cfg.output_frames, cfg.output_32bit, eos);
+    }
+}
+
+void test_extra_bytes(const Layout& layout, const RunConfig& cfg) {
+    const std::vector<Packet> clean =
+        make_packets({STEREO_16_44K, STEREO_16_44K, STEREO_16_44K, STEREO_16_44K});
+    const std::vector<size_t> all = {0, 1, 2, 3};
+    expect_decode(build_ogg(clean, layout), all, {}, layout.eos, "no extra bytes", cfg);
+
+    // Zeros, or a second frame: it is not decoded, or its fate would depend on the chunk size
+    for (const Bytes& extra : {Bytes(1, 0x00), Bytes(5, 0x00), Bytes(20, 0x00),
+                               make_frame(2, STEREO_16_44K, 0, BLOCK_SIZE)}) {
+        for (size_t frame : {size_t{0}, size_t{1}, clean.size() - 1}) {
+            std::vector<Packet> packets = clean;
+            packets[frame].extra = extra;
+            expect_decode(build_ogg(packets, layout), all, {EXTRA_BYTES}, layout.eos,
+                          "extra bytes after one frame", cfg);
+        }
+        std::vector<Packet> packets = clean;
+        for (Packet& packet : packets) {
+            packet.extra = extra;
+        }
+        expect_decode(build_ogg(packets, layout), all,
+                      std::vector<FLACDecoderResult>(packets.size(), EXTRA_BYTES), layout.eos,
+                      "extra bytes after every frame", cfg);
+    }
+}
+
+void test_extra_bytes_after_format_change(const Layout& layout, const RunConfig& cfg) {
+    std::vector<Packet> packets = make_packets({MONO_16_44K, STEREO_16_44K, STEREO_16_44K});
+    packets[1].extra = {0x00, 0x00, 0x00};
+    expect_decode(build_ogg(packets, layout), {0, 1, 2}, {EXTRA_BYTES}, layout.eos,
+                  "extra bytes after a format change", cfg);
+}
+
+// Frame 1 is corrupt in a way found at a different point each time. Its error is returned once
+// and the rest of its packet skipped, so frame 2 decodes.
+void test_corrupt_frames(const Layout& layout, const RunConfig& cfg) {
+    const std::vector<Packet> clean = make_packets({STEREO_16_44K, STEREO_16_44K, STEREO_16_44K});
+    size_t payload = 0;  // First subframe's value; its header is the byte before
+    make_frame(1, STEREO_16_44K, 0, BLOCK_SIZE, &payload);
+
+    for (size_t extra : {size_t{0}, size_t{3}, size_t{20}}) {
+        std::vector<Packet> packets = clean;
+        packets[1].extra = Bytes(extra, 0x00);
+        const Bytes frame = packets[1].frame;
+
+        packets[1].frame[payload] ^= 0x01;
+        expect_decode(build_ogg(packets, layout), {0, 2},
+                      {micro_flac::FLAC_DECODER_ERROR_CRC_MISMATCH}, layout.eos, "bad CRC-16", cfg);
+
+        packets[1].frame = frame;
+        packets[1].frame[payload - 2] ^= 0x01;  // The frame header's last byte
+        expect_decode(build_ogg(packets, layout), {0, 2},
+                      {micro_flac::FLAC_DECODER_ERROR_CRC_MISMATCH}, layout.eos, "bad CRC-8", cfg);
+
+        packets[1].frame = frame;
+        packets[1].frame[payload - 1] = 0x04;  // Subframe type 2
+        expect_decode(build_ogg(packets, layout), {0, 2},
+                      {micro_flac::FLAC_DECODER_ERROR_RESERVED_SUBFRAME_TYPE}, layout.eos,
+                      "reserved subframe type", cfg);
+
+        packets[1].frame = Bytes(12, 0x00);
+        expect_decode(build_ogg(packets, layout), {0, 2},
+                      {micro_flac::FLAC_DECODER_ERROR_SYNC_NOT_FOUND}, layout.eos, "no frame", cfg);
+    }
+}
+
+// A 255-byte frame of 122 stereo 8-bit samples, stored verbatim: 7 header bytes, two
+// subframes of 1 + 122 and the CRC-16
+constexpr uint32_t LONG_FRAME_SAMPLES = 122;
+Bytes make_255_byte_frame(size_t index) {
+    // make_frame()'s header, then verbatim subframes in place of its constant ones
+    constexpr size_t HEADER_SIZE = 7;
+    const Bytes constant = make_frame(index, STEREO_8_48K, 0, LONG_FRAME_SAMPLES);
+    Bytes frame(constant.begin(), constant.begin() + HEADER_SIZE);
+    for (uint32_t ch = 0; ch < STEREO_8_48K.channels; ++ch) {
+        frame.push_back(0x02);  // Verbatim subframe, no wasted bits
+        frame.insert(frame.end(), LONG_FRAME_SAMPLES,
+                     static_cast<uint8_t>(frame_value(index, ch, 8)));
+    }
+    append_be(frame, update_crc16(0, frame.data(), frame.size()), 2);
+    EXPECT(frame.size() == 255, "test frame is %zu bytes, not 255", frame.size());
+    return frame;
+}
+
+// `frame` (255 bytes) fills its page's only segment, so its packet goes on to the next page:
+// with `extra` bytes, over as many pages as they need, or an empty segment that ends it.
+// Frame 1 has the page after.
+SyntheticStream build_continued_packet(const Bytes& frame, size_t extra) {
+    SyntheticStream stream;
+    append_header_page(stream, STEREO_8_48K);
+    append_page(stream.bytes, 0, 1, {255}, frame);
+    stream.frame_ends.push_back(stream.bytes.size());
+    uint32_t sequence = 2;
+    size_t segment = 255;
+    while (segment == 255) {
+        segment = std::min(extra, size_t{255});
+        extra -= segment;
+        append_page(stream.bytes, PAGE_CONTINUED, sequence++, {static_cast<uint8_t>(segment)},
+                    Bytes(segment, 0x00));
+    }
+    append_ogg_page(stream.bytes, make_frame(1, STEREO_8_48K, 0, BLOCK_SIZE), sequence, false);
+    stream.frame_ends.push_back(stream.bytes.size());
+    stream.formats = {STEREO_8_48K, STEREO_8_48K};
+    stream.block_sizes = {LONG_FRAME_SAMPLES, BLOCK_SIZE};
+    return stream;
+}
+
+void test_continued_packet(const RunConfig& cfg) {
+    const Bytes frame = make_255_byte_frame(0);
+    expect_decode(build_continued_packet(frame, 0), {0, 1}, {}, false, "valid 255-byte packet",
+                  cfg);
+    expect_decode(build_continued_packet(frame, 3), {0, 1}, {EXTRA_BYTES}, false,
+                  "extra bytes on the next page", cfg);
+    expect_decode(build_continued_packet(frame, 265), {0, 1}, {EXTRA_BYTES}, false,
+                  "extra bytes on two more pages", cfg);
+
+    Bytes corrupt = frame;
+    corrupt.back() ^= 0x01;
+    expect_decode(build_continued_packet(corrupt, 0), {1},
+                  {micro_flac::FLAC_DECODER_ERROR_CRC_MISMATCH}, false, "bad CRC, valid packet",
+                  cfg);
+    expect_decode(build_continued_packet(corrupt, 265), {1},
+                  {micro_flac::FLAC_DECODER_ERROR_CRC_MISMATCH}, false,
+                  "bad CRC, extra bytes on two more pages", cfg);
+}
+
+// Stop right after a frame whose extra bytes are still to come
+void test_stop_before_extra_bytes(size_t chunk_size) {
+    std::vector<Packet> packets = make_packets({STEREO_16_44K, STEREO_16_44K});
+    const SyntheticStream good = build_ogg(packets, {1, false});
+    packets[0].extra = Bytes(5, 0x00);
+    const SyntheticStream bad = build_ogg(packets, {1, false});
+
+    FLACDecoder decoder;
+    Bytes output(static_cast<size_t>(BLOCK_SIZE) * 4);
+    size_t pos = 0;
+    size_t bytes_consumed = 0;
+    size_t samples_decoded = 0;
+    const auto decode_chunk = [&]() {
+        const FLACDecoderResult result =
+            decoder.decode(bad.bytes.data() + pos, std::min(chunk_size, bad.bytes.size() - pos),
+                           output.data(), output.size(), bytes_consumed, samples_decoded);
+        pos += bytes_consumed;
+        return result;
+    };
+    const auto decode_first_frame = [&]() {
+        pos = 0;
+        FLACDecoderResult result = micro_flac::FLAC_DECODER_NEED_MORE_DATA;
+        while (pos < bad.bytes.size() && result > micro_flac::FLAC_DECODER_SUCCESS) {
+            result = decode_chunk();
+        }
+        EXPECT(pos == bad.frame_ends[0], "frame ends at %zu, not %zu (chunk %zu)", pos,
+               bad.frame_ends[0], chunk_size);
+    };
+
+    // A call with no input changes nothing: the next one with input still reports the bytes
+    decode_first_frame();
+    const FLACDecoderResult drained =
+        decoder.decode(nullptr, 0, output.data(), output.size(), bytes_consumed, samples_decoded);
+    EXPECT(drained == micro_flac::FLAC_DECODER_NEED_MORE_DATA && bytes_consumed == 0,
+           "%d with no input (chunk %zu)", static_cast<int>(drained), chunk_size);
+    const FLACDecoderResult next = decode_chunk();
+    EXPECT(next == EXTRA_BYTES && samples_decoded == 0, "%d after the frame (chunk %zu)",
+           static_cast<int>(next), chunk_size);
+
+    decoder.reset();
+    decode_first_frame();
+    decoder.reset();
+    const RunConfig cfg{chunk_size, 0, false};
+    const DecodeRun run = run_decoder(decoder, good, cfg);
+    EXPECT(run.errors.empty(), "an error survived reset() (chunk %zu)", chunk_size);
+    expect_frames(run, good, all_frames(good), cfg);
+}
+
+}  // namespace
+#endif  // MICRO_FLAC_DISABLE_OGG
+
+int main() {
+#ifndef MICRO_FLAC_DISABLE_OGG
+    for (size_t chunk_size : {SIZE_MAX, size_t{64}, size_t{7}, size_t{3}, size_t{1}}) {
+        // A whole-block buffer, and buffers of 1 and 50 interleaved frames, for both overloads
+        for (uint32_t output_frames : {0U, 1U, 50U}) {
+            for (bool output_32bit : {false, true}) {
+                const RunConfig cfg{chunk_size, output_frames, output_32bit};
+                for (size_t packets_per_page : {size_t{1}, size_t{3}}) {
+                    for (bool eos : {false, true}) {
+                        const Layout layout{packets_per_page, eos};
+                        test_extra_bytes(layout, cfg);
+                        test_extra_bytes_after_format_change(layout, cfg);
+                        test_corrupt_frames(layout, cfg);
+                    }
+                }
+                test_continued_packet(cfg);
+            }
+        }
+        test_stop_before_extra_bytes(chunk_size);
+    }
+#endif
+
+    if (synthetic::g_failures == 0) {
+        std::printf("All Ogg packet regression tests passed\n");
+        return 0;
+    }
+    std::printf("%d failure(s)\n", synthetic::g_failures);
+    return 1;
+}

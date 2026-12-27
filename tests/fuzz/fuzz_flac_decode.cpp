@@ -240,7 +240,8 @@ static void run_decode_pass(FLACDecoder& decoder, const std::vector<uint8_t>& pa
         // recoverable: resize for the new format like HEADER_READY; the next calls
         // drain the frame, now pending output, without consuming input.
         const bool format_changed = result == micro_flac::FLAC_DECODER_STREAM_INFO_CHANGED;
-        if (format_changed && samples != 0) {
+        // No negative result comes with samples: a caller that stops on it would lose them
+        if (result < 0 && samples != 0) {
             std::abort();
         }
 
