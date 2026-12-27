@@ -383,9 +383,14 @@ public:
     ///       bytes_consumed at the end of that header, and the resync that follows steps
     ///       through the frame's remaining bytes 5 at a time, so it can step over the next
     ///       frame's start and lose that frame too. An error found later in the frame (a
-    ///       CRC-16 mismatch) leaves bytes_consumed at the next frame. In Ogg FLAC,
-    ///       FLAC_DECODER_ERROR_FRAME_MISMATCH is fatal, as below. Two negative codes are not
-    ///       errors in the stream and keep a frame pending instead:
+    ///       CRC-16 mismatch) leaves bytes_consumed at the next frame. In Ogg FLAC, the
+    ///       following calls skip the rest of a failed frame's packet and decode the next one, so
+    ///       advance by bytes_consumed and no further. Bytes after the frame in its packet are an
+    ///       error too: the frame is output first, whole, then one call returns
+    ///       FLAC_DECODER_ERROR_SYNC_NOT_FOUND. A packet that ends before its frame does returns
+    ///       that code too, and the frame is lost. Two errors are fatal in Ogg FLAC, as below:
+    ///       FLAC_DECODER_ERROR_FRAME_MISMATCH and FLAC_DECODER_ERROR_OGG_DEMUX. Two negative
+    ///       codes are not errors in the stream and keep a frame pending instead:
     ///       FLAC_DECODER_STREAM_INFO_CHANGED (reconfigure for the new format) and
     ///       FLAC_DECODER_ERROR_OUTPUT_TOO_SMALL (enlarge the buffer). After them, advance by
     ///       bytes_consumed as always but skip no further input, or the start of the next frame is
@@ -532,9 +537,9 @@ public:
     /// error is a frame error (see decode()): bytes_consumed ends at the frame's header, so its
     /// subframes are still ahead in the input, and the resync that follows can lose the next
     /// frame as well; a caller that can't use another format usually ends the stream here. In
-    /// Ogg FLAC it is fatal, since the rest of the frame's packet can't be skipped. A STREAMINFO
-    /// whose format is wrong rejects every frame. With CRC checking off, a header whose format
-    /// fields fail its CRC-8 returns FLAC_DECODER_ERROR_CRC_MISMATCH instead.
+    /// Ogg FLAC it is fatal. A STREAMINFO whose format is wrong rejects every frame. With CRC
+    /// checking off, a header whose format fields fail its CRC-8 returns
+    /// FLAC_DECODER_ERROR_CRC_MISMATCH instead.
     ///
     /// Enabled, such a frame decodes and returns FLAC_DECODER_STREAM_INFO_CHANGED (see
     /// decode()). Enable it only where the caller handles that result and can afford the new
@@ -757,6 +762,10 @@ private:
     FLACDecoderResult decode_ogg(const uint8_t* input, size_t input_len, uint8_t* output,
                                  size_t output_size, size_t& bytes_consumed,
                                  size_t& samples_decoded, bool output_32bit);
+
+    /// @brief At the end of an Ogg packet, drop a frame that hasn't finished decoding
+    /// @return Whether there was one
+    bool drop_unfinished_frame();
 #endif
 
     FLACDecoderResult read_header(const uint8_t* buffer, size_t buffer_length,
@@ -977,7 +986,10 @@ private:
     std::unique_ptr<micro_ogg::OggDemuxer> ogg_demuxer_;
     uint8_t ogg_bos_prefix_consumed_{0};  // 0-9 tracks BOS prefix validation progress
     bool ogg_bos_processed_{false};
-    bool ogg_eos_seen_{false};  // EOS flag from demuxer
+    bool ogg_eos_seen_{false};        // EOS flag from demuxer
+    bool ogg_frame_done_{false};      // Skip the rest of the packet: its frame decoded or failed
+    bool ogg_extra_reported_{false};  // The packet's error has been returned
+    size_t ogg_unread_bytes_{0};      // Extra bytes the demuxer has passed but the caller holds
 #endif
 
     // Metadata storage

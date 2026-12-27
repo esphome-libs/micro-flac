@@ -171,6 +171,9 @@ void FLACDecoder::reset() {
     this->ogg_bos_processed_ = false;
     this->ogg_bos_prefix_consumed_ = 0;
     this->ogg_eos_seen_ = false;
+    this->ogg_frame_done_ = false;
+    this->ogg_extra_reported_ = false;
+    this->ogg_unread_bytes_ = 0;
 #endif
 
     // Reset stream info (new stream may have different parameters)
@@ -658,6 +661,19 @@ FLACDecoderResult FLACDecoder::decode_ogg(const uint8_t* input, size_t input_len
     bytes_consumed = 0;
     samples_decoded = 0;
 
+    // Extra bytes after the last frame, handed back below: the demuxer is already past them
+    if (this->ogg_unread_bytes_ != 0) {
+        bytes_consumed = std::min(this->ogg_unread_bytes_, input_len);
+        this->ogg_unread_bytes_ -= bytes_consumed;
+        if (bytes_consumed != 0 && !this->ogg_extra_reported_) {
+            this->ogg_extra_reported_ = true;
+            return FLAC_DECODER_ERROR_SYNC_NOT_FOUND;
+        }
+        if (this->ogg_unread_bytes_ != 0) {
+            return FLAC_DECODER_NEED_MORE_DATA;
+        }
+    }
+
     // Step 1: Feed initial "OggS" detect_buffer to demuxer (once)
     if (this->ogg_bos_prefix_consumed_ == 0 && !this->ogg_bos_processed_) {
         auto state =
@@ -670,8 +686,8 @@ FLACDecoderResult FLACDecoder::decode_ogg(const uint8_t* input, size_t input_len
         }
     }
 
-    // This loop is bounded by input_len: each iteration either advances bytes_consumed
-    // (via demuxer consumption) or returns NEED_MORE_DATA when bytes_consumed >= input_len.
+    // This loop is bounded by input_len: it goes on only while input is left or the demuxer has
+    // just made progress, by consuming bytes or by ending a packet with an empty segment.
     // Malformed files with many tiny Ogg pages may cause many iterations per call, but
     // the count is proportional to input size.
     while (true) {
@@ -683,8 +699,10 @@ FLACDecoderResult FLACDecoder::decode_ogg(const uint8_t* input, size_t input_len
             if (this->ogg_eos_seen_) {
                 return FLAC_DECODER_END_OF_STREAM;
             }
-            if (bytes_consumed < input_len) {
-                continue;  // More input available; e.g., next page header after page finalization
+            // More input available (e.g., the next page's header), or a page header that used up
+            // the input: its page may hold only the empty segment that ends a packet
+            if (bytes_consumed < input_len || state.bytes_consumed != 0) {
+                continue;
             }
             return FLAC_DECODER_NEED_MORE_DATA;
         }
@@ -701,10 +719,24 @@ FLACDecoderResult FLACDecoder::decode_ogg(const uint8_t* input, size_t input_len
         size_t body_len = state.packet.length;
 
         if (body_len == 0) {
-            if (bytes_consumed < input_len) {
-                continue;
+            // The empty segment that ends a packet continued from the last page
+            if (state.packet.is_end_of_packet) {
+                this->ogg_frame_done_ = false;
+                if (this->drop_unfinished_frame()) {
+                    return FLAC_DECODER_ERROR_SYNC_NOT_FOUND;
+                }
             }
-            return FLAC_DECODER_NEED_MORE_DATA;
+            continue;
+        }
+
+        // More of a packet whose frame is done: skip it, reporting it unless an error already has
+        if (this->ogg_frame_done_) {
+            this->ogg_frame_done_ = !state.packet.is_end_of_packet;
+            if (!this->ogg_extra_reported_) {
+                this->ogg_extra_reported_ = true;
+                return FLAC_DECODER_ERROR_SYNC_NOT_FOUND;
+            }
+            continue;
         }
 
         // Step 2: Strip 9-byte BOS prefix byte-by-byte (streaming safe)
@@ -740,34 +772,52 @@ FLACDecoderResult FLACDecoder::decode_ogg(const uint8_t* input, size_t input_len
         if (this->decode_phase_ == DecodePhase::ERROR) {
             return result;
         }
-        // A rejected format change stops at the frame's header, mid-packet, and the rest of the
-        // packet can't be skipped: latch it under its own code rather than as a demux error
+        // A rejected format change ends the stream, unlike the frame errors below
         if (result == FLAC_DECODER_ERROR_FRAME_MISMATCH) {
             return this->set_fatal_error(result);
         }
 
-        // The demuxer assumes all offered data is consumed (it auto-advances).
-        // Each Ogg FLAC packet contains exactly one FLAC frame, so decode_native
-        // must consume all bytes: either streaming them in (NEED_MORE_DATA) or
-        // completing a frame (SUCCESS/HEADER_READY). A mismatch means data loss.
+        // Each Ogg FLAC packet contains exactly one FLAC frame, so a packet with bytes after its
+        // frame is malformed. The frame is good: return it alone, leaving the extra bytes in this
+        // call's input for the next call to report. bytes_consumed then ends at the frame however
+        // the input is chunked, so a caller at the end of its input still makes that call.
+        if (result == FLAC_DECODER_SUCCESS || result == FLAC_DECODER_STREAM_INFO_CHANGED) {
+            this->ogg_unread_bytes_ = body_len - native_consumed;
+            bytes_consumed -= this->ogg_unread_bytes_;
+            this->ogg_frame_done_ = !state.packet.is_end_of_packet;
+            this->ogg_extra_reported_ = false;
+            return result;
+        }
+        // A frame error costs only its packet: skip the rest and resume at the next one
+        if (result < 0) {
+            this->ogg_frame_done_ = !state.packet.is_end_of_packet;
+            this->ogg_extra_reported_ = true;
+            return result;
+        }
+
+        // The demuxer assumes all offered data is consumed (it auto-advances), so any other
+        // result that leaves bytes behind (HEADER_READY) loses them
         if (native_consumed != body_len) {
             return this->set_fatal_error(FLAC_DECODER_ERROR_OGG_DEMUX);
         }
 
         if (result == FLAC_DECODER_NEED_MORE_DATA) {
+            // A packet that ends before its frame does: the next packet is not the rest of it
+            if (state.packet.is_end_of_packet && this->drop_unfinished_frame()) {
+                return FLAC_DECODER_ERROR_SYNC_NOT_FOUND;
+            }
             continue;
         }
-        if (result == FLAC_DECODER_HEADER_READY) {
-            return FLAC_DECODER_HEADER_READY;
-        }
-        if (result == FLAC_DECODER_SUCCESS) {
-            return FLAC_DECODER_SUCCESS;
-        }
-        if (result == FLAC_DECODER_END_OF_STREAM) {
-            return FLAC_DECODER_END_OF_STREAM;
-        }
-        return result;  // error
+        return result;  // HEADER_READY or END_OF_STREAM
     }
+}
+
+bool FLACDecoder::drop_unfinished_frame() {
+    if (this->frame_.stage == FrameDecodeStage::IDLE) {
+        return false;
+    }
+    this->reset_frame_state();
+    return true;
 }
 #endif  // MICRO_FLAC_DISABLE_OGG
 
