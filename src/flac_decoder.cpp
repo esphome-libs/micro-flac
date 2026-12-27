@@ -720,6 +720,9 @@ FLACDecoderResult FLACDecoder::decode_ogg(const uint8_t* input, size_t input_len
             // The empty segment that ends a packet continued from the last page
             if (state.packet.is_end_of_packet) {
                 this->ogg_frame_done_ = false;
+                if (this->drop_unfinished_frame()) {
+                    return FLAC_DECODER_ERROR_SYNC_NOT_FOUND;
+                }
             }
             if (bytes_consumed < input_len) {
                 continue;
@@ -800,10 +803,22 @@ FLACDecoderResult FLACDecoder::decode_ogg(const uint8_t* input, size_t input_len
         }
 
         if (result == FLAC_DECODER_NEED_MORE_DATA) {
+            // A packet that ends before its frame does: the next packet is not the rest of it
+            if (state.packet.is_end_of_packet && this->drop_unfinished_frame()) {
+                return FLAC_DECODER_ERROR_SYNC_NOT_FOUND;
+            }
             continue;
         }
         return result;  // HEADER_READY or END_OF_STREAM
     }
+}
+
+bool FLACDecoder::drop_unfinished_frame() {
+    if (this->frame_.stage == FrameDecodeStage::IDLE) {
+        return false;
+    }
+    this->reset_frame_state();
+    return true;
 }
 #endif  // MICRO_FLAC_DISABLE_OGG
 

@@ -387,7 +387,8 @@ public:
     ///       following calls skip the rest of a failed frame's packet and decode the next one, so
     ///       advance by bytes_consumed and no further. Bytes after the frame in its packet are an
     ///       error too: the frame is output first, whole, then one call returns
-    ///       FLAC_DECODER_ERROR_SYNC_NOT_FOUND. Two errors are fatal in Ogg FLAC, as below:
+    ///       FLAC_DECODER_ERROR_SYNC_NOT_FOUND. A packet that ends before its frame does returns
+    ///       that code too, and the frame is lost. Two errors are fatal in Ogg FLAC, as below:
     ///       FLAC_DECODER_ERROR_FRAME_MISMATCH and FLAC_DECODER_ERROR_OGG_DEMUX. Two negative
     ///       codes are not errors in the stream and keep a frame pending instead:
     ///       FLAC_DECODER_STREAM_INFO_CHANGED (reconfigure for the new format) and
@@ -761,6 +762,10 @@ private:
     FLACDecoderResult decode_ogg(const uint8_t* input, size_t input_len, uint8_t* output,
                                  size_t output_size, size_t& bytes_consumed,
                                  size_t& samples_decoded, bool output_32bit);
+
+    /// @brief At the end of an Ogg packet, drop a frame that hasn't finished decoding
+    /// @return Whether there was one
+    bool drop_unfinished_frame();
 #endif
 
     FLACDecoderResult read_header(const uint8_t* buffer, size_t buffer_length,

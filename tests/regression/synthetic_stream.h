@@ -327,6 +327,7 @@ struct RunConfig {
 struct DecodeRun {
     std::vector<DecodedFrame> frames;
     std::vector<FLACDecoderResult> errors;
+    std::vector<size_t> error_frames;            // Whole frames output before each error
     std::vector<size_t> error_positions;         // Stream position after each error
     std::vector<size_t> header_ready_positions;  // Stream position after each HEADER_READY
     FLACStreamInfo header_ready_info{};          // get_stream_info() at the last HEADER_READY
@@ -501,7 +502,14 @@ inline DecodeRun run_decoder(FLACDecoder& decoder, const SyntheticStream& stream
         } else if (result == micro_flac::FLAC_DECODER_END_OF_STREAM) {
             break;
         } else if (result < 0) {
+            // A frame's samples are all output before anything after it is read
+            if (!current.channels.empty()) {
+                std::printf("FAIL: error %d in the middle of a frame's output\n",
+                            static_cast<int>(result));
+                run.invariant_violated = true;
+            }
             run.errors.push_back(result);
+            run.error_frames.push_back(run.frames.size());
             run.error_positions.push_back(pos);
         }
     }
