@@ -11,7 +11,8 @@ menu "microFLAC"
             from STREAMINFO x channels x bytes per sample (16 KB for 16-bit
             stereo in blocks of 4096). This setting controls where that
             buffer is allocated. A working buffer of 2 KB (4 KB for 32-bit
-            joint stereo) uses internal RAM unless this is "PSRAM only".
+            joint stereo) prefers internal RAM and falls back to PSRAM,
+            unless this is "PSRAM only" or "Internal RAM only".
 
         config MICRO_FLAC_PREFER_PSRAM
             bool "Prefer PSRAM, fall back to internal RAM"

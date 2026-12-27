@@ -132,7 +132,7 @@ Subframe types:
 
 Two buffers hold a frame while it is decoded:
 
-- **The working slice** (`slice_buffer_`): 512 samples of one channel (`SLICE_SAMPLES`) after up to 32 samples of history, as `int32_t`, or `int64_t` for a 33-bit side channel. Every sample passes through it several times, so `FLAC_MALLOC_SLICE` puts it in internal RAM unless the build is `PSRAM_ONLY`
+- **The working slice** (`slice_buffer_`): 512 samples of one channel (`SLICE_SAMPLES`) after up to 32 samples of history, as `int32_t`, or `int64_t` for a 33-bit side channel. Every sample passes through it several times, so `FLAC_MALLOC_SLICE` prefers internal RAM and falls back to PSRAM, unless the build is `PSRAM_ONLY` or `INTERNAL_ONLY`
 - **The frame buffer** (`frame_buffer_`): the whole frame, packed to `ceil(bps / 8)` bytes a sample and left-justified. It holds the frame until its CRC-16 has passed and all of it is output, so no sample leaves the decoder early and none is kept in the caller's buffer
 
 For each slice of a channel, `decode_residuals()` fills the slice, `restore_slice()` turns residuals into samples and keeps the last ones as the next slice's history, and `store_slice()` packs the slice into the frame buffer. The history is at full precision and from before the wasted bits are shifted back in. A Rice partition may end anywhere in a slice (`ResidualState::partition_left`), and running out of input leaves the slice as it is for the next call. The predictor is prepared once a subframe (`LpcState`).
