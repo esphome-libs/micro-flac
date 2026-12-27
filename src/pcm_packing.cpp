@@ -128,19 +128,21 @@ static void pack_24bit_row(uint8_t* output, const int32_t* samples, uint32_t cou
 }
 
 // The first channel of 3-byte stereo: 2 frames are 3 words, in which the second channel's bytes,
-// written later, become zero
-static void pack_24bit_left(uint8_t* output, const int32_t* samples, uint32_t count) {
+// written later, become zero. decorrelate_packed() reads whole words, so they must have a value.
+template <typename Shift>
+static FLAC_ALWAYS_INLINE void pack_24bit_left(uint8_t* output, const int32_t* samples,
+                                               uint32_t count, Shift shift) {
     aliased_uint32_t* out = reinterpret_cast<aliased_uint32_t*>(output);
     for (uint32_t pairs = count / 2; pairs > 0; pairs--) {
-        const uint32_t s0 = u32(samples[0]);
-        const uint32_t s1 = u32(samples[1]);
+        const uint32_t s0 = u32(samples[0]) << shift;
+        const uint32_t s1 = u32(samples[1]) << shift;
         samples += 2;
         out[0] = s0 & 0xFFFFFFU;
         out[1] = s1 << 16;
         out[2] = (s1 >> 16) & 0xFFU;
         out += 3;
     }
-    pack_bytes<3>(reinterpret_cast<uint8_t*>(out), samples, count % 2, 2, 0);
+    pack_bytes<3>(reinterpret_cast<uint8_t*>(out), samples, count % 2, 2, shift);
 }
 
 // The second one: its samples are all at odd addresses, so a 1-byte and a 2-byte store each
@@ -169,12 +171,12 @@ void pack_samples(uint8_t* output, const int32_t* samples, uint32_t count, uint3
         pack_native<int16_t>(output, samples, count, stride, shift);
     } else if (bytes_per_sample == 4) {
         pack_native<int32_t>(output, samples, count, stride, shift);
+    } else if (stride == 2 && reinterpret_cast<uintptr_t>(output) % 2 == 0) {
+        with_output_shift(shift, [=](auto s) { pack_24bit_left(output, samples, count, s); });
     } else if (shift != 0) {
         pack_bytes<3>(output, samples, count, stride, shift);
     } else if (stride == 1) {
         pack_24bit_row(output, samples, count);
-    } else if (reinterpret_cast<uintptr_t>(output) % 2 == 0) {
-        pack_24bit_left(output, samples, count);
     } else {
         pack_24bit_right(output, samples, count);
     }

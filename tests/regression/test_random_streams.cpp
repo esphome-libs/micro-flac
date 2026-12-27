@@ -402,7 +402,7 @@ bool decodes_exactly(const Stream& stream, uint32_t number) {
             length = std::min(length, stream.bytes.size() - position);
         }
         // Its own heap block, so that ASan sees a read past it
-        const std::unique_ptr<uint8_t[]> chunk(new uint8_t[length + 1]);
+        const std::unique_ptr<uint8_t[]> chunk(new uint8_t[length]);
         std::memcpy(chunk.get(), stream.bytes.data() + position, length);
 
         const size_t frames = 1 + pick(max_frames);

@@ -1373,7 +1373,7 @@ bool FLACDecoder::reserve_sample_buffers() {
     }
 
     const bool wide = this->is_wide_side(0) || this->is_wide_side(1);
-    const size_t slice_bytes = (SLICE_HISTORY + std::min<size_t>(block_capacity, SLICE_SAMPLES)) *
+    const size_t slice_bytes = (SLICE_HISTORY + std::min(block_capacity, size_t{SLICE_SAMPLES})) *
                                (wide ? sizeof(int64_t) : sizeof(int32_t));
     if (this->slice_buffer_capacity_ < slice_bytes) {
         this->free_slice_buffer();

@@ -16,6 +16,7 @@
 // PCM their contracts describe, whichever of their loops a depth, channel count, slice length and
 // alignment select, and write nothing outside the samples asked for.
 
+#include "compiler.h"
 #include "decorrelation.h"
 #include "flac_format.h"
 #include "pcm_packing.h"
@@ -168,6 +169,17 @@ bool check_decorrelation(uint32_t assignment, uint32_t bps, uint32_t count) {
     } else {
         micro_flac::pack_samples(frames, first.data(), count, 2, bytes, shift);
     }
+#if FLAC_LITTLE_ENDIAN
+    // It reads two frames of 3-byte samples as words, the second channel's bytes among them: they
+    // must not be what the allocation happened to hold
+    for (size_t i = 0; bytes == 3 && i < (static_cast<size_t>(count) & ~size_t{1}); i++) {
+        for (size_t byte = 0; byte < 3; byte++) {
+            if (frames[i * 6 + 3 + byte] == GUARD) {
+                return report("pack_samples() left bytes unwritten", bps, assignment, count);
+            }
+        }
+    }
+#endif
     micro_flac::decorrelate_packed(frames, second.data(), count, assignment, bytes, shift);
     if (actual != expected) {
         return report("decorrelate_packed()", bps, assignment, count);
