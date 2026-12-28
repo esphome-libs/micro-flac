@@ -145,17 +145,8 @@ struct BitReaderLocal {
 // (zero bytes remaining); otherwise loads as many bytes as fit into
 // bit_buffer, advances buffer_index/bytes_left, and sets bit_buffer_length.
 //
-// ESP-IDF disables jump tables by default (-fno-jump-tables), so a switch
-// statement compiles to a chain of comparisons anyway. Using explicit
-// if/else with FLAC_LIKELY on the hot path lets the compiler prioritize it.
-//
-// All paths overwrite bit_buffer with only the newly loaded bytes. Old bits
-// are NOT preserved. This is safe because both callers handle old bits
-// before calling refill:
-//   - read_uint_local() extracts old bits into its local `result` before
-//     calling refill
-//   - read_rice_sint_local() only calls refill when bit_buffer_length == 0
-//     (no old bits)
+// Overwrites bit_buffer: callers first save any unread bits, as
+// read_uint_local() does in `result` and read_rice_sint_local() in `high`.
 static FLAC_ALWAYS_INLINE bool refill_bit_buffer_local(BitReaderLocal& s) {
 #if (BIT_BUFFER_BITS == 64)
     if (FLAC_LIKELY(s.bytes_left >= 8)) {
@@ -172,52 +163,6 @@ static FLAC_ALWAYS_INLINE bool refill_bit_buffer_local(BitReaderLocal& s) {
         s.bit_buffer_length = 64;
         return false;
     }
-    if (s.bytes_left == 7) {
-        s.bit_buffer = (static_cast<uint64_t>(s.buffer[s.buffer_index]) << 48) |
-                       (static_cast<uint64_t>(s.buffer[s.buffer_index + 1]) << 40) |
-                       (static_cast<uint64_t>(s.buffer[s.buffer_index + 2]) << 32) |
-                       (static_cast<uint64_t>(s.buffer[s.buffer_index + 3]) << 24) |
-                       (static_cast<uint64_t>(s.buffer[s.buffer_index + 4]) << 16) |
-                       (static_cast<uint64_t>(s.buffer[s.buffer_index + 5]) << 8) |
-                       s.buffer[s.buffer_index + 6];
-        s.buffer_index += 7;
-        s.bit_buffer_length = 56;
-        s.bytes_left = 0;
-        return false;
-    }
-    if (s.bytes_left == 6) {
-        s.bit_buffer = (static_cast<uint64_t>(s.buffer[s.buffer_index]) << 40) |
-                       (static_cast<uint64_t>(s.buffer[s.buffer_index + 1]) << 32) |
-                       (static_cast<uint64_t>(s.buffer[s.buffer_index + 2]) << 24) |
-                       (static_cast<uint64_t>(s.buffer[s.buffer_index + 3]) << 16) |
-                       (static_cast<uint64_t>(s.buffer[s.buffer_index + 4]) << 8) |
-                       s.buffer[s.buffer_index + 5];
-        s.buffer_index += 6;
-        s.bit_buffer_length = 48;
-        s.bytes_left = 0;
-        return false;
-    }
-    if (s.bytes_left == 5) {
-        s.bit_buffer = (static_cast<uint64_t>(s.buffer[s.buffer_index]) << 32) |
-                       (static_cast<uint64_t>(s.buffer[s.buffer_index + 1]) << 24) |
-                       (static_cast<uint64_t>(s.buffer[s.buffer_index + 2]) << 16) |
-                       (static_cast<uint64_t>(s.buffer[s.buffer_index + 3]) << 8) |
-                       s.buffer[s.buffer_index + 4];
-        s.buffer_index += 5;
-        s.bit_buffer_length = 40;
-        s.bytes_left = 0;
-        return false;
-    }
-    if (s.bytes_left == 4) {
-        s.bit_buffer = (static_cast<uint64_t>(s.buffer[s.buffer_index]) << 24) |
-                       (static_cast<uint64_t>(s.buffer[s.buffer_index + 1]) << 16) |
-                       (static_cast<uint64_t>(s.buffer[s.buffer_index + 2]) << 8) |
-                       s.buffer[s.buffer_index + 3];
-        s.buffer_index += 4;
-        s.bit_buffer_length = 32;
-        s.bytes_left = 0;
-        return false;
-    }
 #else
     if (FLAC_LIKELY(s.bytes_left >= 4)) {
         s.bit_buffer = (static_cast<uint32_t>(s.buffer[s.buffer_index]) << 24) |
@@ -230,31 +175,22 @@ static FLAC_ALWAYS_INLINE bool refill_bit_buffer_local(BitReaderLocal& s) {
         return false;
     }
 #endif
-    if (s.bytes_left == 3) {
-        s.bit_buffer = (static_cast<bit_buffer_t>(s.buffer[s.buffer_index]) << 16) |
-                       (static_cast<bit_buffer_t>(s.buffer[s.buffer_index + 1]) << 8) |
-                       s.buffer[s.buffer_index + 2];
-        s.buffer_index += 3;
-        s.bit_buffer_length = 24;
-        s.bytes_left = 0;
-        return false;
+    // The last bytes of the input, too few to fill the buffer. Not unrolled: this is inlined into
+    // the hot loops, and Clang's unrolling slowed them on 64-bit hosts.
+    const size_t count = s.bytes_left;
+    if (count == 0) {
+        return true;
     }
-    if (s.bytes_left == 2) {
-        s.bit_buffer = (static_cast<bit_buffer_t>(s.buffer[s.buffer_index]) << 8) |
-                       s.buffer[s.buffer_index + 1];
-        s.buffer_index += 2;
-        s.bit_buffer_length = 16;
-        s.bytes_left = 0;
-        return false;
+    bit_buffer_t value = 0;
+    FLAC_UNROLL(1)
+    for (size_t i = 0; i < count; i++) {
+        value = (value << 8) | s.buffer[s.buffer_index + i];
     }
-    if (s.bytes_left == 1) {
-        s.bit_buffer = s.buffer[s.buffer_index];
-        s.buffer_index += 1;
-        s.bit_buffer_length = 8;
-        s.bytes_left = 0;
-        return false;
-    }
-    return true;
+    s.bit_buffer = value;
+    s.bit_buffer_length = static_cast<uint32_t>(count) * 8;
+    s.buffer_index += count;
+    s.bytes_left = 0;
+    return false;
 }
 
 // Read an unsigned integer of `num_bits` bits using only the local state
