@@ -105,6 +105,19 @@ struct FLACEncoderOptions {
     /// 43% more encode time on an ESP32-S3.
     bool lpc_stereo_search{false};
 
+    /// Largest Rice partition order tried, in [0,
+    /// FLACEncoder::MAX_RICE_PARTITION_ORDER]; 0 codes each subframe with one
+    /// Rice parameter. Partitioning (RFC 9639 SS9.2.7) gives each of up to
+    /// 2^order stretches of a subframe its own parameter. It pays off mostly
+    /// at large blocks: order 6 makes music about 1% smaller at 4096 samples,
+    /// for about 23% more encode time on an ESP32-S3 (about 11% with LPC).
+    uint8_t max_rice_partition_order{0};
+
+    /// Code a subframe whose samples all end in the same k zero bits as
+    /// (depth - k)-bit samples (RFC 9639 SS9.2.2), as with 16-bit audio in a
+    /// 24-bit stream. Costs 1-3% on an ESP32-S3.
+    bool wasted_bits{true};
+
     /// With `lpc`, how finely the window search subdivides a block, in [1,
     /// FLACEncoder::MAX_LPC_WINDOW_SUBDIVISIONS]. 1 designs one predictor per
     /// subframe, from the whole block. 2 also designs predictors from each
@@ -119,19 +132,6 @@ struct FLACEncoderOptions {
     /// (FLACEncoder::LPC_WINDOW_SEARCH_AVAILABLE): host builds have it,
     /// ESP-IDF builds only with CONFIG_MICRO_FLAC_ENCODER_ENABLE_LPC_WINDOW_SEARCH.
     uint8_t lpc_window_subdivisions{1};
-
-    /// Largest Rice partition order tried, in [0,
-    /// FLACEncoder::MAX_RICE_PARTITION_ORDER]; 0 codes each subframe with one
-    /// Rice parameter. Partitioning (RFC 9639 SS9.2.7) gives each of up to
-    /// 2^order stretches of a subframe its own parameter. It pays off mostly
-    /// at large blocks: order 6 makes music about 1% smaller at 4096 samples,
-    /// for about 23% more encode time on an ESP32-S3 (about 11% with LPC).
-    uint8_t max_rice_partition_order{0};
-
-    /// Code a subframe whose samples all end in the same k zero bits as
-    /// (depth - k)-bit samples (RFC 9639 SS9.2.2), as with 16-bit audio in a
-    /// 24-bit stream. Costs 1-3% on an ESP32-S3.
-    bool wasted_bits{true};
 };
 
 // ============================================================================

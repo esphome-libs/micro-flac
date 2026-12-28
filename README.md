@@ -306,7 +306,7 @@ Configure via ESP-IDF menuconfig (`Component config → microFLAC`) or compile f
 | ESP32-P4 PIE assembly | Enabled (ESP32-P4) | `CONFIG_MICRO_FLAC_ENABLE_RISCV_PIE_ASM` | Vector kernels for the encoder; same output, 1.7-2.4x faster on 16-bit input (1.6-2.2x before chip revision 3.0) |
 | Ogg FLAC support | Enabled | `CONFIG_MICRO_FLAC_ENABLE_OGG` / `-DMICRO_FLAC_DISABLE_OGG` | Disabling saves ~3-5 KB flash |
 | Encoder LPC | Enabled | `CONFIG_MICRO_FLAC_ENCODER_ENABLE_LPC` / `-DMICRO_FLAC_ENCODER_DISABLE_LPC` | Disabling saves ~21 KB flash (ESP32-S3); the LPC options are then ignored. `FLACEncoder::LPC_AVAILABLE` reports it |
-| Encoder LPC window search | Enabled on hosts, disabled under ESP-IDF | `CONFIG_MICRO_FLAC_ENCODER_ENABLE_LPC_WINDOW_SEARCH` / `-DMICRO_FLAC_ENCODER_ENABLE_LPC_WINDOW_SEARCH` | `lpc_window_subdivisions` is ignored without it. Enabling adds ~1.3 KB flash (ESP32-S3), and using it needs up to 1.5 KB more stack. `FLACEncoder::LPC_WINDOW_SEARCH_AVAILABLE` reports it |
+| Encoder LPC window search | Enabled on hosts, disabled under ESP-IDF | `CONFIG_MICRO_FLAC_ENCODER_ENABLE_LPC_WINDOW_SEARCH` / `-DMICRO_FLAC_ENCODER_DISABLE_LPC_WINDOW_SEARCH` | `lpc_window_subdivisions` is ignored without it. Enabling adds ~1.3 KB flash (ESP32-S3), and using it needs up to 1.5 KB more stack. `FLACEncoder::LPC_WINDOW_SEARCH_AVAILABLE` reports it |
 | Encoder Rice partitioning | Enabled | `CONFIG_MICRO_FLAC_ENCODER_ENABLE_RICE_PARTITIONS` / `-DMICRO_FLAC_ENCODER_DISABLE_RICE_PARTITIONS` | Disabling saves ~7 KB flash (ESP32-S3); `max_rice_partition_order` is then ignored. `FLACEncoder::RICE_PARTITIONS_AVAILABLE` reports it |
 
 ## Performance

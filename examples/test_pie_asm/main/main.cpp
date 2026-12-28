@@ -663,13 +663,10 @@ void test_encodes() {
         uint8_t windows;
     };
     static const Options OPTIONS[] = {
-        {"fixed", false, 0, false, 0, 1},
-        {"fixed r4", false, 0, false, 4, 1},
-        {"lpc8", true, 8, false, 0, 1},
-        {"lpc12 r6", true, 12, false, 6, 1},
+        {"fixed", false, 0, false, 0, 1},       {"fixed r4", false, 0, false, 4, 1},
+        {"lpc8", true, 8, false, 0, 1},         {"lpc12 r6", true, 12, false, 6, 1},
+        {"lpc8 windows", true, 8, false, 0, 3}, {"lpc8 search windows", true, 8, true, 4, 3},
         {"lpc8 search", true, 8, true, 0, 1},
-        {"lpc8 windows", true, 8, false, 0, 3},
-        {"lpc8 search windows", true, 8, true, 4, 3},
     };
 
     const size_t pcm_capacity = static_cast<size_t>(SIGNAL_FRAMES) * 8 * 4;
