@@ -1,0 +1,25 @@
+---
+name: Get the FLAC test files (cached)
+description: >-
+  Puts the IETF FLAC test files in test/flac-test-files, where the test suites look for them. The
+  cache key is the test repository's newest commit, so a change there is picked up on the next run.
+
+runs:
+  using: composite
+  steps:
+    - name: Get test files latest commit
+      id: ref
+      shell: bash
+      run: echo "sha=$(git ls-remote https://github.com/ietf-wg-cellar/flac-test-files.git HEAD | cut -f1)" >> "$GITHUB_OUTPUT"
+
+    - name: Cache test files
+      id: cache
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: test/flac-test-files
+        key: flac-test-files-${{ steps.ref.outputs.sha }}
+
+    - name: Clone test files
+      if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: git clone --depth 1 https://github.com/ietf-wg-cellar/flac-test-files.git test/flac-test-files

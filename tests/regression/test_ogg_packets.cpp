@@ -51,35 +51,12 @@ namespace {
 
 using namespace synthetic;  // NOLINT(google-build-using-namespace)
 
-constexpr size_t STREAMINFO_END = 4 + 4 + 34;  // "fLaC", block header, STREAMINFO
-constexpr uint8_t PAGE_CONTINUED = 0x01;       // The page starts inside a packet
-constexpr uint8_t PAGE_EOS = 0x04;             // The stream's last page
 constexpr Format STEREO_8_48K{48000, 2, 8};
 
 constexpr FLACDecoderResult EXTRA_BYTES = micro_flac::FLAC_DECODER_ERROR_SYNC_NOT_FOUND;
 constexpr FLACDecoderResult CUT_FRAME = micro_flac::FLAC_DECODER_ERROR_SYNC_NOT_FOUND;
 
 using Bytes = std::vector<uint8_t>;
-
-// A page with the given flags and lacing values, for what append_ogg_page() can't write
-void append_page(Bytes& out, uint8_t flags, uint32_t sequence, const Bytes& lacing,
-                 const Bytes& body) {
-    Bytes page = {'O', 'g', 'g', 'S', 0x00, flags};
-    page.insert(page.end(), 8, 0x00);                 // granule position
-    for (uint32_t field : {0x1234U, sequence, 0U}) {  // serial, sequence, CRC placeholder
-        for (int i = 0; i < 4; ++i) {
-            page.push_back(static_cast<uint8_t>(field >> (8 * i)));
-        }
-    }
-    page.push_back(static_cast<uint8_t>(lacing.size()));
-    page.insert(page.end(), lacing.begin(), lacing.end());
-    page.insert(page.end(), body.begin(), body.end());
-    const uint32_t crc = ogg_crc(page);
-    for (int i = 0; i < 4; ++i) {
-        page[22 + i] = static_cast<uint8_t>(crc >> (8 * i));
-    }
-    out.insert(out.end(), page.begin(), page.end());
-}
 
 // An audio packet (under 255 bytes): a frame, then any extra bytes
 struct Packet {
@@ -101,16 +78,9 @@ struct Layout {
     bool eos;  // The last page has the end-of-stream flag
 };
 
-void append_header_page(SyntheticStream& stream, const Format& streaminfo_format) {
-    const SyntheticStream native = build_stream(streaminfo_format, {});
-    Bytes first = {0x7F, 'F', 'L', 'A', 'C', 0x01, 0x00, 0x00, 0x00};
-    first.insert(first.end(), native.bytes.begin(), native.bytes.begin() + STREAMINFO_END);
-    append_ogg_page(stream.bytes, first, 0, true);
-}
-
 SyntheticStream build_ogg(const std::vector<Packet>& packets, const Layout& layout) {
     SyntheticStream stream;
-    append_header_page(stream, packets[0].format);
+    append_ogg_header(stream.bytes, build_stream(packets[0].format, {}));
     uint32_t sequence = 1;
     for (size_t start = 0; start < packets.size(); start += layout.packets_per_page) {
         const size_t end = std::min(start + layout.packets_per_page, packets.size());
@@ -127,8 +97,8 @@ SyntheticStream build_ogg(const std::vector<Packet>& packets, const Layout& layo
             stream.block_sizes.push_back(BLOCK_SIZE);
         }
         const bool last_page = end == packets.size();
-        append_page(stream.bytes, (layout.eos && last_page) ? PAGE_EOS : 0, sequence++, lacing,
-                    body);
+        append_ogg_page(stream.bytes, (layout.eos && last_page) ? PAGE_EOS : 0, sequence++, lacing,
+                        body);
     }
     return stream;
 }
@@ -281,18 +251,18 @@ Bytes make_verbatim_frame(size_t index, uint32_t samples) {
 SyntheticStream build_continued_packet(const Bytes& frame, size_t extra) {
     EXPECT(frame.size() == 255, "test frame is %zu bytes, not 255", frame.size());
     SyntheticStream stream;
-    append_header_page(stream, STEREO_8_48K);
-    append_page(stream.bytes, 0, 1, {255}, frame);
+    append_ogg_header(stream.bytes, build_stream(STEREO_8_48K, {}));
+    append_ogg_page(stream.bytes, 0, 1, {255}, frame);
     stream.frame_ends.push_back(stream.bytes.size());
     uint32_t sequence = 2;
     size_t segment = 255;
     while (segment == 255) {
         segment = std::min(extra, size_t{255});
         extra -= segment;
-        append_page(stream.bytes, PAGE_CONTINUED, sequence++, {static_cast<uint8_t>(segment)},
-                    Bytes(segment, 0x00));
+        append_ogg_page(stream.bytes, PAGE_CONTINUED, sequence++, {static_cast<uint8_t>(segment)},
+                        Bytes(segment, 0x00));
     }
-    append_ogg_page(stream.bytes, make_frame(1, STEREO_8_48K, 0, BLOCK_SIZE), sequence, false);
+    append_ogg_packet(stream.bytes, 0, sequence, make_frame(1, STEREO_8_48K, 0, BLOCK_SIZE));
     stream.frame_ends.push_back(stream.bytes.size());
     stream.formats = {STEREO_8_48K, STEREO_8_48K};
     stream.block_sizes = {LONG_FRAME_SAMPLES, BLOCK_SIZE};
@@ -304,10 +274,10 @@ SyntheticStream build_continued_packet(const Bytes& frame, size_t extra) {
 SyntheticStream build_empty_last_page(const Bytes& frame, bool eos) {
     EXPECT(frame.size() == 255, "test frame is %zu bytes, not 255", frame.size());
     SyntheticStream stream;
-    append_header_page(stream, STEREO_8_48K);
-    append_page(stream.bytes, 0, 1, {255}, frame);
+    append_ogg_header(stream.bytes, build_stream(STEREO_8_48K, {}));
+    append_ogg_page(stream.bytes, 0, 1, {255}, frame);
     stream.frame_ends.push_back(stream.bytes.size());
-    append_page(stream.bytes, eos ? (PAGE_CONTINUED | PAGE_EOS) : PAGE_CONTINUED, 2, {0}, {});
+    append_ogg_page(stream.bytes, eos ? (PAGE_CONTINUED | PAGE_EOS) : PAGE_CONTINUED, 2, {0}, {});
     stream.formats = {STEREO_8_48K};
     stream.block_sizes = {LONG_FRAME_SAMPLES};
     return stream;
