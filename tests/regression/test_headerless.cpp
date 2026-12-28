@@ -464,32 +464,6 @@ void test_block_size_checked(const RunConfig& cfg) {
     expect_frames(skipped, after, all_frames(after), cfg);
 }
 
-// MSB-first bit packing, for frames whose fields aren't byte-aligned
-class BitWriter {
-public:
-    explicit BitWriter(std::vector<uint8_t>& out) : out_(out) {}
-    void put(uint64_t value, uint32_t bits) {
-        for (uint32_t i = bits; i-- > 0;) {
-            pending_ = (pending_ << 1) | static_cast<uint32_t>((value >> i) & 1);
-            if (++pending_bits_ == 8) {
-                out_.push_back(static_cast<uint8_t>(pending_));
-                pending_ = 0;
-                pending_bits_ = 0;
-            }
-        }
-    }
-    void align() {
-        while (pending_bits_ != 0) {
-            put(0, 1);
-        }
-    }
-
-private:
-    std::vector<uint8_t>& out_;
-    uint32_t pending_ = 0;
-    uint32_t pending_bits_ = 0;
-};
-
 // A 32-bit stereo frame coded left/side: constant subframes, the side channel 33 bits wide
 std::vector<uint8_t> make_left_side_frame(size_t index, uint32_t block_size, int32_t left,
                                           int32_t right) {
@@ -500,12 +474,13 @@ std::vector<uint8_t> make_left_side_frame(size_t index, uint32_t block_size, int
         static_cast<uint8_t>(index)};
     frame.push_back(calculate_crc8(frame.data(), frame.size()));
     const int64_t side = static_cast<int64_t>(left) - right;
-    BitWriter bits(frame);
+    BitWriter bits;
     bits.put(0x00, 8);  // Constant subframe, no wasted bits
     bits.put(static_cast<uint32_t>(left), 32);
     bits.put(0x00, 8);
     bits.put(static_cast<uint64_t>(side) & ((uint64_t{1} << 33) - 1), 33);
     bits.align();
+    frame.insert(frame.end(), bits.bytes.begin(), bits.bytes.end());
     append_be(frame, update_crc16(0, frame.data(), frame.size()), 2);
     return frame;
 }

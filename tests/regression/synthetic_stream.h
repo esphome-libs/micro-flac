@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Synthetic native FLAC streams for the regression tests, and a decode loop that follows
+// Synthetic FLAC streams, native and Ogg, for the regression tests, and a decode loop that follows
 // decode()'s documented contract.
 //
 // Every frame holds constant subframes, so every byte offset and sample value is known
@@ -23,6 +23,7 @@
 
 #include "crc.h"
 #include "micro_flac/flac_decoder.h"
+#include "stream_bytes.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -37,19 +38,6 @@ using micro_flac::FLACDecoder;
 using micro_flac::FLACDecoderResult;
 using micro_flac::FLACStreamInfo;
 using micro_flac::update_crc16;
-
-// Failures counted by EXPECT; each test program defines it
-extern int g_failures;
-
-#define EXPECT(cond, ...)                                    \
-    do {                                                     \
-        if (!(cond)) {                                       \
-            std::printf("FAIL %s:%d: ", __func__, __LINE__); \
-            std::printf(__VA_ARGS__);                        \
-            std::printf("\n");                               \
-            ++synthetic::g_failures;                         \
-        }                                                    \
-    } while (0)
 
 constexpr uint32_t BLOCK_SIZE = 192;  // Block size code 1, every frame's unless given
 constexpr uint8_t STREAMINFO_MD5_BYTE = 0xA5;
@@ -118,12 +106,6 @@ inline uint8_t block_size_code(uint32_t block_size) {
         }
     }
     return 0;
-}
-
-inline void append_be(std::vector<uint8_t>& out, uint64_t value, size_t num_bytes) {
-    for (size_t i = 0; i < num_bytes; ++i) {
-        out.push_back(static_cast<uint8_t>(value >> (8 * (num_bytes - 1 - i))));
-    }
 }
 
 // The constant value of channel `ch` in frame `index`, scaled to fit the bit depth
@@ -197,20 +179,10 @@ inline SyntheticStream build_stream(const Format& streaminfo_format,
     SyntheticStream stream;
     std::vector<uint8_t>& out = stream.bytes;
     out.insert(out.end(), {'f', 'L', 'a', 'C'});
-    out.push_back(0x80);  // last metadata block | STREAMINFO
-    append_be(out, 34, 3);
-    append_be(out, BLOCK_SIZE, 2);  // min block size
-    append_be(out, BLOCK_SIZE, 2);  // max block size
-    append_be(out, 0, 6);           // min/max frame size unknown
-    // sample_rate(20) | channels-1(3) | bps-1(5) | total_samples(36)
-    const uint64_t packed = (static_cast<uint64_t>(streaminfo_format.sample_rate) << 44) |
-                            (static_cast<uint64_t>(streaminfo_format.channels - 1) << 41) |
-                            (static_cast<uint64_t>(streaminfo_format.bits_per_sample - 1) << 36) |
-                            STREAMINFO_TOTAL_SAMPLES;
-    append_be(out, packed, 8);
-    for (size_t i = 0; i < 16; ++i) {
-        out.push_back(STREAMINFO_MD5_BYTE);
-    }
+    const std::vector<uint8_t> streaminfo = streaminfo_block(
+        {BLOCK_SIZE, BLOCK_SIZE, streaminfo_format.sample_rate, streaminfo_format.channels,
+         streaminfo_format.bits_per_sample, STREAMINFO_TOTAL_SAMPLES, STREAMINFO_MD5_BYTE});
+    out.insert(out.end(), streaminfo.begin(), streaminfo.end());
     for (const Format& format : frames) {
         const size_t i = stream.formats.size();
         append_frame(stream, format, i < code0_fields.size() ? code0_fields[i] : 0);
@@ -233,63 +205,26 @@ inline SyntheticStream build_headerless(const std::vector<Format>& frames,
 }
 
 #ifndef MICRO_FLAC_DISABLE_OGG
-// Ogg page CRC-32: polynomial 0x04C11DB7, no reflection, zero init, computed with the
-// CRC field zeroed
-inline uint32_t ogg_crc(const std::vector<uint8_t>& data) {
-    uint32_t crc = 0;
-    for (uint8_t byte : data) {
-        crc ^= static_cast<uint32_t>(byte) << 24;
-        for (int bit = 0; bit < 8; ++bit) {
-            crc = (crc & 0x80000000U) ? (crc << 1) ^ 0x04C11DB7U : crc << 1;
-        }
-    }
-    return crc;
+// The first page of a build_stream() stream in Ogg FLAC: the mapping's first packet, which
+// carries "fLaC" and the STREAMINFO block
+inline void append_ogg_header(std::vector<uint8_t>& out, const SyntheticStream& native) {
+    std::vector<uint8_t> packet = {0x7F, 'F', 'L', 'A', 'C', 0x01, 0x00, 0x00, 0x00};
+    packet.insert(packet.end(), native.bytes.begin(), native.bytes.begin() + STREAMINFO_END);
+    append_ogg_packet(out, PAGE_BOS, 0, packet);
 }
 
-// One packet (under 255 bytes: one lacing value) per page, granule position 0
-inline void append_ogg_page(std::vector<uint8_t>& out, const std::vector<uint8_t>& packet,
-                            uint32_t sequence, bool first) {
-    if (packet.size() >= 255) {
-        std::printf("FAIL: a %zu-byte Ogg packet needs more than one lacing value\n",
-                    packet.size());
-        ++g_failures;
-        return;
-    }
-    std::vector<uint8_t> page = {'O', 'g', 'g', 'S', 0x00, static_cast<uint8_t>(first ? 0x02 : 0)};
-    page.insert(page.end(), 8, 0x00);                 // granule position
-    for (uint32_t field : {0x1234U, sequence, 0U}) {  // serial, sequence, CRC placeholder
-        for (int i = 0; i < 4; ++i) {
-            page.push_back(static_cast<uint8_t>(field >> (8 * i)));
-        }
-    }
-    page.push_back(1);  // one segment
-    page.push_back(static_cast<uint8_t>(packet.size()));
-    page.insert(page.end(), packet.begin(), packet.end());
-
-    const uint32_t crc = ogg_crc(page);
-    for (int i = 0; i < 4; ++i) {
-        page[22 + i] = static_cast<uint8_t>(crc >> (8 * i));
-    }
-    out.insert(out.end(), page.begin(), page.end());
-}
-
-// A build_stream() stream in Ogg FLAC: the mapping's first packet carries "fLaC" and the
-// STREAMINFO block, then each frame takes a packet and page of its own. Each frame ends at
-// its page's end; frame_payload is cleared, since no frame header error is expected in it.
+// A build_stream() stream in Ogg FLAC, each frame in a packet and page of its own. Each frame
+// ends at its page's end; frame_payload is cleared, since no frame header error is expected in it.
 inline SyntheticStream to_ogg(const SyntheticStream& native) {
-    constexpr size_t STREAMINFO_END = 4 + 4 + 34;  // "fLaC", block header, STREAMINFO
-    std::vector<uint8_t> first = {0x7F, 'F', 'L', 'A', 'C', 0x01, 0x00, 0x00, 0x00};
-    first.insert(first.end(), native.bytes.begin(), native.bytes.begin() + STREAMINFO_END);
-
     SyntheticStream ogg = native;
     ogg.bytes.clear();
     ogg.frame_payload.clear();
-    append_ogg_page(ogg.bytes, first, 0, true);
+    append_ogg_header(ogg.bytes, native);
     size_t start = STREAMINFO_END;
     for (size_t i = 0; i < native.frame_ends.size(); ++i) {
         const std::vector<uint8_t> frame(native.bytes.begin() + start,
                                          native.bytes.begin() + native.frame_ends[i]);
-        append_ogg_page(ogg.bytes, frame, static_cast<uint32_t>(i + 1), false);
+        append_ogg_packet(ogg.bytes, 0, static_cast<uint32_t>(i + 1), frame);
         start = native.frame_ends[i];
         ogg.frame_ends[i] = ogg.bytes.size();
     }

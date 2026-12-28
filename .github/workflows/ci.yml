@@ -188,20 +188,8 @@ jobs:
       - name: Make binary executable
         run: chmod +x build/flac_to_wav
 
-      - name: Get test files latest commit
-        id: test-files-ref
-        run: echo "sha=$(git ls-remote https://github.com/ietf-wg-cellar/flac-test-files.git HEAD | cut -f1)" >> "$GITHUB_OUTPUT"
-
-      - name: Cache test files
-        id: cache-test-files
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: test/flac-test-files
-          key: flac-test-files-${{ steps.test-files-ref.outputs.sha }}
-
-      - name: Clone test files
-        if: steps.cache-test-files.outputs.cache-hit != 'true'
-        run: git clone --depth 1 https://github.com/ietf-wg-cellar/flac-test-files.git test/flac-test-files
+      - name: Get the FLAC test files
+        uses: ./.github/actions/flac-test-files
 
       - name: Install ffmpeg and flac
         uses: ./.github/actions/apt-packages
@@ -211,8 +199,9 @@ jobs:
       - name: Run tests
         run: python3 host_examples/flac_to_wav/test_flac_decoder.py --categories subset,uncommon --build-dir build ${{ matrix.args }}
 
-  # Every compile-time switch combination round-trips: a build without a
-  # feature must still encode everything else correctly.
+  # Every compile-time switch combination runs the unit tests (which adapt to what a
+  # build leaves out) and round-trips: a build without a feature must still encode
+  # everything else correctly.
   encoder-test:
     name: "Test: FLAC encode (LPC=${{ matrix.lpc }}, partitions=${{ matrix.partitions }})"
     runs-on: ubuntu-26.04
@@ -230,20 +219,17 @@ jobs:
       - name: Initialize library submodules
         run: git submodule update --init --depth 1 lib/micro-ogg-demuxer
 
-      - name: Get test files latest commit
-        id: test-files-ref
-        run: echo "sha=$(git ls-remote https://github.com/ietf-wg-cellar/flac-test-files.git HEAD | cut -f1)" >> "$GITHUB_OUTPUT"
+      - name: Build and run unit tests
+        run: |
+          cmake -B build-encoder -DENABLE_WERROR=ON \
+            -DMICRO_FLAC_ENCODER_ENABLE_LPC=${{ matrix.lpc }} \
+            -DMICRO_FLAC_ENCODER_ENABLE_RICE_PARTITIONS=${{ matrix.partitions }} \
+            tests/encoder
+          cmake --build build-encoder -j"$(nproc)"
+          ctest --test-dir build-encoder --output-on-failure
 
-      - name: Cache test files
-        id: cache-test-files
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: test/flac-test-files
-          key: flac-test-files-${{ steps.test-files-ref.outputs.sha }}
-
-      - name: Clone test files
-        if: steps.cache-test-files.outputs.cache-hit != 'true'
-        run: git clone --depth 1 https://github.com/ietf-wg-cellar/flac-test-files.git test/flac-test-files
+      - name: Get the FLAC test files
+        uses: ./.github/actions/flac-test-files
 
       - name: Install ffmpeg and flac
         uses: ./.github/actions/apt-packages
@@ -264,8 +250,8 @@ jobs:
       - name: Run round-trip tests
         run: python3 host_examples/wav_to_flac/test_flac_encoder.py
 
-  # Synthetic-stream tests of the decoder's streaming contract: error recovery and
-  # mid-stream format changes, at several chunk sizes, under ASan/UBSan.
+  # The decoder's tests on synthetic streams and of its internal functions, under
+  # ASan/UBSan.
   decoder-regression:
     name: Decoder regression tests
     runs-on: ubuntu-26.04
@@ -283,38 +269,6 @@ jobs:
           cmake -B build-regression -DENABLE_WERROR=ON tests/regression
           cmake --build build-regression -j"$(nproc)"
           ctest --test-dir build-regression --output-on-failure
-
-  # The encoder's compile-time switches, each with its unit tests (which adapt to
-  # what a build leaves out).
-  encoder-switches:
-    name: "Encoder switches: LPC=${{ matrix.lpc }}"
-    runs-on: ubuntu-26.04
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        lpc: ['ON', 'OFF']
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          submodules: false
-
-      - name: Initialize library submodules
-        run: git submodule update --init --depth 1 lib/micro-ogg-demuxer
-
-      - name: Build and run unit tests
-        run: |
-          for partitions in ON OFF; do
-            echo "::group::RICE_PARTITIONS=$partitions"
-            dir="build-$partitions"
-            cmake -B "$dir" -DENABLE_WERROR=ON \
-              -DMICRO_FLAC_ENCODER_ENABLE_LPC=${{ matrix.lpc }} \
-              -DMICRO_FLAC_ENCODER_ENABLE_RICE_PARTITIONS="$partitions" \
-              tests/encoder
-            cmake --build "$dir" -j"$(nproc)"
-            ctest --test-dir "$dir" --output-on-failure
-            echo "::endgroup::"
-          done
 
   # Code that only embedded targets compile, forced on in host builds:
   # - The leading-zero counts of RISC-V without Zbb: the Rice decoder's byte
@@ -345,20 +299,8 @@ jobs:
       - name: Initialize library submodules
         run: git submodule update --init --depth 1 lib/micro-ogg-demuxer
 
-      - name: Get test files latest commit
-        id: test-files-ref
-        run: echo "sha=$(git ls-remote https://github.com/ietf-wg-cellar/flac-test-files.git HEAD | cut -f1)" >> "$GITHUB_OUTPUT"
-
-      - name: Cache test files
-        id: cache-test-files
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: test/flac-test-files
-          key: flac-test-files-${{ steps.test-files-ref.outputs.sha }}
-
-      - name: Clone test files
-        if: steps.cache-test-files.outputs.cache-hit != 'true'
-        run: git clone --depth 1 https://github.com/ietf-wg-cellar/flac-test-files.git test/flac-test-files
+      - name: Get the FLAC test files
+        uses: ./.github/actions/flac-test-files
 
       - name: Install ffmpeg and flac
         uses: ./.github/actions/apt-packages
@@ -549,7 +491,6 @@ jobs:
       - build
       - test
       - encoder-test
-      - encoder-switches
       - embedded-paths
       - decoder-regression
       - fuzz

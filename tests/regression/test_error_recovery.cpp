@@ -43,6 +43,7 @@
 
 #include "crc.h"
 #include "micro_flac/flac_decoder.h"
+#include "stream_bytes.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -55,19 +56,11 @@ using micro_flac::FLACDecoder;
 using micro_flac::FLACDecoderResult;
 using micro_flac::update_crc16;
 
+int synthetic::g_failures = 0;
+
 namespace {
 
-int g_failures = 0;
-
-#define EXPECT(cond, ...)                                    \
-    do {                                                     \
-        if (!(cond)) {                                       \
-            std::printf("FAIL %s:%d: ", __func__, __LINE__); \
-            std::printf(__VA_ARGS__);                        \
-            std::printf("\n");                               \
-            ++g_failures;                                    \
-        }                                                    \
-    } while (0)
+using namespace synthetic;  // NOLINT(google-build-using-namespace)
 
 constexpr uint32_t BLOCK_SIZE = 192;
 constexpr uint32_t LARGE_BLOCK_SIZE = 256;
@@ -75,7 +68,6 @@ constexpr uint32_t SAMPLE_RATE = 44100;
 constexpr size_t NUM_FRAMES = 5;
 constexpr int16_t FRAME_VALUES[NUM_FRAMES] = {0x1234, 0x2345, 0x3456, 0x4567, 0x5678};
 constexpr size_t STREAMINFO_HEADER = 4;  // after "fLaC"
-constexpr size_t STREAMINFO_END = STREAMINFO_HEADER + 4 + 34;
 
 // How the coded frame number in a synthetic frame header is encoded
 enum class CodedNumberVariant {
@@ -97,12 +89,6 @@ struct SyntheticStream {
     std::vector<uint8_t> bytes;
     size_t frame_offsets[NUM_FRAMES + 1]{};  // last entry = end of stream
 };
-
-void append_be(std::vector<uint8_t>& out, uint64_t value, size_t num_bytes) {
-    for (size_t i = 0; i < num_bytes; ++i) {
-        out.push_back(static_cast<uint8_t>(value >> (8 * (num_bytes - 1 - i))));
-    }
-}
 
 void append_frame(std::vector<uint8_t>& out, uint32_t frame_number, int16_t value,
                   CodedNumberVariant variant, uint32_t block_size) {
@@ -154,40 +140,23 @@ std::vector<uint8_t> padding_block(bool last) {
     return out;
 }
 
-std::vector<uint8_t> streaminfo_block(uint32_t block_size, bool last) {
-    std::vector<uint8_t> out;
-    out.push_back(last ? 0x80 : 0x00);  // last-block flag | type 0 (STREAMINFO)
-    append_be(out, 34, 3);
-
-    append_be(out, block_size, 2);  // min block size
-    append_be(out, block_size, 2);  // max block size
-    append_be(out, 0, 3);           // min frame size (unknown)
-    append_be(out, 0, 3);           // max frame size (unknown)
-    // sample_rate(20) | channels-1(3) | bps-1(5) | total_samples(36)
-    // The channels-1 term is a literal 0 (mono), kept spelled out so the OR chain lines
-    // up one-to-one with the bit-layout comment above.
-    // cppcheck-suppress badBitmaskCheck
-    uint64_t packed = (static_cast<uint64_t>(SAMPLE_RATE) << 44) | (0ULL << 41) | (15ULL << 36) |
-                      (NUM_FRAMES * block_size);
-    append_be(out, packed, 8);
-    for (size_t i = 0; i < 16; ++i) {
-        out.push_back(0x00);  // MD5 unknown
-    }
-    return out;
+std::vector<uint8_t> mono_streaminfo(uint32_t block_size, bool last) {
+    return streaminfo_block(
+        {block_size, block_size, SAMPLE_RATE, 1, 16, uint64_t{NUM_FRAMES} * block_size, 0}, last);
 }
 
 std::vector<std::vector<uint8_t>> metadata_blocks(MetadataLayout layout, uint32_t block_size) {
     switch (layout) {
         case MetadataLayout::PADDING_FIRST:
-            return {padding_block(false), streaminfo_block(block_size, true)};
+            return {padding_block(false), mono_streaminfo(block_size, true)};
         case MetadataLayout::DUPLICATE_STREAMINFO:
-            return {streaminfo_block(block_size, false), streaminfo_block(block_size, true)};
+            return {mono_streaminfo(block_size, false), mono_streaminfo(block_size, true)};
         case MetadataLayout::NO_STREAMINFO:
             return {padding_block(true)};
         case MetadataLayout::STREAMINFO_ONLY:
             break;
     }
-    return {streaminfo_block(block_size, true)};
+    return {mono_streaminfo(block_size, true)};
 }
 
 SyntheticStream build_stream(CodedNumberVariant first_frame_variant,
@@ -211,40 +180,6 @@ SyntheticStream build_stream(CodedNumberVariant first_frame_variant,
 }
 
 #ifndef MICRO_FLAC_DISABLE_OGG
-// Ogg page CRC-32: polynomial 0x04C11DB7, no reflection, zero init, computed with the
-// CRC field zeroed
-uint32_t ogg_crc(const std::vector<uint8_t>& data) {
-    uint32_t crc = 0;
-    for (uint8_t byte : data) {
-        crc ^= static_cast<uint32_t>(byte) << 24;
-        for (int bit = 0; bit < 8; ++bit) {
-            crc = (crc & 0x80000000U) ? (crc << 1) ^ 0x04C11DB7U : crc << 1;
-        }
-    }
-    return crc;
-}
-
-// One packet (under 255 bytes) per page, granule position 0
-void append_ogg_page(std::vector<uint8_t>& out, const std::vector<uint8_t>& packet,
-                     uint32_t sequence, bool first) {
-    std::vector<uint8_t> page = {'O', 'g', 'g', 'S', 0x00, static_cast<uint8_t>(first ? 0x02 : 0)};
-    page.insert(page.end(), 8, 0x00);                 // granule position
-    for (uint32_t field : {0x1234U, sequence, 0U}) {  // serial, sequence, CRC placeholder
-        for (int i = 0; i < 4; ++i) {
-            page.push_back(static_cast<uint8_t>(field >> (8 * i)));
-        }
-    }
-    page.push_back(1);  // one segment
-    page.push_back(static_cast<uint8_t>(packet.size()));
-    page.insert(page.end(), packet.begin(), packet.end());
-
-    const uint32_t crc = ogg_crc(page);
-    for (int i = 0; i < 4; ++i) {
-        page[22 + i] = static_cast<uint8_t>(crc >> (8 * i));
-    }
-    out.insert(out.end(), page.begin(), page.end());
-}
-
 // The Ogg FLAC header pages only: the mapping's first packet carries "fLaC" and the first
 // metadata block, and each later block takes a packet of its own
 std::vector<uint8_t> build_ogg_header(MetadataLayout layout) {
@@ -255,9 +190,9 @@ std::vector<uint8_t> build_ogg_header(MetadataLayout layout) {
     first.insert(first.end(), blocks[0].begin(), blocks[0].end());
 
     std::vector<uint8_t> out;
-    append_ogg_page(out, first, 0, true);
+    append_ogg_packet(out, PAGE_BOS, 0, first);
     for (size_t i = 1; i < blocks.size(); ++i) {
-        append_ogg_page(out, blocks[i], static_cast<uint32_t>(i), false);
+        append_ogg_packet(out, 0, static_cast<uint32_t>(i), blocks[i]);
     }
     return out;
 }

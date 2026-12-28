@@ -24,12 +24,14 @@
 #include "crc.h"
 #include "flac_format.h"
 #include "micro_flac/flac_decoder.h"
+#include "stream_bytes.h"
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <iterator>
 #include <memory>
 #include <random>
 #include <vector>
@@ -38,6 +40,7 @@ namespace {
 
 using micro_flac::FLACDecoder;
 using micro_flac::FLACDecoderResult;
+using synthetic::BitWriter;
 
 constexpr uint32_t STREAMS_PER_RUN = 700;
 constexpr uint32_t DECODES_PER_STREAM = 4;
@@ -60,38 +63,12 @@ int64_t random_bits(uint32_t bits) {  // Signed, 1-64 bits
     return static_cast<int64_t>(word) >> (64 - bits);
 }
 
-class BitWriter {
-public:
-    void put(uint64_t value, uint32_t bits) {
-        for (uint32_t i = bits; i-- > 0;) {
-            this->byte_ = static_cast<uint8_t>((this->byte_ << 1) | ((value >> i) & 1));
-            if (++this->bits_ == 8) {
-                this->bytes.push_back(this->byte_);
-                this->bits_ = 0;
-            }
-        }
+void put_unary(BitWriter& out, uint32_t zeros) {
+    for (; zeros >= 32; zeros -= 32) {
+        out.put(0, 32);
     }
-    void put_signed(int64_t value, uint32_t bits) {
-        this->put(static_cast<uint64_t>(value), bits);
-    }
-    void put_unary(uint32_t zeros) {
-        for (; zeros >= 32; zeros -= 32) {
-            this->put(0, 32);
-        }
-        this->put(1, zeros + 1);
-    }
-    void align() {
-        while (this->bits_ != 0) {
-            this->put(0, 1);
-        }
-    }
-
-    std::vector<uint8_t> bytes;
-
-private:
-    uint8_t byte_ = 0;
-    uint32_t bits_ = 0;
-};
+    out.put(1, zeros + 1);
+}
 
 using Samples = std::vector<int64_t>;
 
@@ -185,7 +162,7 @@ void write_partition(BitWriter& out, const int64_t* residuals, uint32_t count, b
     for (uint32_t i = 0; i < count; i++) {
         const uint64_t code = residuals[i] < 0 ? static_cast<uint64_t>(-2 * residuals[i] - 1)
                                                : static_cast<uint64_t>(2 * residuals[i]);
-        out.put_unary(static_cast<uint32_t>(code >> param));
+        put_unary(out, static_cast<uint32_t>(code >> param));
         out.put(code, param);
     }
 }
@@ -224,7 +201,7 @@ void write_subframe(BitWriter& out, Samples samples, uint32_t depth) {
     out.put(predictor.type, 7);
     out.put(wasted != 0 ? 1 : 0, 1);
     if (wasted != 0) {
-        out.put_unary(wasted - 1);
+        put_unary(out, wasted - 1);
     }
     if (predictor.type == micro_flac::SUBFRAME_TYPE_CONSTANT) {
         out.put_signed(samples[0], depth);
@@ -360,22 +337,10 @@ Stream random_stream() {
     stream.channels = pick(3) != 0 ? 2 : 1 + pick(8);
     stream.depth = pick(6) == 0 ? 4 + pick(29) : pick_from(DEPTHS);
 
-    BitWriter out;
-    for (const uint8_t byte : micro_flac::MAGIC_BYTES) {
-        out.put(byte, 8);
-    }
-    out.put(0x80, 8);  // The last metadata block, STREAMINFO
-    out.put(micro_flac::STREAMINFO_SIZE, 24);
-    out.put(16, 16);
-    out.put(MAX_BLOCK_SIZE, 16);
-    out.put(0, 48);
-    out.put(44100, 20);
-    out.put(stream.channels - 1, 3);
-    out.put(stream.depth - 1, 5);
-    out.put(0, 36);
-    out.put(0, 64);
-    out.put(0, 64);
-    stream.bytes = out.bytes;
+    stream.bytes.assign(std::begin(micro_flac::MAGIC_BYTES), std::end(micro_flac::MAGIC_BYTES));
+    const std::vector<uint8_t> streaminfo = synthetic::streaminfo_block(
+        {16, MAX_BLOCK_SIZE, 44100, stream.channels, stream.depth, 0, 0});
+    stream.bytes.insert(stream.bytes.end(), streaminfo.begin(), streaminfo.end());
     const uint32_t frames = 1 + pick(2);
     for (uint32_t i = 0; i < frames; i++) {
         append_frame(stream, i, pick(3) == 0 ? 1 + pick(1200) : pick_from(BLOCK_SIZES));

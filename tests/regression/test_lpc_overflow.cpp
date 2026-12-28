@@ -38,6 +38,7 @@
 #include "crc.h"
 #include "lpc.h"
 #include "micro_flac/flac_decoder.h"
+#include "stream_bytes.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -50,19 +51,11 @@ using micro_flac::FLACDecoder;
 using micro_flac::FLACDecoderResult;
 using micro_flac::update_crc16;
 
+int synthetic::g_failures = 0;
+
 namespace {
 
-int g_failures = 0;
-
-#define EXPECT(cond, ...)                                    \
-    do {                                                     \
-        if (!(cond)) {                                       \
-            std::printf("FAIL %s:%d: ", __func__, __LINE__); \
-            std::printf(__VA_ARGS__);                        \
-            std::printf("\n");                               \
-            ++g_failures;                                    \
-        }                                                    \
-    } while (0)
+using namespace synthetic;  // NOLINT(google-build-using-namespace)
 
 constexpr uint32_t BLOCK_SIZE = 64;
 constexpr uint32_t SAMPLE_RATE = 44100;
@@ -70,36 +63,6 @@ constexpr uint32_t MAX_PRECISION = 15;
 constexpr int32_t MAX_COEF = (1 << (MAX_PRECISION - 1)) - 1;  // 16383
 constexpr int32_t MAX_ESCAPED_RESIDUAL = (1 << 30) - 1;       // 31-bit escape
 constexpr uint32_t ESCAPE_BITS_MAX = 31;
-
-class BitWriter {
-public:
-    void put(uint64_t value, uint32_t bits) {
-        for (uint32_t i = bits; i-- > 0;) {
-            this->acc_ = static_cast<uint8_t>((this->acc_ << 1) | ((value >> i) & 1));
-            if (++this->num_bits_ == 8) {
-                this->bytes_.push_back(this->acc_);
-                this->acc_ = 0;
-                this->num_bits_ = 0;
-            }
-        }
-    }
-    void put_signed(int64_t value, uint32_t bits) {
-        this->put(static_cast<uint64_t>(value), bits);
-    }
-    void align() {
-        while (this->num_bits_ != 0) {
-            this->put(0, 1);
-        }
-    }
-    std::vector<uint8_t>& bytes() {
-        return this->bytes_;
-    }
-
-private:
-    std::vector<uint8_t> bytes_;
-    uint8_t acc_ = 0;
-    uint32_t num_bits_ = 0;
-};
 
 struct LpcCase {
     const char* name = nullptr;
@@ -112,12 +75,6 @@ struct LpcCase {
     uint32_t residual_bits = 0;   // escape width; 0 codes all-zero residuals
     int32_t residual = 0;         // every residual's value
 };
-
-void append_be(std::vector<uint8_t>& out, uint64_t value, size_t num_bytes) {
-    for (size_t i = 0; i < num_bytes; ++i) {
-        out.push_back(static_cast<uint8_t>(value >> (8 * (num_bytes - 1 - i))));
-    }
-}
 
 void write_lpc_subframe(BitWriter& bw, const LpcCase& c, uint32_t subframe_bps) {
     const uint32_t order = static_cast<uint32_t>(c.coefs.size());
@@ -146,17 +103,9 @@ void write_lpc_subframe(BitWriter& bw, const LpcCase& c, uint32_t subframe_bps) 
 std::vector<uint8_t> build_stream(const LpcCase& c) {
     const uint32_t channels = c.wide_side ? 2 : 1;
     std::vector<uint8_t> out = {'f', 'L', 'a', 'C'};
-    out.push_back(0x80);  // last metadata block | STREAMINFO
-    append_be(out, 34, 3);
-    append_be(out, BLOCK_SIZE, 2);  // min block size
-    append_be(out, BLOCK_SIZE, 2);  // max block size
-    append_be(out, 0, 6);           // min/max frame size unknown
-    // sample_rate(20) | channels-1(3) | bps-1(5) | total_samples(36)
-    const uint64_t packed = (static_cast<uint64_t>(SAMPLE_RATE) << 44) |
-                            (static_cast<uint64_t>(channels - 1) << 41) |
-                            (static_cast<uint64_t>(c.bits_per_sample - 1) << 36) | BLOCK_SIZE;
-    append_be(out, packed, 8);
-    out.insert(out.end(), 16, 0x00);  // MD5 unknown
+    const std::vector<uint8_t> streaminfo = streaminfo_block(
+        {BLOCK_SIZE, BLOCK_SIZE, SAMPLE_RATE, channels, c.bits_per_sample, BLOCK_SIZE, 0});
+    out.insert(out.end(), streaminfo.begin(), streaminfo.end());
 
     BitWriter bw;
     bw.put(0xFFF8, 16);              // sync + fixed block size strategy
@@ -167,7 +116,7 @@ std::vector<uint8_t> build_stream(const LpcCase& c) {
     bw.put(0, 1);
     bw.put(0, 8);               // frame number 0
     bw.put(BLOCK_SIZE - 1, 8);  // block size - 1
-    bw.put(calculate_crc8(bw.bytes().data(), bw.bytes().size()), 8);
+    bw.put(calculate_crc8(bw.bytes.data(), bw.bytes.size()), 8);
 
     if (c.wide_side) {
         bw.put(0, 8);                  // left: CONSTANT subframe
@@ -177,9 +126,9 @@ std::vector<uint8_t> build_stream(const LpcCase& c) {
         write_lpc_subframe(bw, c, c.bits_per_sample);
     }
     bw.align();
-    bw.put(update_crc16(0, bw.bytes().data(), bw.bytes().size()), 16);
+    bw.put(update_crc16(0, bw.bytes.data(), bw.bytes.size()), 16);
 
-    out.insert(out.end(), bw.bytes().begin(), bw.bytes().end());
+    out.insert(out.end(), bw.bytes.begin(), bw.bytes.end());
     return out;
 }
 
