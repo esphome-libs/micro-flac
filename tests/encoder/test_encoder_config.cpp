@@ -1380,8 +1380,8 @@ void check_lpc() {
     // tone in half of each block or a third, with noise in the rest, and two
     // tones around noise, which only the block without its middle third fits.
     // A build or a depth without the search must ignore the option. (With one
-    // Rice parameter per subframe the noise hides the gain, so a build without
-    // partitioning only has to encode.)
+    // Rice parameter per subframe the noise hides the gain, so in a build
+    // without partitioning the search only has to change the output.)
     struct Stretches {
         const char* name;
         double tones[6];
@@ -1418,6 +1418,8 @@ void check_lpc() {
                     ok = ok && out[1] == out[0] && out[2] == out[0];
                 } else if (FLACEncoder::RICE_PARTITIONS_AVAILABLE) {
                     ok = ok && saved(1) >= s.saved[0] && saved(2) >= s.saved[1];
+                } else {
+                    ok = ok && out[2] != out[0];
                 }
                 char label[128];
                 std::snprintf(label, sizeof(label), "%u-bit %u ch %s: windows 1-3 (%zu, %zu, %zu)",
