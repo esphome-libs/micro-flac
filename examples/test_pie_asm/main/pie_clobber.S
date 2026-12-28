@@ -23,6 +23,8 @@
  * ESP32-S3's UA_STATE from `value`.
  */
 
+#include "xtensa/pie_kernels_xtensa.h"
+
 #if defined(__riscv_xespv) || defined(__riscv_xesppie)
 
     .text
@@ -55,7 +57,7 @@ test_pie_clobber:
 
 #endif  /* __riscv_xespv || __riscv_xesppie */
 
-#if defined(__XTENSA__)
+#if (FLAC_PIE_XTENSA == 1)
 
     .text
     .global test_pie_clobber
@@ -83,4 +85,4 @@ test_pie_clobber:
     retw
     .size   test_pie_clobber, .-test_pie_clobber
 
-#endif  /* __XTENSA__ */
+#endif  /* FLAC_PIE_XTENSA */

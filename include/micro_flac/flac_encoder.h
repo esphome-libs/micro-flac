@@ -141,8 +141,11 @@ struct FLACEncoderOptions {
  *          multiple streams concurrently, create a separate encoder for each
  *          thread.
  *
+ * @warning With the PIE assembly kernels (on by default on the ESP32-S3 and
+ *          ESP32-P4), encode() and finish() must not be called from an ISR.
+ *
  * @note The encoder never allocates; its working memory is the object itself
- *       (about 2.1 KB), plus up to about 4.3 KB of task stack inside
+ *       (about 2.1 KB), plus up to about 4.5 KB of task stack inside
  *       encode() and finish(). The constructor always succeeds, and an
  *       unsupported configuration is reported by the first write_header(),
  *       encode() or finish() call as FLAC_ENCODER_ERROR_BAD_CONFIG. To
