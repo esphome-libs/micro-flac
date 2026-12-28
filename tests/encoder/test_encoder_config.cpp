@@ -1412,20 +1412,16 @@ void check_lpc() {
                             static_cast<double>(out[w].size())) /
                            (4096.0 * 3.0 * channels);
                 };
-                const char* expected = "encode";
                 bool ok = !out[0].empty() && !out[1].empty() && !out[2].empty();
                 // cppcheck-suppress knownConditionTrueFalse -- depends on the build
                 if (!FLACEncoder::LPC_WINDOW_SEARCH_AVAILABLE || beyond_lpc_depth(bits)) {
-                    expected = "ignored";
                     ok = ok && out[1] == out[0] && out[2] == out[0];
                 } else if (FLACEncoder::RICE_PARTITIONS_AVAILABLE) {
-                    expected = "smaller";
                     ok = ok && saved(1) >= s.saved[0] && saved(2) >= s.saved[1];
                 }
                 char label[128];
-                std::snprintf(label, sizeof(label), "%u-bit %u ch %s: windows %s (%zu, %zu, %zu)",
-                              bits, channels, s.name, expected, out[0].size(), out[1].size(),
-                              out[2].size());
+                std::snprintf(label, sizeof(label), "%u-bit %u ch %s: windows 1-3 (%zu, %zu, %zu)",
+                              bits, channels, s.name, out[0].size(), out[1].size(), out[2].size());
                 check_true(label, ok);
             }
         }
