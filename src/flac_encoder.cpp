@@ -24,6 +24,7 @@
 #include "rice_partitions.h"
 #include "riscv/pie_kernels.h"  // IWYU pragma: keep (contents only visible on ESP32-P4 builds)
 #include "subframe_coding.h"
+#include "xtensa/pie_kernels_xtensa.h"  // IWYU pragma: keep (contents only visible on ESP32-S3 builds)
 
 #include <cstdint>
 #include <cstring>
@@ -317,8 +318,20 @@ FLAC_NOINLINE ChannelAnalysis finish_analysis(const uint64_t (&sums)[MAX_FIXED_O
 
 #if (FLAC_PIE_ENABLED == 1)
 
-// Vectors scan_chunk() takes per kernel call, whose differences go on its stack
-constexpr uint32_t PIE_SCAN_VECTORS = 16;
+// Move each order's four lanes into the scan's 64-bit sums
+void empty_lanes(SignalScan& scan, uint32_t (&lanes)[MAX_FIXED_ORDER + 2][PIE_VECTOR_SAMPLES]) {
+    for (uint32_t order = 0; order <= MAX_FIXED_ORDER; order++) {
+        for (uint32_t& lane : lanes[order]) {
+#ifdef MICRO_FLAC_PIE_TEST_SWITCH
+            if (lane >= (UINT32_MAX >> (32 - FLAC_PIE_LANE_BITS))) {
+                micro_flac_pie_lane_full = true;
+            }
+#endif
+            scan.sum[order] += lane;
+            lane = 0;
+        }
+    }
+}
 
 // scan_range() over the PIE kernel, also ORing the chunk's samples [0, end)
 // into `bits` (or_samples()). Samples before the first 16-byte boundary and
@@ -327,6 +340,7 @@ constexpr uint32_t PIE_SCAN_VECTORS = 16;
 FLAC_NOINLINE void scan_chunk(SignalScan& scan, const int32_t* chunk, uint32_t begin, uint32_t end,
                               uint32_t bps, uint32_t& bits) {
     const uint32_t sum_chunk = sum_chunk_samples(bps);
+    const uint32_t lane_vectors = sum_chunk >> (32 - FLAC_PIE_LANE_BITS);
     uint32_t seen = bits;
     uint32_t i = begin;
     const uint32_t head = pie_head_samples(chunk + i, end - i);
@@ -335,24 +349,29 @@ FLAC_NOINLINE void scan_chunk(SignalScan& scan, const int32_t* chunk, uint32_t b
     }
     scan_range(scan, chunk, i, i + head, sum_chunk);
     i += head;
-    alignas(PIE_VECTOR_BYTES) int32_t diff[PIE_SCAN_VECTORS * PIE_VECTOR_SAMPLES];
+    alignas(PIE_VECTOR_BYTES) int32_t diff[FLAC_PIE_SCAN_VECTORS * PIE_VECTOR_SAMPLES];
+    // Each order's sum as four lanes, then the OR of the samples. A lane sums
+    // one magnitude per vector, each below 2^(bps + 3), so sum_chunk vectors
+    // keep it within 32 bits (sum_chunk_samples()), and half as many within 31.
+    // The lanes are emptied as rarely as that allows: after every kernel call,
+    // it cost the ESP32-S3 16% on 16-bit input.
+    alignas(PIE_VECTOR_BYTES) uint32_t lanes[MAX_FIXED_ORDER + 2][PIE_VECTOR_SAMPLES] = {};
+    uint32_t summed = 0;  // Vectors in the lanes
     while (end - i >= PIE_VECTOR_SAMPLES) {
-        // A lane sums one magnitude per vector, each below 2^(bps + 3), so
-        // sum_chunk vectors keep it within 32 bits (sum_chunk_samples())
         uint32_t vectors = (end - i) / PIE_VECTOR_SAMPLES;
-        vectors = (vectors > sum_chunk) ? sum_chunk : vectors;
-        vectors = (vectors > PIE_SCAN_VECTORS) ? PIE_SCAN_VECTORS : vectors;
-        // Each order's sum as four lanes, then the OR of the samples
-        alignas(PIE_VECTOR_BYTES) uint32_t lanes[MAX_FIXED_ORDER + 2][PIE_VECTOR_SAMPLES] = {};
-        micro_flac_pie_scan(chunk + i, diff, vectors, scan.prev, &lanes[0][0]);
-        for (uint32_t order = 0; order <= MAX_FIXED_ORDER; order++) {
-            for (const uint32_t lane : lanes[order]) {
-                scan.sum[order] += lane;  // In 64 bits: the four together can pass 32
-            }
+        vectors = (vectors > lane_vectors) ? lane_vectors : vectors;
+        vectors = (vectors > FLAC_PIE_SCAN_VECTORS) ? FLAC_PIE_SCAN_VECTORS : vectors;
+        if (summed + vectors > lane_vectors) {
+            empty_lanes(scan, lanes);
+            summed = 0;
         }
-        seen |= lanes[MAX_FIXED_ORDER + 1][0] | lanes[MAX_FIXED_ORDER + 1][1] |
-                lanes[MAX_FIXED_ORDER + 1][2] | lanes[MAX_FIXED_ORDER + 1][3];
+        micro_flac_pie_scan(chunk + i, diff, vectors, scan.prev, &lanes[0][0]);
+        summed += vectors;
         i += vectors * PIE_VECTOR_SAMPLES;
+    }
+    empty_lanes(scan, lanes);
+    for (const uint32_t lane : lanes[MAX_FIXED_ORDER + 1]) {
+        seen |= lane;
     }
     for (uint32_t j = i; j < end; j++) {
         seen |= static_cast<uint32_t>(chunk[j]);

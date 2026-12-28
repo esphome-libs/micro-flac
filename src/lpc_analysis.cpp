@@ -495,10 +495,10 @@ FLAC_ALWAYS_INLINE void correlate_pair_64(const int32_t* w, uint32_t len, uint32
 
 #if (FLAC_PIE_ENABLED == 1)
 
-// The PIE kernels (riscv/lpc_analysis_pie.S) work on 16-bit samples in
-// blocks of eight, which the narrow path's windowed samples always are and
-// its signals are up to 16 bits deep. They read a 16-bit copy of a work
-// buffer, [history, piece], laid out so the piece starts on a vector
+// The PIE kernels (lpc_analysis_pie.S, lpc_analysis_pie_xtensa.S) work on
+// 16-bit samples in blocks of eight, which the narrow path's windowed samples
+// always are and its signals are up to 16 bits deep. They read a 16-bit copy
+// of a work buffer, [history, piece], laid out so the piece starts on a vector
 // boundary: four unused samples, the LPC_MAX_ORDER of history, the piece,
 // zeros to the end of its last block, and a block the kernels load but do
 // not use.

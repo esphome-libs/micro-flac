@@ -6,3 +6,8 @@ idf_component_register(
     PRIV_INCLUDE_DIRS "${CMAKE_CURRENT_LIST_DIR}/../../../src"
     EMBED_FILES "../../decode_benchmark/main/clip_16bit.flac"
 )
+
+# -DBENCHMARK_SECONDS=<n> keeps only the clip's first n seconds, for modules with less PSRAM
+if(BENCHMARK_SECONDS)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE "BENCHMARK_SECONDS=${BENCHMARK_SECONDS}")
+endif()

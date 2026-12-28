@@ -19,8 +19,11 @@
  *
  * Leaves every PIE register a task can write changed: the eight vector
  * registers from the 128 bytes at `bytes` (16-byte aligned), the accumulators
- * zeroed, and SAR, SAR_BYTES, the FFT bit width and CFG from `value`.
+ * zeroed, and SAR, SAR_BYTES, the FFT bit width and the ESP32-P4's CFG or the
+ * ESP32-S3's UA_STATE from `value`.
  */
+
+#include "xtensa/pie_kernels_xtensa.h"
 
 #if defined(__riscv_xespv) || defined(__riscv_xesppie)
 
@@ -53,3 +56,33 @@ test_pie_clobber:
     .size   test_pie_clobber, .-test_pie_clobber
 
 #endif  /* __riscv_xespv || __riscv_xesppie */
+
+#if (FLAC_PIE_XTENSA == 1)
+
+    .text
+    .global test_pie_clobber
+    .type   test_pie_clobber, @function
+    .align  4
+test_pie_clobber:
+    entry   a1, 16
+    ee.vld.128.ip   q0, a2, 16
+    ee.vld.128.ip   q1, a2, 16
+    ee.vld.128.ip   q2, a2, 16
+    ee.vld.128.ip   q3, a2, 16
+    ee.vld.128.ip   q4, a2, 16
+    ee.vld.128.ip   q5, a2, 16
+    ee.vld.128.ip   q6, a2, 16
+    ee.vld.128.ip   q7, a2, 16
+    ee.zero.qacc
+    ee.zero.accx
+    ssr     a3
+    wur.sar_byte    a3
+    wur.fft_bit_width   a3
+    wur.ua_state_0  a3
+    wur.ua_state_1  a3
+    wur.ua_state_2  a3
+    wur.ua_state_3  a3
+    retw
+    .size   test_pie_clobber, .-test_pie_clobber
+
+#endif  /* FLAC_PIE_XTENSA */
