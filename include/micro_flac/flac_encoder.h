@@ -117,6 +117,21 @@ struct FLACEncoderOptions {
     /// (depth - k)-bit samples (RFC 9639 SS9.2.2), as with 16-bit audio in a
     /// 24-bit stream. Costs 1-3% on an ESP32-S3.
     bool wasted_bits{true};
+
+    /// With `lpc`, how finely the window search subdivides a block, in [1,
+    /// FLACEncoder::MAX_LPC_WINDOW_SUBDIVISIONS]. 1 designs one predictor per
+    /// subframe, from the whole block. 2 also designs predictors from each
+    /// half of the block and from the block without each half, and 3 from
+    /// its thirds as well, keeping the one that codes smallest (much as
+    /// reference flac's subdivide_tukey does). With order 12,
+    /// `lpc_stereo_search` and partition order 6 it makes 16-bit music about
+    /// 0.2% smaller and 24-bit 0.5-0.6%, for 1.5-2 times the encode time at 2
+    /// and 2-3 times at 3; on `lpc` alone it gains 0.1% at most. Needs up to
+    /// 1.5 KB more stack. Validated whenever `lpc` is set, then ignored in a
+    /// build without the window search
+    /// (FLACEncoder::LPC_WINDOW_SEARCH_AVAILABLE): host builds have it,
+    /// ESP-IDF builds only with CONFIG_MICRO_FLAC_ENCODER_ENABLE_LPC_WINDOW_SEARCH.
+    uint8_t lpc_window_subdivisions{1};
 };
 
 // ============================================================================
@@ -146,11 +161,10 @@ struct FLACEncoderOptions {
  *
  * @note The encoder never allocates; its working memory is the object itself
  *       (about 2.1 KB), plus up to about 4.5 KB of task stack inside
- *       encode() and finish(). The constructor always succeeds, and an
- *       unsupported configuration is reported by the first write_header(),
- *       encode() or finish() call as FLAC_ENCODER_ERROR_BAD_CONFIG. To
- *       change the format or options, call reset(format, options) rather
- *       than constructing a new encoder.
+ *       encode() and finish(), or 5.4 KB with the LPC window search. The constructor always
+ * succeeds, and an unsupported configuration is reported by the first write_header(), encode() or
+ * finish() call as FLAC_ENCODER_ERROR_BAD_CONFIG. To change the format or options, call
+ * reset(format, options) rather than constructing a new encoder.
  *
  * @note Input is unpacked into a buffer inside the object a chunk at a time,
  *       and every format takes the same path.
@@ -221,6 +235,9 @@ public:
     /// @brief Largest FLACEncoderOptions::max_lpc_order accepted
     static constexpr uint8_t MAX_LPC_ORDER = 12;
 
+    /// @brief Largest FLACEncoderOptions::lpc_window_subdivisions accepted
+    static constexpr uint8_t MAX_LPC_WINDOW_SUBDIVISIONS = 3;
+
     /// @brief Largest FLACEncoderOptions::max_rice_partition_order accepted
     static constexpr uint8_t MAX_RICE_PARTITION_ORDER = 6;
 
@@ -243,6 +260,16 @@ public:
     static constexpr uint8_t MAX_LPC_BITS_PER_SAMPLE = 0;
 #else
     static constexpr uint8_t MAX_LPC_BITS_PER_SAMPLE = 24;
+#endif
+
+    /// @brief Whether this build includes the LPC window search
+    ///
+    /// Without it (MICRO_FLAC_ENCODER_DISABLE_LPC_WINDOW_SEARCH, or no LPC),
+    /// FLACEncoderOptions::lpc_window_subdivisions is validated, then ignored.
+#if defined(MICRO_FLAC_ENCODER_DISABLE_LPC_WINDOW_SEARCH) || defined(MICRO_FLAC_ENCODER_DISABLE_LPC)
+    static constexpr bool LPC_WINDOW_SEARCH_AVAILABLE = false;
+#else
+    static constexpr bool LPC_WINDOW_SEARCH_AVAILABLE = true;
 #endif
 
     /// @brief Whether this build includes Rice partitioning

@@ -122,6 +122,12 @@ else()
     if(NOT MICRO_FLAC_ENCODER_ENABLE_LPC)
         target_compile_definitions(micro_flac PUBLIC MICRO_FLAC_ENCODER_DISABLE_LPC)
     endif()
+    option(MICRO_FLAC_ENCODER_ENABLE_LPC_WINDOW_SEARCH
+           "Enable the encoder's LPC window search (FLACEncoderOptions::lpc_window_subdivisions)"
+           ON)
+    if(NOT MICRO_FLAC_ENCODER_ENABLE_LPC_WINDOW_SEARCH)
+        target_compile_definitions(micro_flac PUBLIC MICRO_FLAC_ENCODER_DISABLE_LPC_WINDOW_SEARCH)
+    endif()
     option(MICRO_FLAC_ENCODER_ENABLE_RICE_PARTITIONS
            "Enable encoder Rice partitioning (FLACEncoderOptions::max_rice_partition_order)" ON)
     if(NOT MICRO_FLAC_ENCODER_ENABLE_RICE_PARTITIONS)

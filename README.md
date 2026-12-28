@@ -28,7 +28,7 @@ A FLAC (Free Lossless Audio Codec) decoder and encoder optimized for ESP32 embed
 - **Stereo decorrelation**: Each frame takes the cheapest of the four channel assignments
 - **Wasted-bits detection**: 16-bit audio in a 24-bit stream codes nearly as small as a 16-bit stream
 - **PIE vector assembly**: On ESP32-S3 and ESP32-P4 the encoder's loops run on the PIE extension, 1.5-2.4x faster on 16-bit input
-- **No buffering, no allocation**: `encode()` reads one block straight from the caller's buffer; all working memory is the ~2.1 KB object plus up to ~4.5 KB of task stack
+- **No buffering, no allocation**: `encode()` reads one block straight from the caller's buffer; all working memory is the ~2.1 KB object plus up to ~4.5 KB of task stack (5.4 KB with the LPC window search)
 - **Finished stream header**: After `finish()`, a same-size header carrying the total sample count and frame-size range can overwrite the first
 
 ## Quick Start
@@ -254,6 +254,7 @@ With a nonzero limit, a `fLaC` stream behind other data (such as an ID3v2 tag) i
   - `lpc` (default off): also try linear prediction on each subframe, keeping it where it is estimated smaller. Typically 7-9% smaller on 16-bit music. Streams of 17-24 bits need more than 32-bit arithmetic, which is much slower on an ESP32 (see [Encoding Performance](#encoding-performance)). Streams of 25-32 bits ignore it and use the fixed predictors only.
   - `max_lpc_order` (1-12, default 8): the highest LPC order tried. Orders 4, 8 and 12 come out about 6.8%, 8.6% and 9% smaller than the fixed predictors alone.
   - `lpc_stereo_search` (default off): with `lpc` on stereo, choose each frame's channel assignment after designing LPC for all four candidates (left, right, mid, side) rather than from the fixed predictors. Typically 0.01-0.25% smaller (median about 0.06%), up to about 0.5%.
+  - `lpc_window_subdivisions` (1-3, default 1): with `lpc`, also design predictors from each half of the block (2) and each third (3), and from the block without each of those, keeping the cheapest, much as reference `flac`'s `subdivide_tukey` does. With order 12, the stereo search and partitions, 0.2% smaller at 16 bits and 0.5-0.6% at 24, for 1.5 to 3 times the encode time; on `lpc` alone it gains 0.1% at most. In host builds; an ESP-IDF build needs `CONFIG_MICRO_FLAC_ENCODER_ENABLE_LPC_WINDOW_SEARCH` and ignores it otherwise (`FLACEncoder::LPC_WINDOW_SEARCH_AVAILABLE`).
   - `max_rice_partition_order` (0-6, default 0): split each subframe's residuals into up to 2^order partitions with their own Rice parameters. About 1% smaller at block size 4096, 0.3% at 1152.
   - `wasted_bits` (default on): code a subframe whose samples all end in the same k zero bits k bits shallower (RFC 9639 §9.2.2), as with 16-bit audio in a 24-bit stream.
 
@@ -305,6 +306,7 @@ Configure via ESP-IDF menuconfig (`Component config → microFLAC`) or compile f
 | ESP32-P4 PIE assembly | Enabled (ESP32-P4) | `CONFIG_MICRO_FLAC_ENABLE_RISCV_PIE_ASM` | Vector kernels for the encoder; same output, 1.7-2.4x faster on 16-bit input (1.6-2.2x before chip revision 3.0) |
 | Ogg FLAC support | Enabled | `CONFIG_MICRO_FLAC_ENABLE_OGG` / `-DMICRO_FLAC_DISABLE_OGG` | Disabling saves ~3-5 KB flash |
 | Encoder LPC | Enabled | `CONFIG_MICRO_FLAC_ENCODER_ENABLE_LPC` / `-DMICRO_FLAC_ENCODER_DISABLE_LPC` | Disabling saves ~21 KB flash (ESP32-S3); the LPC options are then ignored. `FLACEncoder::LPC_AVAILABLE` reports it |
+| Encoder LPC window search | Enabled on hosts, disabled under ESP-IDF | `CONFIG_MICRO_FLAC_ENCODER_ENABLE_LPC_WINDOW_SEARCH` / `-DMICRO_FLAC_ENCODER_DISABLE_LPC_WINDOW_SEARCH` | `lpc_window_subdivisions` is ignored without it. Enabling adds ~1.3 KB flash (ESP32-S3), and using it needs up to 1.5 KB more stack. `FLACEncoder::LPC_WINDOW_SEARCH_AVAILABLE` reports it |
 | Encoder Rice partitioning | Enabled | `CONFIG_MICRO_FLAC_ENCODER_ENABLE_RICE_PARTITIONS` / `-DMICRO_FLAC_ENCODER_DISABLE_RICE_PARTITIONS` | Disabling saves ~7 KB flash (ESP32-S3); `max_rice_partition_order` is then ignored. `FLACEncoder::RICE_PARTITIONS_AVAILABLE` reports it |
 
 ## Performance
@@ -361,6 +363,15 @@ A chip before revision 3.0, at 360 MHz, runs most of the same kernels: the defau
 
 On a typical music corpus LPC gains more (7-9%) than on this clip. A desktop CPU encodes some 40-200 times faster. LPC on 24-bit audio needs more than 32-bit arithmetic, hence its lower speed. The 16-bit vector multipliers do not cover it, nor the stereo search's 17-bit side channel.
 
+On a host the encoder can trade time for size as reference `flac -8` does. Two minutes each of 18 music tracks (12 at 16 bits, 6 at 24) on one core, with `lpc` order 12, `lpc_stereo_search` and `max_rice_partition_order` 6, timing the whole `wav_to_flac` and `flac` commands (`flac` 1.5.0 on the M1, 1.4.2 on the i5):
+
+| Settings | 16-bit size | Apple M1 Max | Core i5-4590 | 24-bit size | Apple M1 Max | Core i5-4590 |
+| -------- | ----------- | ------------ | ------------ | ----------- | ------------ | ------------ |
+| `lpc_window_subdivisions` 1 | 54.19% | 1.7 s | 5.3 s | 57.05% | 2.4 s | 7.0 s |
+| `lpc_window_subdivisions` 2 | 54.10% | 2.5 s | 9.7 s | 56.77% | 3.6 s | 13.3 s |
+| `lpc_window_subdivisions` 3 | 54.08% | 3.3 s | 14.5 s | 56.70% | 4.9 s | 19.8 s |
+| `flac -8` | 54.12% | 5.1 s | 9.4 s | 56.69% | 7.2 s | 15.1 s |
+
 ### Memory Usage
 
 | Allocation | Size | Notes |
@@ -370,7 +381,7 @@ On a typical music corpus LPC gains more (7-9%) than on this clip. A desktop CPU
 | Decoder working buffer | Up to 2.1 KB; 4.3 KB for 32-bit joint stereo | Prefers internal RAM, falls back to PSRAM; "PSRAM only" and "Internal RAM only" apply to it too |
 | Metadata blocks | Variable | Configurable per type |
 | Output buffer | `max_block_size × channels × bytes_per_sample` | Allocated by user |
-| Encoder object | ~2.1 KB | Stack or heap. `encode()` itself needs up to about 1.6 KB of task stack, 2.3 KB with partitioning, 3.4 KB with LPC, or 4.3 KB with the stereo search (ESP32-S3). The PIE kernels add up to about 0.3 KB to the first figure on an ESP32-P4 and up to 0.5 KB on an ESP32-S3, where the stereo search needs 0.2 KB more too. From a task's first encode FreeRTOS pins it to its core. An ESP32-P4 also keeps the task's PIE registers (about 0.2 KB) on its stack once another task uses PIE too |
+| Encoder object | ~2.1 KB | Stack or heap. `encode()` itself needs up to about 1.6 KB of task stack, 2.3 KB with partitioning, 3.4 KB with LPC, or 4.3 KB with the stereo search (ESP32-S3); the LPC window search adds 1.5 KB to the LPC figure and 0.9 KB to the last. The PIE kernels add up to about 0.3 KB to the first figure on an ESP32-P4 and up to 0.5 KB on an ESP32-S3, where the stereo search needs 0.2 KB more too. From a task's first encode FreeRTOS pins it to its core. An ESP32-P4 also keeps the task's PIE registers (about 0.2 KB) on its stack once another task uses PIE too |
 | Encoder output buffer | `get_max_output_bytes()` | Allocated by user; fits one worst-case frame |
 | Encoder input | One block (`get_input_block_bytes()`) | The caller's buffer, unpacked a chunk at a time |
 
@@ -503,7 +514,7 @@ Override `FLAC_MALLOC` and `FLAC_FREE` at compile time (`-DFLAC_MALLOC=my_custom
 - **Streamable subset is up to the caller**: Block sizes above 16384, or above 4608 at 48 kHz or below, bit depths other than 8/12/16/20/24, and sample rates no frame header code can carry (above 65535 Hz, other than multiples of 10 up to 655350 Hz and whole kHz up to 255 kHz; these are read from STREAMINFO) fall outside RFC 9639's streamable subset (§7), which a strict subset-only decoder may refuse. The defaults are within it
 - **Encoder writes no MD5 signature**: STREAMINFO's MD5 is left zeroed ("unknown"). The caller can hash the input and patch the digest into the finished header, as `wav_to_flac` does
 - **Encoder output is native FLAC only**: No Ogg FLAC container, seektables, or Vorbis comments
-- **Encoder assembly covers 16-bit LPC only**: The ESP32-S3's and ESP32-P4's PIE kernels speed up fixed predictors up to 24 bits and Rice coding at every depth, but LPC only for samples of up to 16 bits. The original ESP32 and the other RISC-V chips run C++
+- **Encoder assembly covers 16-bit LPC only**: The ESP32-S3's and ESP32-P4's PIE kernels speed up fixed predictors up to 24 bits and Rice coding at every depth (not on an ESP32-P4 before revision 3.0), but LPC only for samples of up to 16 bits. The original ESP32 and the other RISC-V chips run C++
 
 ## License
 

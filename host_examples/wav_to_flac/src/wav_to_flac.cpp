@@ -248,6 +248,7 @@ struct Args {
     uint32_t block_size = DEFAULT_BLOCK_SIZE;
     bool lpc = false;
     bool lpc_stereo_search = false;
+    uint8_t lpc_window_subdivisions = 1;
     uint8_t max_lpc_order = FLACEncoderOptions{}.max_lpc_order;
     uint8_t max_rice_partition_order = 0;
     bool wasted_bits = FLACEncoderOptions{}.wasted_bits;
@@ -299,6 +300,23 @@ bool parse_args(int argc, const char* const argv[], Args& args) {
             args.lpc = true;  // Setting an order implies --lpc
             args.max_lpc_order = static_cast<uint8_t>(value);
             arg_idx += 2;
+        } else if (std::strcmp(arg, "--lpc-windows") == 0) {
+            if (arg_idx + 1 >= argc) {
+                std::fprintf(stderr, "Error: --lpc-windows requires a value\n");
+                return false;
+            }
+            char* end = nullptr;
+            const long value = std::strtol(argv[arg_idx + 1], &end, 10);
+            if (end == argv[arg_idx + 1] || *end != '\0' || value < 1 ||
+                value > FLACEncoder::MAX_LPC_WINDOW_SUBDIVISIONS) {
+                std::fprintf(stderr, "Error: invalid --lpc-windows '%s' (must be 1-%u)\n",
+                             argv[arg_idx + 1],
+                             static_cast<unsigned>(FLACEncoder::MAX_LPC_WINDOW_SUBDIVISIONS));
+                return false;
+            }
+            args.lpc = true;  // Searching windows implies --lpc
+            args.lpc_window_subdivisions = static_cast<uint8_t>(value);
+            arg_idx += 2;
         } else if (std::strcmp(arg, "--partition-order") == 0) {
             if (arg_idx + 1 >= argc) {
                 std::fprintf(stderr, "Error: --partition-order requires a value\n");
@@ -326,7 +344,8 @@ bool parse_args(int argc, const char* const argv[], Args& args) {
     if (argc - arg_idx != 2) {
         std::fprintf(stderr,
                      "Usage: %s [--block-size N] [--lpc] [--lpc-order N] [--lpc-stereo-search] "
-                     "[--partition-order N] [--no-wasted-bits] <input.wav> <output.flac>\n",
+                     "[--lpc-windows N] [--partition-order N] [--no-wasted-bits] <input.wav> "
+                     "<output.flac>\n",
                      argv[0]);
         return false;
     }
@@ -387,6 +406,7 @@ int main(int argc, char* argv[]) {  // NOLINT(bugprone-exception-escape)
     options.lpc = args.lpc;
     options.max_lpc_order = args.max_lpc_order;
     options.lpc_stereo_search = args.lpc_stereo_search;
+    options.lpc_window_subdivisions = args.lpc_window_subdivisions;
     options.max_rice_partition_order = args.max_rice_partition_order;
     options.wasted_bits = args.wasted_bits;
 

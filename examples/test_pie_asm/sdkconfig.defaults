@@ -22,3 +22,6 @@ CONFIG_ESP_CONSOLE_UART_BAUDRATE=115200
 
 # Compiler optimizations
 CONFIG_COMPILER_OPTIMIZATION_PERF=y
+
+# The LPC window search, so its rows of the encode test run
+CONFIG_MICRO_FLAC_ENCODER_ENABLE_LPC_WINDOW_SEARCH=y
