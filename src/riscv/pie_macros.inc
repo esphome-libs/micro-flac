@@ -35,3 +35,25 @@
     andi    \tmp, \tmp, 8
     csrs    mstatus, \tmp
 .endm
+
+/*
+ * Repeat the instructions that follow, up to and including the one at \end,
+ * \count >= 1 times; pie_loop_end, with the same \count, goes right after
+ * that one. A hardware loop where the chip has a working one (see
+ * pie_kernels.h), else a branch that counts \count down to zero. Local
+ * label 9 is the macros'.
+ */
+.macro pie_loop count, end
+#if (FLAC_PIE_EARLY_CHIP == 1)
+9:
+#else
+    esp.lp.setup    0, \count, \end
+#endif
+.endm
+
+.macro pie_loop_end count
+#if (FLAC_PIE_EARLY_CHIP == 1)
+    addi    \count, \count, -1
+    bnez    \count, 9b
+#endif
+.endm

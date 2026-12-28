@@ -58,12 +58,12 @@ menu "microFLAC"
 
     config MICRO_FLAC_ENABLE_RISCV_PIE_ASM
         bool "Enable ESP32-P4 PIE assembly optimizations"
-        depends on IDF_TARGET_ESP32P4 && !ESP32P4_SELECTS_REV_LESS_V3
+        depends on IDF_TARGET_ESP32P4
         default y
         help
             Enable assembly optimizations for the ESP32-P4's PIE vector
-            extension (Xespv) in the encoder, for chip revision 3.0 and
-            later. The encoder's output is the same either way.
+            extension in the encoder. The encoder's output is the same
+            either way.
 
             A task that encodes uses the PIE coprocessor, so FreeRTOS
             pins it to its core and keeps its PIE registers on its

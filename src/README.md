@@ -37,7 +37,7 @@ Files are named for the FLAC concept they handle. A concept both directions touc
 - `subframe_coding.h` / `subframe_coding.cpp` - What the subframe coders share: `PackedSignal` (a subframe's signal, read from the packed input a chunk at a time), Pass A's `ChannelAnalysis`, the fixed predictors' difference cascade, Rice code estimation and emission, Pass B's size bound, and the subframe header writers
 - `rice_partitions.h` / `rice_partitions.cpp` - Rice partitioning (see [Rice partitioning](#rice-partitioning) below); compiled out with `MICRO_FLAC_ENCODER_DISABLE_RICE_PARTITIONS`
 - `lpc_analysis.h` / `lpc_analysis.cpp` - LPC analysis on `int32_t` sample arrays: windowed autocorrelation, predictor design, and the residual kernel, all in integer arithmetic (see [LPC Subframes](#lpc-subframes) below). Nothing here knows about `PackedSignal` or the bitstream
-- `riscv/pie_kernels.h`, `riscv/fixed_predictor_pie.S`, `riscv/lpc_analysis_pie.S`, `riscv/rice_coding_pie.S`, `riscv/pcm_unpacking_pie.S` - The encoder's loops in ESP32-P4 PIE assembly (chip revision 3.0 and later; see [ESP32-P4 PIE Kernels](#esp32-p4-pie-kernels) below)
+- `riscv/pie_kernels.h`, `riscv/fixed_predictor_pie.S`, `riscv/lpc_analysis_pie.S`, `riscv/rice_coding_pie.S`, `riscv/pcm_unpacking_pie.S` - The encoder's loops in ESP32-P4 PIE assembly (see [ESP32-P4 PIE Kernels](#esp32-p4-pie-kernels) below)
 
 ### Utilities
 
@@ -190,14 +190,14 @@ With `FLACEncoderOptions::wasted_bits`, a subframe whose samples all end in the 
 
 ### ESP32-P4 PIE Kernels
 
-On an ESP32-P4 built for chip revision 3.0 or later (Kconfig `MICRO_FLAC_ENABLE_RISCV_PIE_ASM`), the encoder's loops run in assembly on the PIE vector extension. `riscv/pie_kernels.h` declares the kernels with their contracts and lists what one may use; the C++ that calls them sits beside the loops they replace, behind `#if (FLAC_PIE_ENABLED == 1)`. Every kernel computes exactly what its C++ loop does, so the output is unchanged.
+On an ESP32-P4 (Kconfig `MICRO_FLAC_ENABLE_RISCV_PIE_ASM`), the encoder's loops run in assembly on the PIE vector extension. `riscv/pie_kernels.h` declares the kernels with their contracts and lists what one may use; the C++ that calls them sits beside the loops they replace, behind `#if (FLAC_PIE_ENABLED == 1)`. Every kernel computes exactly what its C++ loop does, so the output is unchanged.
 
 | Kernel | Replaces |
 | ------ | -------- |
 | `micro_flac_pie_scan` | Pass A's magnitude sums for fixed orders 0-4 (`scan_range()`), four samples a vector |
 | `micro_flac_pie_cascade` | Pass B's fixed-predictor differences |
 | `micro_flac_pie_mid_side` | Deriving mid/side from left/right |
-| `micro_flac_pie_write_rice`, `_rice_codes`, `_write_codes` | `write_rice_block()` |
+| `micro_flac_pie_write_rice`, `_rice_codes`, `_write_codes` | `write_rice_block()` (chip revision 3.0 and later) |
 | `micro_flac_pie_window`, `_narrow`, `_correlate` | The narrow path's windowed autocorrelation, on 16-bit copies |
 | `micro_flac_pie_lpc_residual_sum`, `_lpc_residuals` | LPC residual pricing and emission for samples of up to 16 bits |
 | `micro_flac_pie_unpack_16bit_channel`, `_24bit_channel` | `unpack_channel()` |
@@ -208,6 +208,7 @@ What shapes the C++ around them:
 - **16-bit multipliers only**: PIE multiplies 16x16 bits. The LPC kernels therefore cover samples of up to 16 bits (not a 17-bit side channel, and not the wide path), accumulate in the wide QACC lanes, and report when a residual left 16 bits so the caller redoes that piece in C++.
 - **Rice codes in two steps**: for k of 1-15 on a vector boundary, one kernel computes a batch of codes and lengths four at a time and a second only places them, storing 32 bits at a time. Mid-word, the writer reads back the bytes it already wrote to the current aligned word, so up to three bytes before the write position must be the caller's output. Codes longer than a word go back to `write_rice()`.
 - **Small batches**: the scan's and the Rice writer's scratch buffers are on the stack, so each takes a batch (`PIE_SCAN_VECTORS`, `FLAC_PIE_RICE_BATCH`) sized for the stack an encode may use rather than for the last few percent of speed.
+- **Early chips**: before revision 3.0 the vector instructions have other encodings, the hardware loop can drop iterations, and shifts round by a mode in the CFG register, which ESP-IDF does not save per task. The same source covers both: `pie_loop` (`riscv/pie_macros.inc`) becomes a counted branch, and shifts only drop bits already cleared, so the mode cannot matter. That costs the LPC residual kernels 4 to 8 instructions per eight samples. Turning interrupts off around them instead was no faster and kept them off for up to 50 us; suspending the scheduler made LPC encodes up to 15% slower.
 
 `examples/test_pie_asm` checks each kernel against a C++ reference on the chip and compares whole encodes with the kernels switched off and on, while a second task that uses PIE preempts it. Its "off" still runs this C++, with every kernel call skipped; that the result also matches a build without the kernels is what `encode_benchmark`'s output hashes show.
 

@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// PIE Assembly Correctness Test (ESP32-P4, chip revision 3.0 or later)
+// PIE Assembly Correctness Test (ESP32-P4)
 //
 // The encoder's PIE kernels must produce exactly the bytes the code they
 // replace does. This test:
@@ -263,6 +263,8 @@ void test_channel_unpack_24bit_kernel() {
     }
 }
 
+#if (FLAC_PIE_RICE_ENABLED == 1)
+
 // write_rice_block() through the assembly loop against its C++ loop, on
 // residuals whose magnitudes range from far below 2^k to far above, so codes
 // of every length occur, including ones longer than a word
@@ -312,6 +314,8 @@ void test_rice_writer() {
     }
 }
 
+#endif  // FLAC_PIE_RICE_ENABLED
+
 // The LPC kernels' 16-bit input: two blocks of history, up to 16 blocks, and
 // the block past the end that the kernels load
 constexpr uint32_t LPC_BLOCKS = 16;
@@ -351,6 +355,7 @@ void test_lpc_kernels() {
                     c32[j] = random_sample(coef_bits);
                     coefs[j] = static_cast<int16_t>(c32[j]);
                 }
+                coefs[12] = -1;
                 coefs[15] = static_cast<int16_t>(-(1 << shift));
                 uint32_t ref_sum = 0;
                 uint32_t ref_largest = 0;
@@ -476,6 +481,7 @@ void time_kernels() {
         micro_flac_pie_unpack_16bit_channel(g_out, reinterpret_cast<const uint8_t*>(g_pcm), 256, 4,
                                             0);
     });
+#if (FLAC_PIE_RICE_ENABLED == 1)
     {
         static int32_t residuals[256];
         static uint8_t out[2048];
@@ -492,12 +498,13 @@ void time_kernels() {
         }
         micro_flac_pie_off = false;
     }
+#endif
     {
         for (int16_t& v : g_x16) {
             v = static_cast<int16_t>(random_sample(12));
         }
         alignas(16) static int16_t coefs[16] = {900, -700, 500, -300, 200, -100, 50, -25,
-                                                12,  -6,   3,   -1,   0,   0,    0,  -1024};
+                                                12,  -6,   3,   -1,   -1,  0,    0,  -1024};
         static uint32_t largest = 0;
         time_kernel("narrow", 128, [] { micro_flac_pie_narrow(g_x16 + 16, g_a, 128); });
         time_kernel("correlate (per lag)", 128,
@@ -765,7 +772,9 @@ extern "C" void app_main(void) {
     test_scan_lane_limit();
     test_channel_unpack_kernel();
     test_channel_unpack_24bit_kernel();
+#if (FLAC_PIE_RICE_ENABLED == 1)
     test_rice_writer();
+#endif
     test_lpc_kernels();
     printf("  %lu passed, %lu failed\n", (unsigned long)g_pass, (unsigned long)g_fail);
     vTaskSuspend(preempting);  // The timings are of the kernels alone
@@ -786,8 +795,8 @@ extern "C" void app_main(void) {
 #else  // FLAC_PIE_ENABLED
 
 extern "C" void app_main(void) {
-    printf("The PIE kernels are not part of this build: they need an ESP32-P4 image for chip "
-           "revision 3.0 or later with CONFIG_MICRO_FLAC_ENABLE_RISCV_PIE_ASM.\n");
+    printf("The PIE kernels are not part of this build: they need an ESP32-P4 and "
+           "CONFIG_MICRO_FLAC_ENABLE_RISCV_PIE_ASM.\n");
     printf("Benchmark complete.\n");
 }
 

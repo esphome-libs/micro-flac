@@ -1,4 +1,4 @@
-# PIE Assembly Test - ESP-IDF Configuration (ESP32-P4, chip revision 3.0 or later)
+# PIE Assembly Test - ESP-IDF Configuration (ESP32-P4)
 
 # Custom partition table
 CONFIG_PARTITION_TABLE_CUSTOM=y

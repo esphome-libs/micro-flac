@@ -18,8 +18,8 @@
  * The FLAC encoder's unpacking kernels for the ESP32-P4: packed 16- and
  * 24-bit PCM into runs of 32-bit samples, one run per channel.
  *
- * Loops are hardware loops (Xesploop): esp.lp.setup repeats the instructions
- * up to and including the one at its label.
+ * Loops are pie_loop's (pie_macros.inc): the instructions up to and including
+ * the one at its label repeat.
  *
  * See pie_kernels.h for the interface.
  */
@@ -27,6 +27,8 @@
 #include "pie_kernels.h"
 
 #if (FLAC_PIE_ENABLED == 1)
+
+#include "pie_macros.inc"
 
     .text
 
@@ -40,7 +42,7 @@ micro_flac_pie_unpack_16bit_channel:
     srli    t3, a2, 1
     beqz    t3, 2f
     beqz    a4, 4f
-    esp.lp.setup    0, t3, 1f
+    pie_loop    t3, 1f
     lh      t0, 0(a1)
     add     a1, a1, a3
     lh      t1, 0(a1)
@@ -50,6 +52,7 @@ micro_flac_pie_unpack_16bit_channel:
     sra     t1, t1, a4
     sw      t1, 4(a0)
 1:  addi    a0, a0, 8
+    pie_loop_end    t3
 2:
     andi    a2, a2, 1
     beqz    a2, 3f
@@ -60,7 +63,7 @@ micro_flac_pie_unpack_16bit_channel:
     ret
 
 4:  /* No shift: a full-depth channel without wasted bits */
-    esp.lp.setup    0, t3, 5f
+    pie_loop    t3, 5f
     lh      t0, 0(a1)
     add     a1, a1, a3
     lh      t1, 0(a1)
@@ -68,6 +71,7 @@ micro_flac_pie_unpack_16bit_channel:
     sw      t0, 0(a0)
     sw      t1, 4(a0)
 5:  addi    a0, a0, 8
+    pie_loop_end    t3
     j       2b
     .size   micro_flac_pie_unpack_16bit_channel, .-micro_flac_pie_unpack_16bit_channel
 
@@ -87,7 +91,7 @@ micro_flac_pie_unpack_24bit_channel:
     bnez    t0, 3f
 
     /* Even addresses */
-    esp.lp.setup    0, a2, 1f
+    pie_loop    a2, 1f
     lhu     t0, 0(a1)
     lb      t1, 2(a1)
     add     a1, a1, a3
@@ -96,10 +100,11 @@ micro_flac_pie_unpack_24bit_channel:
     sra     t0, t0, a4
     sw      t0, 0(a0)
 1:  addi    a0, a0, 4
+    pie_loop_end    a2
     ret
 
 3:  /* Odd addresses */
-    esp.lp.setup    0, a2, 4f
+    pie_loop    a2, 4f
     lbu     t0, 0(a1)
     lh      t1, 1(a1)
     add     a1, a1, a3
@@ -108,10 +113,11 @@ micro_flac_pie_unpack_24bit_channel:
     sra     t0, t0, a4
     sw      t0, 0(a0)
 4:  addi    a0, a0, 4
+    pie_loop_end    a2
     ret
 
 5:  /* An odd stride: bytes */
-    esp.lp.setup    0, a2, 6f
+    pie_loop    a2, 6f
     lbu     t0, 0(a1)
     lbu     t1, 1(a1)
     lb      t2, 2(a1)
@@ -123,6 +129,7 @@ micro_flac_pie_unpack_24bit_channel:
     sra     t0, t0, a4
     sw      t0, 0(a0)
 6:  addi    a0, a0, 4
+    pie_loop_end    a2
     ret
     .size   micro_flac_pie_unpack_24bit_channel, .-micro_flac_pie_unpack_24bit_channel
 

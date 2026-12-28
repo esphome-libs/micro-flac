@@ -22,7 +22,7 @@
  * zeroed, and SAR, SAR_BYTES, the FFT bit width and CFG from `value`.
  */
 
-#if defined(__riscv_xespv)
+#if defined(__riscv_xespv) || defined(__riscv_xesppie)
 
     .text
     .global test_pie_clobber
@@ -52,4 +52,4 @@ test_pie_clobber:
     ret
     .size   test_pie_clobber, .-test_pie_clobber
 
-#endif  /* __riscv_xespv */
+#endif  /* __riscv_xespv || __riscv_xesppie */

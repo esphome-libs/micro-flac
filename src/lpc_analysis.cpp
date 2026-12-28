@@ -1184,12 +1184,12 @@ uint32_t load_piece(const LpcPredictor& predictor, LpcResidualState& state, cons
 constexpr uint32_t PIE_RESIDUAL_SATURATED = 32767;
 
 // The predictor as the kernels take it: its coefficients (padded with
-// zeros), then -(1 << shift) in the last of 16
+// zeros), -1, which early chips' rounding needs, two zeros and -(1 << shift)
 void pie_coefficients(const LpcPredictor& predictor, int16_t* c) {
     for (uint32_t j = 0; j < LPC_MAX_ORDER; j++) {
         c[j] = static_cast<int16_t>(predictor.coefficients[j]);  // At most 15 bits
     }
-    c[12] = 0;
+    c[12] = -1;
     c[13] = 0;
     c[14] = 0;
     c[15] = static_cast<int16_t>(-(int32_t{1} << predictor.shift));  // shift <= 15

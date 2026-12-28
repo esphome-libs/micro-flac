@@ -13,29 +13,49 @@
 // limitations under the License.
 
 /// @file pie_kernels.h
-/// @brief The encoder's assembly kernels for the ESP32-P4's PIE vector extension (Xespv,
-/// src/riscv/)
+/// @brief The encoder's assembly kernels for the ESP32-P4's PIE vector extension
+/// (src/riscv/)
 
 #pragma once
 
-// Xespv is the extension's second version, on ESP32-P4 chips from revision
-// 3.0. Earlier chips carry Xesppie, which encodes the same mnemonics
-// differently and is not enabled here: nothing has been run on one.
+#ifdef ESP_PLATFORM
+#include "sdkconfig.h"
+#endif
+
+// ESP32-P4 chips from revision 3.0 and the early ones before it encode the
+// same mnemonics differently, so an image runs on one kind only. ESP-IDF v5.x
+// calls the early encoding Xesppie, the only one before v5.5.2. v6.1 calls it
+// an older version of Xespv, whose macro does not tell the two apart: the
+// Kconfig option does.
 //
 // What a kernel may use:
 // - x8-x15 and x24-x31 only, as the address and scalar operands of PIE
 //   instructions.
-// - The hardware loop (Xesploop), and Zbb through `.option arch, +zbb`: the
-//   chip implements it from revision 3.0, though ESP-IDF v5.5's -march omits
-//   it.
+// - Loops through pie_loop (pie_macros.inc), a hardware loop (Xesploop) only
+//   from revision 3.0. On an early chip, a hardware loop that has run with a
+//   count of 1 can stop after one pass the next time, whatever its count
+//   (measured on revision 1.3).
+// - From revision 3.0, Zbb through `.option arch, +zbb`: the
+//   chip implements it, though ESP-IDF v5.5's -march omits it.
 // - Not q3: ESP-IDF v5.5's context switch does not save it (v6.1 does).
 // - No rounding mode from the CFG register, which is not saved per task
-//   either: an instruction that takes a rounding mode names one (rdn).
+//   either: an instruction that takes a rounding mode names one (rdn). On an
+//   early chip none can, and CFG always decides, so there a kernel only
+//   shifts out bits it has cleared, which is exact in every mode.
 // - SAR only through pie_set_sar (pie_macros.inc): v5.5 restores it from the
 //   FFT bit width's field.
 // The plain add, subtract and shift mnemonics saturate.
-#if defined(__riscv_xespv) && !defined(MICRO_FLAC_DISABLE_RISCV_PIE_ASM)
+#if (defined(__riscv_xespv) || defined(__riscv_xesppie)) && \
+    !defined(MICRO_FLAC_DISABLE_RISCV_PIE_ASM)
 #define FLAC_PIE_ENABLED 1
+#if defined(__riscv_xesppie) || defined(CONFIG_ESP32P4_SELECTS_REV_LESS_V3)
+#define FLAC_PIE_EARLY_CHIP 1
+#else
+#define FLAC_PIE_EARLY_CHIP 0
+// The Rice writer leans on the hardware loop and on Zbb's rev8. Without them
+// it measured no faster than the C++ loop.
+#define FLAC_PIE_RICE_ENABLED 1
+#endif
 #endif
 
 // Residuals micro_flac_pie_rice_codes() prepares at a time: its lengths go this many
@@ -124,6 +144,8 @@ void micro_flac_pie_unpack_16bit_channel(int32_t* dst, const uint8_t* src, uint3
 void micro_flac_pie_unpack_24bit_channel(int32_t* dst, const uint8_t* src, uint32_t n,
                                          uint32_t stride, uint32_t shift);
 
+#if (FLAC_PIE_RICE_ENABLED == 1)
+
 // rice_coding_pie.S
 
 /// @brief Writes Rice codes at parameter k (1-30) for `count` >= 1 residuals, unchecked
@@ -149,6 +171,8 @@ void micro_flac_pie_rice_codes(uint32_t* codes, const int32_t* residuals, uint32
 uint32_t micro_flac_pie_write_codes(const uint32_t* codes, uint32_t count,
                                     micro_flac::BitWriterLocal* bw);
 
+#endif  // FLAC_PIE_RICE_ENABLED
+
 // lpc_analysis_pie.S: every pointer is 16-byte aligned and every count is in
 // blocks of eight 16-bit samples, at least one.
 
@@ -169,7 +193,7 @@ int64_t micro_flac_pie_correlate(const int16_t* w, uint32_t blocks, uint32_t lag
 
 /// @brief Returns the sum of the residual magnitudes of 8 * blocks samples
 ///
-/// coefficients holds 16: the predictor's twelve (zero past its order), three zeros and
+/// coefficients holds 16: the predictor's twelve (zero past its order), -1, two zeros and
 /// -(1 << shift). terms is 4, 8 or 12, at least the order. *largest receives the largest
 /// magnitude, where 32767 means "or more". The 16 samples before x are read.
 uint32_t micro_flac_pie_lpc_residual_sum(const int16_t* x, uint32_t blocks,
@@ -184,12 +208,16 @@ uint32_t micro_flac_pie_lpc_residuals(const int16_t* x, uint32_t blocks,
 
 }  // extern "C"
 
+#if (FLAC_PIE_RICE_ENABLED == 1)
+
 namespace micro_flac {
 
 /// @brief write_rice_block() over the assembly loops, for k >= 1 (subframe_coding.cpp)
 void pie_write_rice_block(BitWriterLocal& bw, const int32_t* residuals, uint32_t count, uint32_t k);
 
 }  // namespace micro_flac
+
+#endif  // FLAC_PIE_RICE_ENABLED
 
 #endif  // FLAC_PIE_ENABLED
 

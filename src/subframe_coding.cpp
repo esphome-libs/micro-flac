@@ -65,7 +65,7 @@ uint64_t estimate_rice_bits(uint64_t abs_sum, uint32_t count, uint8_t& k_out) {
     return bits0;
 }
 
-#if (FLAC_PIE_ENABLED == 1)
+#if (FLAC_PIE_RICE_ENABLED == 1)
 
 // rice_coding_pie.S reads the writer's fields at these offsets
 static_assert(offsetof(BitWriterLocal, acc) == 0 && sizeof(bit_writer_acc_t) == 4 &&
@@ -132,6 +132,10 @@ void pie_write_rice_block(BitWriterLocal& bw, const int32_t* residuals, uint32_t
     }
     write_rice_run(bw, r, count - head - (vectors * PIE_VECTOR_SAMPLES), k);
 }
+
+#endif  // FLAC_PIE_RICE_ENABLED
+
+#if (FLAC_PIE_ENABLED == 1)
 
 namespace {
 

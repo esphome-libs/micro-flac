@@ -1,6 +1,6 @@
 # ESP32-P4 PIE Kernel Test
 
-Checks the encoder's ESP32-P4 PIE assembly (`src/riscv/`) on the chip. The kernels have no host build, so this is their correctness test. It needs an ESP32-P4 of chip revision 3.0 or later.
+Checks the encoder's ESP32-P4 PIE assembly (`src/riscv/`) on the chip. The kernels have no host build, so this is their correctness test. It needs an ESP32-P4. Chips before revision 3.0 run a different build of the kernels, so a change to them needs a run on each kind.
 
 ## What It Checks
 
@@ -17,6 +17,10 @@ The app builds the library with `MICRO_FLAC_PIE_TEST_SWITCH`, which adds the run
 cd examples/test_pie_asm
 idf.py -B build/esp32p4 -DSDKCONFIG=build/esp32p4/sdkconfig set-target esp32p4 build
 idf.py -B build/esp32p4 -p /dev/ttyUSB0 flash monitor
+
+# ESP32-P4 before chip revision 3.0 (v0.x/v1.x, such as the early eval boards)
+idf.py -B build/esp32p4_rev1 -DSDKCONFIG=build/esp32p4_rev1/sdkconfig \
+    -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.esp32p4_rev1" set-target esp32p4 build
 ```
 
 The run takes about two minutes and ends with `ALL TESTS PASSED` or `SOME TESTS FAILED`, each failure on its own `FAIL:` line.

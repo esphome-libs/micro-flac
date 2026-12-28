@@ -16,7 +16,7 @@
  * fixed_predictor_pie.S
  *
  * The FLAC encoder's fixed-predictor kernels for the ESP32-P4's PIE vector
- * extension (Xespv), four samples per instruction.
+ * extension, four samples per instruction.
  *
  * A fixed predictor's order-o residual is the o-th difference of the signal,
  * so both passes are difference sweeps over a run of samples:
@@ -26,8 +26,8 @@
  * so a loop body handles two vectors, and each subtraction also loads the
  * vector after next into the register it frees.
  *
- * Loops are hardware loops (Xesploop): esp.lp.setup repeats the instructions
- * up to and including the one at its label.
+ * Loops are pie_loop's (pie_macros.inc): the instructions up to and including
+ * the one at its label repeat.
  *
  * Register use: a0-a5 and t3-t6 address memory, t0-t2 are scratch (see
  * pie_kernels.h for what a kernel may use).
@@ -90,12 +90,13 @@
     addi    t5, t5, -1                  /* Vectors between the first and the last */
     srli    t6, t5, 1
     beqz    t6, 3f
-    esp.lp.setup    0, t6, 2f
+    pie_loop    t6, 2f
     diff_abs_half   q1, q0, q2, q6
     esp.src.q   q1, q1, q0
     esp.vsub.s32.ld.incp    q1, t3, q6, q0, q1
     esp.vabs.32 q4, q2
 2:  esp.vadd.u32.st.incp    q2, t4, q5, q5, q4
+    pie_loop_end    t6
 3:
     andi    t5, t5, 1
     beqz    t5, 4f
@@ -133,10 +134,11 @@ micro_flac_pie_scan:
     esp.vld.128.ip  q0, t3, 16
     addi    t5, a2, -1
     beqz    t5, 2f
-    esp.lp.setup    0, t5, 1f
+    pie_loop    t5, 1f
     esp.vabs.32 q4, q0
     esp.orq     q6, q6, q0
 1:  esp.vadd.u32.ld.incp    q0, t3, q5, q5, q4
+    pie_loop_end    t5
 2:
     esp.vabs.32 q4, q0
     esp.orq     q6, q6, q0
@@ -169,13 +171,14 @@ micro_flac_pie_cascade:
     addi    t5, a1, -1
     srli    t6, t5, 1
     beqz    t6, 2f
-    esp.lp.setup    0, t6, 1f
+    pie_loop    t6, 1f
     esp.src.q   q1, q1, q0
     esp.vsub.s32.ld.incp    q1, t3, q2, q0, q1
     esp.vst.128.ip  q2, t4, 16
     esp.src.q   q0, q0, q1
     esp.vsub.s32.ld.incp    q0, t3, q2, q1, q0
 1:  esp.vst.128.ip  q2, t4, 16
+    pie_loop_end    t6
 2:
     andi    t5, t5, 1
     beqz    t5, 3f
@@ -204,14 +207,28 @@ micro_flac_pie_cascade:
 micro_flac_pie_mid_side:
     li      t3, 1
     pie_set_sar t3, t0
-    esp.lp.setup    0, a2, 1f
+#if (FLAC_PIE_EARLY_CHIP == 1)
+    addi    sp, sp, -16
+    li      t0, -2
+    sw      t0, 0(sp)
+    mv      t3, sp
+    esp.vldbc.32.ip q5, t3, 0           /* All but the bit the shift drops */
+    addi    sp, sp, 16
+#endif
+    pie_loop    a2, 1f
     esp.vld.128.ip  q0, a0, 0
     esp.vld.128.ip  q1, a1, 0
     esp.vadd.s32    q2, q0, q1
     esp.vsub.s32    q4, q0, q1
+#if (FLAC_PIE_EARLY_CHIP == 1)
+    esp.andq        q2, q2, q5
+    esp.vsr.s32     q2, q2
+#else
     esp.vsr.s32     q2, q2, rdn
+#endif
     esp.vst.128.ip  q4, a1, 16
 1:  esp.vst.128.ip  q2, a0, 16
+    pie_loop_end    a2
     ret
     .size   micro_flac_pie_mid_side, .-micro_flac_pie_mid_side
 

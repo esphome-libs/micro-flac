@@ -43,7 +43,7 @@
 
 #include "pie_kernels.h"
 
-#if (FLAC_PIE_ENABLED == 1)
+#if (FLAC_PIE_RICE_ENABLED == 1)
 
 #include "pie_macros.inc"
 
@@ -255,4 +255,4 @@ micro_flac_pie_write_codes:
 
     .option pop
 
-#endif  /* FLAC_PIE_ENABLED */
+#endif  /* FLAC_PIE_RICE_ENABLED */
