@@ -223,12 +223,14 @@ void test_residual_limit() {
     const auto below = [&rng](uint32_t n) { return static_cast<uint32_t>(rng() % n); };
     uint32_t rejected[2] = {0, 0};  // Per path: narrow, wide
     uint32_t accepted[2] = {0, 0};
-    for (uint32_t round = 0; round < 20000; round++) {
+    constexpr uint32_t ROUNDS = 20000;
+    constexpr uint32_t PRECISION = 15;  // Coefficient bits, the most there are
+    for (uint32_t round = 0; round < ROUNDS; round++) {
         const bool wide = (round % 2) != 0;
         const uint32_t bps = wide ? (17 + below(9)) : (8 + below(10));
         LpcPredictor predictor{};
         predictor.order = 1 + below(LPC_MAX_ORDER);
-        predictor.precision = 15;
+        predictor.precision = PRECISION;
         predictor.shift = below(16);
         predictor.wide = wide;
         predictor.samples16 = !wide && bps <= AVX2_LPC_SAMPLE_BITS;
