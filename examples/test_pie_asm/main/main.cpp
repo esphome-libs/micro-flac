@@ -547,10 +547,14 @@ void make_signal(uint8_t* pcm, uint32_t channels, uint32_t bps, uint32_t kind) {
                 static_cast<int32_t>((phase < period) ? phase : (2 * period - phase));
             // Amplitude from a quarter to full scale across the channels
             const int32_t amp = full / static_cast<int32_t>(4 - (ch % 4));
-            int32_t v =
+            const int32_t wave =
                 ((2 * tri - static_cast<int32_t>(period)) * (amp / static_cast<int32_t>(period)));
             const uint32_t noise_bits = (bps > 6) ? (bps - 6) : 1;
-            v += random_sample(noise_bits);
+            // The noise can take a full-scale peak past 32 bits
+            const int64_t noisy = static_cast<int64_t>(wave) + random_sample(noise_bits);
+            int32_t v = (noisy > full)        ? full
+                        : (noisy < -full - 1) ? (-full - 1)
+                                              : static_cast<int32_t>(noisy);
             if (kind == 1) {
                 v &= ~3;
             } else if (kind == 2 && ch == 0) {
@@ -558,7 +562,6 @@ void make_signal(uint8_t* pcm, uint32_t channels, uint32_t bps, uint32_t kind) {
             } else if (kind == 3) {
                 v = random_sample(bps);
             }
-            v = (v > full) ? full : ((v < -full - 1) ? (-full - 1) : v);
             const uint32_t u = static_cast<uint32_t>(v) << pad;
             uint8_t* dst = pcm + ((static_cast<size_t>(f) * channels + ch) * bytes);
             for (uint32_t b = 0; b < bytes; b++) {
@@ -760,8 +763,13 @@ extern "C" void app_main(void) {
     vTaskDelay(pdMS_TO_TICKS(2000));
 
     TaskHandle_t preempting = nullptr;
-    xTaskCreatePinnedToCore(preempting_task, "pie_preempt", 4096, nullptr,
-                            uxTaskPriorityGet(nullptr) + 1, &preempting, xPortGetCoreID());
+    if (xTaskCreatePinnedToCore(preempting_task, "pie_preempt", 4096, nullptr,
+                                uxTaskPriorityGet(nullptr) + 1, &preempting,
+                                xPortGetCoreID()) != pdPASS) {
+        printf("FAIL: no memory for the preempting task\n");
+        printf("Benchmark complete.\n");
+        return;
+    }
 
     printf("\n========================================\n");
     printf("   PIE Assembly Correctness Test\n");

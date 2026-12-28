@@ -67,9 +67,9 @@ menu "microFLAC"
 
             A task that encodes uses the PIE coprocessor, so FreeRTOS
             pins it to its core and keeps its PIE registers on its
-            stack, and encode() must not be called from an ISR. See
-            the README's memory usage table for the stack an encode
-            needs.
+            stack, and encode() and finish() must not be called from
+            an ISR. See the README's memory usage table for the stack
+            an encode needs.
 
     config MICRO_FLAC_ENABLE_OGG
         bool "Enable Ogg FLAC container support"
