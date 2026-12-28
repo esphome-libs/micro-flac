@@ -55,6 +55,11 @@ function(flac_configure_esp_idf COMPONENT_LIB COMPONENT_DIR)
         target_compile_definitions(${COMPONENT_LIB} PRIVATE MICRO_FLAC_DISABLE_XTENSA_ASM)
     endif()
 
+    # Disable the ESP32-P4's PIE assembly if the Kconfig option is off
+    if(NOT CONFIG_MICRO_FLAC_ENABLE_RISCV_PIE_ASM)
+        target_compile_definitions(${COMPONENT_LIB} PRIVATE MICRO_FLAC_DISABLE_RISCV_PIE_ASM)
+    endif()
+
     # Disable Ogg FLAC support if the Kconfig option is off
     if(NOT CONFIG_MICRO_FLAC_ENABLE_OGG)
         target_compile_definitions(${COMPONENT_LIB} PUBLIC MICRO_FLAC_DISABLE_OGG)

@@ -1,0 +1,24 @@
+# PIE Assembly Test - ESP-IDF Configuration (ESP32-P4)
+
+# Custom partition table
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions_4mb.csv"
+
+# Disable watchdogs
+CONFIG_ESP_TASK_WDT_EN=n
+CONFIG_ESP_TASK_WDT_INIT=n
+
+# A tick every millisecond, so the second PIE task preempts the tests often
+CONFIG_FREERTOS_HZ=1000
+
+# Main task stack size
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=24000
+
+# Reduce log noise
+CONFIG_LOG_DEFAULT_LEVEL_WARN=y
+
+# Console UART baud rate
+CONFIG_ESP_CONSOLE_UART_BAUDRATE=115200
+
+# Compiler optimizations
+CONFIG_COMPILER_OPTIMIZATION_PERF=y

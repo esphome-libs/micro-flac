@@ -493,6 +493,128 @@ FLAC_ALWAYS_INLINE void correlate_pair_64(const int32_t* w, uint32_t len, uint32
     sum1 += acc1;
 }
 
+#if (FLAC_PIE_ENABLED == 1)
+
+// The PIE kernels (riscv/lpc_analysis_pie.S) work on 16-bit samples in
+// blocks of eight, which the narrow path's windowed samples always are and
+// its signals are up to 16 bits deep. They read a 16-bit copy of a work
+// buffer, [history, piece], laid out so the piece starts on a vector
+// boundary: four unused samples, the LPC_MAX_ORDER of history, the piece,
+// zeros to the end of its last block, and a block the kernels load but do
+// not use.
+constexpr uint32_t PIE_LPC_BLOCK = 8;
+constexpr uint32_t PIE_LPC_SAMPLE_BITS = 16;
+constexpr uint32_t PIE_LPC_LEAD = 16;
+constexpr uint32_t PIE_LPC_NARROW_SAMPLES = PIE_LPC_LEAD + LPC_KERNEL_SAMPLES + PIE_LPC_BLOCK;
+static_assert(PIE_LPC_LEAD >= LPC_MAX_ORDER && (LPC_KERNEL_SAMPLES % PIE_LPC_BLOCK) == 0,
+              "the 16-bit copy must hold the history and whole blocks");
+
+// Fill `narrow` from work = [history, m samples] and return its piece
+const int16_t* pie_narrow_piece(int16_t* narrow, const int32_t* work, uint32_t m) {
+    constexpr uint32_t UNUSED = PIE_LPC_LEAD - LPC_MAX_ORDER;
+    for (uint32_t i = 0; i < UNUSED; i++) {
+        narrow[i] = 0;
+    }
+    // Separately, so the piece goes a vector at a time from an aligned work buffer
+    micro_flac_pie_narrow(narrow + UNUSED, work, LPC_MAX_ORDER);
+    micro_flac_pie_narrow(narrow + PIE_LPC_LEAD, work + LPC_MAX_ORDER, m);
+    const uint32_t end = PIE_LPC_LEAD + m;
+    const uint32_t padded = ((end + PIE_LPC_BLOCK - 1) / PIE_LPC_BLOCK) * PIE_LPC_BLOCK;
+    for (uint32_t i = end; i < padded; i++) {
+        narrow[i] = 0;
+    }
+    return narrow + PIE_LPC_LEAD;
+}
+
+// taper_weight() less 32768 for `count` consecutive samples, the first at
+// distance u from the window's edge and each next one a phase step of
+// `delta` on: `step` moving away from the edge, its negative moving toward
+// it. Within one of the table's steps only the fraction changes, so each
+// weight is a multiply and an add.
+void pie_taper_weights(int16_t* weights, uint32_t count, uint32_t u, uint32_t step,
+                       uint32_t delta) {
+    constexpr int32_t BIAS = static_cast<int32_t>(WINDOW_ONE);
+    uint32_t phase = u * step;
+    uint32_t i = 0;
+    while (i < count) {
+        const uint32_t index = phase >> PHASE_INDEX_SHIFT;
+        if (index >= WINDOW_TABLE_STEPS) {
+            weights[i++] = -1;  // taper_weight()'s cap, 32767
+            phase += delta;
+            continue;
+        }
+        const int32_t lo = WINDOW_TABLE[index];
+        const int32_t rise = WINDOW_TABLE[index + 1] - lo;
+        const int32_t base = lo - BIAS;
+        do {
+            const int32_t frac = static_cast<int32_t>(phase & PHASE_FRAC_MASK);
+            weights[i++] = static_cast<int16_t>(base + ((rise * frac) >> PHASE_INDEX_SHIFT));
+            phase += delta;
+        } while (i < count && (phase >> PHASE_INDEX_SHIFT) == index);
+    }
+}
+
+// One piece of lpc_autocorrelation_update(), for samples that fit 16 bits
+// and need no scaling (ac.scale_shift == 0), at a 16-byte aligned `x`: the
+// kernels window the piece into a 16-bit copy behind the history and
+// correlate it there. window_piece()'s arithmetic, with each weight as the
+// kernel takes it: less 32768, and so zero in the flat run. The kernel's
+// lower clamp is window_piece()'s; no sample needs its upper one.
+//
+// The piece's last block is windowed whole, reading up to seven samples past
+// `len`, which the chunk holds, and its excess is zeroed afterwards.
+void pie_autocorrelation_piece(LpcAutocorrelation& ac, const int32_t* x, uint32_t len) {
+    constexpr uint32_t UNUSED = PIE_LPC_LEAD - LPC_MAX_ORDER;
+    alignas(PIE_VECTOR_BYTES) int16_t narrow[PIE_LPC_NARROW_SAMPLES];
+    alignas(PIE_VECTOR_BYTES) int16_t weights[LPC_KERNEL_SAMPLES];
+    const uint32_t blocks = (len + PIE_LPC_BLOCK - 1) / PIE_LPC_BLOCK;
+    const uint32_t padded = blocks * PIE_LPC_BLOCK;
+
+    const uint32_t t0 = ac.position;
+    const uint32_t n = ac.n;
+    const uint32_t step = ac.step;
+    uint32_t rise_end = 0;
+    uint32_t fall_begin = len;
+    if (ac.taper != 0) {
+        const uint32_t rise_limit = ac.taper + 1;
+        const uint32_t fall_limit = n - 1 - ac.taper;
+        rise_end = (t0 >= rise_limit) ? 0 : ((rise_limit - t0 < len) ? (rise_limit - t0) : len);
+        fall_begin = (t0 >= fall_limit) ? 0 : ((fall_limit - t0 < len) ? (fall_limit - t0) : len);
+        fall_begin = (fall_begin < rise_end) ? rise_end : fall_begin;
+    }
+    pie_taper_weights(weights, rise_end, t0, step, step);
+    for (uint32_t i = rise_end; i < fall_begin; i++) {
+        weights[i] = 0;
+    }
+    if (fall_begin < len) {
+        pie_taper_weights(weights + fall_begin, len - fall_begin, n - 1 - (t0 + fall_begin), step,
+                          0U - step);
+    }
+    for (uint32_t i = len; i < padded; i++) {
+        weights[i] = 0;
+    }
+
+    for (uint32_t j = 0; j < UNUSED; j++) {
+        narrow[j] = 0;
+    }
+    for (uint32_t j = 0; j < LPC_MAX_ORDER; j++) {
+        narrow[UNUSED + j] = static_cast<int16_t>(ac.history[j]);
+    }
+    int16_t* const piece = narrow + PIE_LPC_LEAD;
+    micro_flac_pie_window(piece, x, weights, blocks);
+    for (uint32_t j = len; j < padded; j++) {
+        piece[j] = 0;
+    }
+    for (uint32_t l = 0; l <= ac.lags; l++) {
+        ac.sum[l] += micro_flac_pie_correlate(piece, blocks, l);
+    }
+    for (uint32_t j = 0; j < LPC_MAX_ORDER; j++) {
+        ac.history[j] = narrow[UNUSED + len + j];
+    }
+}
+
+#endif  // FLAC_PIE_ENABLED
+
 }  // namespace
 
 // ============================================================================
@@ -518,6 +640,9 @@ void lpc_autocorrelation_begin(LpcAutocorrelation& ac, uint32_t n, uint32_t lags
     ac.step = (ac.taper != 0) ? ((PHASE_ONE + (ac.taper / 2)) / ac.taper) : 0;
     ac.scale_shift = (bps > 16) ? (bps - 16) : 0;
     ac.wide = false;
+#if (FLAC_PIE_ENABLED == 1)
+    ac.keep_windowed = false;
+#endif
     if (bps > LPC_NARROW_MAX_SUBFRAME_BPS) {
         ac.wide = true;
         ac.scale_shift = (bps > WIDE_WINDOWED_BPS) ? (bps - WIDE_WINDOWED_BPS) : 0;
@@ -541,6 +666,18 @@ void lpc_autocorrelation_update(LpcAutocorrelation& ac, const int32_t* samples, 
     int32_t* const w = work + LPC_MAX_ORDER;
     while (m > 0) {
         const uint32_t len = (m > LPC_KERNEL_SAMPLES) ? LPC_KERNEL_SAMPLES : m;
+#if (FLAC_PIE_ENABLED == 1)
+        // Samples of up to 16 bits are windowed and correlated without the
+        // work buffer, from a chunk on a vector boundary
+        if (ac.scale_shift == 0 && !ac.keep_windowed && pie_enabled() &&
+            (reinterpret_cast<uintptr_t>(samples) & (PIE_VECTOR_BYTES - 1)) == 0) {
+            pie_autocorrelation_piece(ac, samples, len);
+            ac.position += len;
+            samples += len;
+            m -= len;
+            continue;
+        }
+#endif
         // work = [the previous LPC_MAX_ORDER windowed samples, this piece
         // windowed], so every lag reads its partner by plain indexing. Before
         // the first sample the history is zero, which contributes nothing.
@@ -548,12 +685,26 @@ void lpc_autocorrelation_update(LpcAutocorrelation& ac, const int32_t* samples, 
         window_piece(ac, samples, len, w);
         // Every product is under 2^30 and a signal has at most 65535
         // samples, so every lag's sum stays under 2^46.
-        uint32_t l = 0;
-        for (; l + 1 <= lags; l += 2) {
-            correlate_pair(w, len, l, ac.sum[l], ac.sum[l + 1]);
-        }
-        if (l <= lags) {
-            ac.sum[l] += correlate(w, len, l);
+#if (FLAC_PIE_ENABLED == 1)
+        if (pie_enabled()) {
+            // The same sums, eight products an instruction. The padding past
+            // the piece is zero, which adds nothing.
+            alignas(PIE_VECTOR_BYTES) int16_t narrow[PIE_LPC_NARROW_SAMPLES];
+            const int16_t* const piece = pie_narrow_piece(narrow, work, len);
+            const uint32_t blocks = (len + PIE_LPC_BLOCK - 1) / PIE_LPC_BLOCK;
+            for (uint32_t l = 0; l <= lags; l++) {
+                ac.sum[l] += micro_flac_pie_correlate(piece, blocks, l);
+            }
+        } else
+#endif
+        {
+            uint32_t l = 0;
+            for (; l + 1 <= lags; l += 2) {
+                correlate_pair(w, len, l, ac.sum[l], ac.sum[l + 1]);
+            }
+            if (l <= lags) {
+                ac.sum[l] += correlate(w, len, l);
+            }
         }
         std::memcpy(ac.history, work + len, sizeof(ac.history));
         ac.position += len;
@@ -575,6 +726,10 @@ void lpc_stereo_autocorrelation_begin(LpcStereoAutocorrelation& st, uint32_t n, 
         s = 0;
     }
     st.bps = bps;
+#if (FLAC_PIE_ENABLED == 1)
+    st.left.keep_windowed = true;
+    st.right.keep_windowed = true;
+#endif
 }
 
 void lpc_stereo_autocorrelation_update(LpcStereoAutocorrelation& st, const int32_t* left,
@@ -810,6 +965,9 @@ bool lpc_design(const LpcAutocorrelation& ac, uint32_t bps, uint32_t precision, 
     // At most every sample at full scale, with its coefficient's sign
     out.split = wide && ((magnitudes << (bps - 1)) >> out.shift) <= SPLIT_PREDICTION_MAX;
 #endif
+#if (FLAC_PIE_ENABLED == 1)
+    out.samples16 = !wide && bps <= PIE_LPC_SAMPLE_BITS;
+#endif
     return true;
 }
 
@@ -1019,6 +1177,112 @@ uint32_t load_piece(const LpcPredictor& predictor, LpcResidualState& state, cons
     return first;
 }
 
+#if (FLAC_PIE_ENABLED == 1)
+
+// The residual kernels saturate magnitudes to 16 bits, so this one may stand
+// for a larger: the run is then redone here
+constexpr uint32_t PIE_RESIDUAL_SATURATED = 32767;
+
+// The predictor as the kernels take it: its coefficients (padded with
+// zeros), -1, which early chips' rounding needs, two zeros and -(1 << shift)
+void pie_coefficients(const LpcPredictor& predictor, int16_t* c) {
+    for (uint32_t j = 0; j < LPC_MAX_ORDER; j++) {
+        c[j] = static_cast<int16_t>(predictor.coefficients[j]);  // At most 15 bits
+    }
+    c[12] = -1;
+    c[13] = 0;
+    c[14] = 0;
+    c[15] = static_cast<int16_t>(-(int32_t{1} << predictor.shift));  // shift <= 15
+}
+
+// The coefficients the kernels run: the order rounded up, as predict<TERMS>()'s
+FLAC_ALWAYS_INLINE uint32_t pie_terms(const LpcPredictor& predictor) {
+    return (predictor.order <= 4) ? 4 : ((predictor.order <= 8) ? 8 : LPC_MAX_ORDER);
+}
+
+// sum_terms<TERMS>() and residuals_in_place<TERMS>() over [first, m), for
+// the samples around the kernels' whole blocks and for runs they hand back
+uint32_t pie_sum_scalar(const LpcPredictor& predictor, const int32_t* x, uint32_t first, uint32_t m,
+                        bool& in_range) {
+    if (predictor.order <= 4) {
+        return sum_terms<4>(predictor, x, first, m, in_range);
+    }
+    if (predictor.order <= 8) {
+        return sum_terms<8>(predictor, x, first, m, in_range);
+    }
+    return sum_terms<LPC_MAX_ORDER>(predictor, x, first, m, in_range);
+}
+
+void pie_residuals_scalar(const LpcPredictor& predictor, int32_t* x, uint32_t first, uint32_t m) {
+    if (predictor.order <= 4) {
+        residuals_in_place<4>(predictor, x, first, m);
+    } else if (predictor.order <= 8) {
+        residuals_in_place<8>(predictor, x, first, m);
+    } else {
+        residuals_in_place<LPC_MAX_ORDER>(predictor, x, first, m);
+    }
+}
+
+// lpc_residual_sum() for 16-bit samples: the kernel takes the whole blocks
+// of [first, m) and the samples around them go through sum_terms(). Returns
+// false, leaving `total` alone, when there is no whole block or a residual
+// saturated.
+bool pie_residual_sum(const LpcPredictor& predictor, const int32_t* work, uint32_t first,
+                      uint32_t m, bool& in_range, uint64_t& total) {
+    const uint32_t begin = ((first + PIE_LPC_BLOCK - 1) / PIE_LPC_BLOCK) * PIE_LPC_BLOCK;
+    const uint32_t end = (m / PIE_LPC_BLOCK) * PIE_LPC_BLOCK;
+    if (end <= begin) {
+        return false;
+    }
+    alignas(PIE_VECTOR_BYTES) int16_t narrow[PIE_LPC_NARROW_SAMPLES];
+    alignas(PIE_VECTOR_BYTES) int16_t coefficients[16];
+    const int16_t* const piece = pie_narrow_piece(narrow, work, m);
+    pie_coefficients(predictor, coefficients);
+    uint32_t largest = 0;
+    const uint32_t sum =
+        micro_flac_pie_lpc_residual_sum(piece + begin, (end - begin) / PIE_LPC_BLOCK, coefficients,
+                                        predictor.shift, pie_terms(predictor), &largest);
+    if (FLAC_UNLIKELY(largest >= PIE_RESIDUAL_SATURATED)) {
+        return false;
+    }
+    const int32_t* const x = work + LPC_MAX_ORDER;
+    total = static_cast<uint64_t>(sum) + pie_sum_scalar(predictor, x, first, begin, in_range) +
+            pie_sum_scalar(predictor, x, end, m, in_range);
+    return true;
+}
+
+// lpc_residuals() for 16-bit samples, as pie_residual_sum(). The piece's
+// samples are `samples`, already copied into `work` behind the history.
+void pie_residuals(const LpcPredictor& predictor, const int32_t* samples, int32_t* work,
+                   uint32_t first, uint32_t m) {
+    int32_t* const x = work + LPC_MAX_ORDER;
+    const uint32_t begin = ((first + PIE_LPC_BLOCK - 1) / PIE_LPC_BLOCK) * PIE_LPC_BLOCK;
+    const uint32_t end = (m / PIE_LPC_BLOCK) * PIE_LPC_BLOCK;
+    // The kernel stores whole vectors at x + begin
+    if (end <= begin || (reinterpret_cast<uintptr_t>(x) & (PIE_VECTOR_BYTES - 1)) != 0) {
+        pie_residuals_scalar(predictor, x, first, m);
+        return;
+    }
+    alignas(PIE_VECTOR_BYTES) int16_t narrow[PIE_LPC_NARROW_SAMPLES];
+    alignas(PIE_VECTOR_BYTES) int16_t coefficients[16];
+    const int16_t* const piece = pie_narrow_piece(narrow, work, m);
+    pie_coefficients(predictor, coefficients);
+    // The samples past the last whole block first: their residuals read the
+    // samples below them, which the kernel is about to replace
+    pie_residuals_scalar(predictor, x, end, m);
+    const uint32_t largest =
+        micro_flac_pie_lpc_residuals(piece + begin, (end - begin) / PIE_LPC_BLOCK, coefficients,
+                                     predictor.shift, pie_terms(predictor), x + begin);
+    if (FLAC_UNLIKELY(largest >= PIE_RESIDUAL_SATURATED)) {
+        std::memcpy(x, samples, m * sizeof(int32_t));
+        pie_residuals_scalar(predictor, x, first, m);
+        return;
+    }
+    pie_residuals_scalar(predictor, x, first, begin);
+}
+
+#endif  // FLAC_PIE_ENABLED
+
 }  // namespace
 
 uint64_t lpc_residual_sum(const LpcPredictor& predictor, LpcResidualState& state,
@@ -1048,6 +1312,14 @@ uint64_t lpc_residual_sum(const LpcPredictor& predictor, LpcResidualState& state
         }
         return sum_terms_wide<LPC_MAX_ORDER>(predictor, x, first, m, state.in_range);
     }
+#if (FLAC_PIE_ENABLED == 1)
+    if (predictor.samples16 && pie_enabled()) {
+        uint64_t total = 0;
+        if (pie_residual_sum(predictor, work, first, m, state.in_range, total)) {
+            return total;
+        }
+    }
+#endif
     if (predictor.order <= 4) {
         return sum_terms<4>(predictor, x, first, m, state.in_range);
     }
@@ -1079,6 +1351,13 @@ const int32_t* lpc_residuals(const LpcPredictor& predictor, LpcResidualState& st
         count = m - first;
         return x + first;
     }
+#if (FLAC_PIE_ENABLED == 1)
+    if (predictor.samples16 && pie_enabled()) {
+        pie_residuals(predictor, samples, work, first, m);
+        count = m - first;
+        return x + first;
+    }
+#endif
     if (predictor.order <= 4) {
         residuals_in_place<4>(predictor, x, first, m);
     } else if (predictor.order <= 8) {

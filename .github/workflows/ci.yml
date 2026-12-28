@@ -420,10 +420,14 @@ jobs:
           - { idf: v5.5.6, example: encode_benchmark, build: esp32p4_rev1 }
           - { idf: v5.5.6, example: test_lpc_asm, build: esp32 }
           - { idf: v5.5.6, example: test_lpc_asm, build: esp32s3 }
+          - { idf: v5.5.6, example: test_pie_asm, build: esp32p4 }
+          - { idf: v5.5.6, example: test_pie_asm, build: esp32p4_rev1 }
           - { idf: v6.1.1, example: decode_benchmark, build: esp32 }
           - { idf: v6.1.1, example: decode_benchmark, build: esp32s3 }
           - { idf: v6.1.1, example: decode_benchmark, build: esp32p4 }
           - { idf: v6.1.1, example: encode_benchmark, build: esp32s3 }
+          - { idf: v6.1.1, example: test_pie_asm, build: esp32p4 }
+          - { idf: v6.1.1, example: test_pie_asm, build: esp32p4_rev1 }
     env:
       # Relative to the workspace, so the cache action and the build agree on it: inside a job
       # container, github.workspace names the host's path rather than the container's.
