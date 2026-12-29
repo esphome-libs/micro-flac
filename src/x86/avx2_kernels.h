@@ -112,6 +112,21 @@ uint64_t avx2_lpc_residual_sum_wide(const LpcPredictor& predictor, const int32_t
 /// @brief avx2_lpc_residuals() on the wide path, over 4 * vectors samples
 void avx2_lpc_residuals_wide(const LpcPredictor& predictor, int32_t* x, uint32_t vectors);
 
+// pcm_packing_avx2.cpp: the encoder's packed input, of 2 or 3 `bytes` per sample. `vectors` counts
+// eight frames, and `shift` is 32 less the depth to read samples at.
+
+/// @brief unpack_stereo()
+void avx2_unpack_stereo(int32_t* left, int32_t* right, const uint8_t* src, uint32_t vectors,
+                        uint32_t shift, uint32_t bytes);
+
+/// @brief unpack_channel(), for one or two channels
+void avx2_unpack_channel(int32_t* dst, const uint8_t* src, uint32_t vectors, uint32_t ch,
+                         uint32_t num_channels, uint32_t shift, uint32_t bytes);
+
+/// @brief unpack_mid(), or unpack_side() if `side`
+void avx2_unpack_mid_side(int32_t* dst, const uint8_t* src, uint32_t vectors, uint32_t shift,
+                          uint32_t bytes, uint32_t wasted, bool side);
+
 }  // namespace micro_flac
 
 #endif  // FLAC_AVX2

@@ -15,6 +15,10 @@
 // Regression test: pack_samples(), decorrelate_packed() and the output functions must produce the
 // PCM their contracts describe, whichever of their loops a depth, channel count, slice length and
 // alignment select, and write nothing outside the samples asked for.
+//
+// The unpack functions must read the same samples whichever of their paths (word loads, vector
+// kernels, the loops for what is left) a depth, channel count, alignment and frame count select,
+// and nothing past the input: every input ends where its buffer does, so ASan sees an overread.
 
 #include "compiler.h"
 #include "decorrelation.h"
@@ -187,6 +191,74 @@ bool check_decorrelation(uint32_t assignment, uint32_t bps, uint32_t count) {
     return true;
 }
 
+// One sample, from its definition: `bytes` little-endian bytes, left-justified, read at `bps` bits
+int32_t reference_sample(const uint8_t* p, uint32_t bytes, uint32_t bps) {
+    uint32_t top = 0;
+    for (uint32_t byte = 0; byte < bytes; byte++) {
+        top |= static_cast<uint32_t>(p[byte]) << (32 - (8 * (bytes - byte)));
+    }
+    return static_cast<int32_t>(top) >> (32 - bps);
+}
+
+// The four unpack functions, from the `misalignment`-th byte of a buffer that ends with the input
+bool check_unpack(uint32_t bps, uint32_t channels, size_t misalignment, uint32_t frames,
+                  uint32_t wasted) {
+    constexpr int32_t SENTINEL = 0x5A5A5A5A;
+    const uint32_t bytes = (bps + 7) / 8;
+    const size_t frame_bytes = static_cast<size_t>(channels) * bytes;
+    std::vector<uint8_t> input(misalignment + (frames * frame_bytes));
+    uint32_t random = bps + frames;
+    for (uint8_t& byte : input) {
+        random = random * 1664525U + 1013904223U;
+        byte = static_cast<uint8_t>(random >> 24);
+    }
+    const uint8_t* const src = input.data() + misalignment;
+    // One past the end shows a store too many
+    std::vector<int32_t> expected(static_cast<size_t>(frames) + 1, SENTINEL);
+    std::vector<int32_t> actual = expected;
+    const auto sample = [&](uint32_t i, uint32_t ch, uint32_t depth) {
+        return reference_sample(src + (i * frame_bytes) + (static_cast<size_t>(ch) * bytes), bytes,
+                                depth);
+    };
+
+    bool ok = true;
+    for (uint32_t ch = 0; ch < channels; ch++) {
+        for (uint32_t i = 0; i < frames; i++) {
+            expected[i] = sample(i, ch, bps - wasted);
+        }
+        micro_flac::unpack_channel(actual.data(), src, frames, ch, channels, bps - wasted, bytes);
+        ok = ok && actual == expected;
+    }
+    if (channels == 2) {
+        std::vector<int32_t> right = actual;
+        std::vector<int32_t> expected_right = expected;
+        for (uint32_t i = 0; i < frames; i++) {
+            expected[i] = sample(i, 0, bps);
+            expected_right[i] = sample(i, 1, bps);
+        }
+        micro_flac::unpack_stereo(actual.data(), right.data(), src, frames, bps, bytes);
+        ok = ok && actual == expected && right == expected_right;
+        for (uint32_t i = 0; i < frames; i++) {
+            expected[i] = (sample(i, 0, bps) + sample(i, 1, bps)) >> (1 + wasted);
+        }
+        micro_flac::unpack_mid(actual.data(), src, frames, bps, bytes, wasted);
+        ok = ok && actual == expected;
+        for (uint32_t i = 0; i < frames; i++) {
+            expected[i] = (sample(i, 0, bps) - sample(i, 1, bps)) >> wasted;
+        }
+        micro_flac::unpack_side(actual.data(), src, frames, bps, bytes, wasted);
+        ok = ok && actual == expected;
+    }
+    if (!ok) {
+        std::printf("FAIL: unpacking %u-bit, %u channels, %u bytes off alignment, %u frames, "
+                    "%u wasted bits\n",
+                    static_cast<unsigned>(bps), static_cast<unsigned>(channels),
+                    static_cast<unsigned>(misalignment), static_cast<unsigned>(frames),
+                    static_cast<unsigned>(wasted));
+    }
+    return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -203,6 +275,19 @@ int main() {
                 ok = ((bps < 32) ? check_decorrelation<int32_t>(assignment, bps, count)
                                  : check_decorrelation<int64_t>(assignment, bps, count)) &&
                      ok;
+            }
+        }
+    }
+    // Both sides of a vector of eight frames
+    const uint32_t unpack_counts[] = {1, 2, 3, 7, 8, 9, 10, 11, 16, 17, 18, 255, 256};
+    for (uint32_t bps = 4; bps <= 24; bps++) {
+        const size_t step = (bps > 8 && bps <= 16) ? 2 : 1;  // 2-byte samples are always aligned
+        for (uint32_t channels = 1; channels <= 3; channels++) {
+            for (const uint32_t frames : unpack_counts) {
+                for (size_t misalignment = 0; misalignment < 4; misalignment += step) {
+                    ok = check_unpack(bps, channels, misalignment, frames, 0) && ok;
+                    ok = check_unpack(bps, channels, misalignment, frames, 3) && ok;
+                }
             }
         }
     }

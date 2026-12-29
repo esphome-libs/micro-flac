@@ -28,7 +28,7 @@ A FLAC (Free Lossless Audio Codec) decoder and encoder optimized for ESP32 embed
 - **Stereo decorrelation**: Each frame takes the cheapest of the four channel assignments
 - **Wasted-bits detection**: 16-bit audio in a 24-bit stream codes nearly as small as a 16-bit stream
 - **PIE vector assembly**: On ESP32-S3 and ESP32-P4 the encoder's loops run on the PIE extension, 1.5-2.4x faster on 16-bit input
-- **AVX2 kernels**: On x86-64 processors with AVX2, chosen at run time, 1.2-2.2x faster with identical output
+- **AVX2 kernels**: On x86-64 processors with AVX2, chosen at run time, 1.4-2.3x faster with identical output
 - **No buffering, no allocation**: `encode()` reads one block straight from the caller's buffer; all working memory is the ~2.1 KB object plus up to ~4.5 KB of task stack (5.4 KB with the LPC window search)
 - **Finished stream header**: After `finish()`, a same-size header carrying the total sample count and frame-size range can overwrite the first
 
@@ -305,7 +305,7 @@ Configure via ESP-IDF menuconfig (`Component config → microFLAC`) or compile f
 | Xtensa assembly | Enabled (ESP32/S3) | `CONFIG_MICRO_FLAC_ENABLE_XTENSA_ASM` | MAC16 and hardware loops for LPC |
 | ESP32-S3 PIE assembly | Enabled (ESP32-S3) | `CONFIG_MICRO_FLAC_ENABLE_XTENSA_PIE_ASM` | Vector kernels for the encoder; same output, 1.5-2.3x faster on 16-bit input |
 | ESP32-P4 PIE assembly | Enabled (ESP32-P4) | `CONFIG_MICRO_FLAC_ENABLE_RISCV_PIE_ASM` | Vector kernels for the encoder; same output, 1.7-2.4x faster on 16-bit input (1.6-2.2x before chip revision 3.0) |
-| x86-64 AVX2 kernels | Enabled (x86-64, GCC or Clang) | `-DMICRO_FLAC_DISABLE_X86_AVX2` | Vector kernels for the encoder, used on processors with AVX2; same output, 1.2-2.2x faster |
+| x86-64 AVX2 kernels | Enabled (x86-64, GCC or Clang) | `-DMICRO_FLAC_DISABLE_X86_AVX2` | Vector kernels for the encoder, used on processors with AVX2; same output, 1.4-2.3x faster |
 | Ogg FLAC support | Enabled | `CONFIG_MICRO_FLAC_ENABLE_OGG` / `-DMICRO_FLAC_DISABLE_OGG` | Disabling saves ~3-5 KB flash |
 | Encoder LPC | Enabled | `CONFIG_MICRO_FLAC_ENCODER_ENABLE_LPC` / `-DMICRO_FLAC_ENCODER_DISABLE_LPC` | Disabling saves ~21 KB flash (ESP32-S3); the LPC options are then ignored. `FLACEncoder::LPC_AVAILABLE` reports it |
 | Encoder LPC window search | Enabled on hosts, disabled under ESP-IDF | `CONFIG_MICRO_FLAC_ENCODER_ENABLE_LPC_WINDOW_SEARCH` / `-DMICRO_FLAC_ENCODER_DISABLE_LPC_WINDOW_SEARCH` | `lpc_window_subdivisions` is ignored without it. Enabling adds ~1.3 KB flash (ESP32-S3), and using it needs up to 1.5 KB more stack. `FLACEncoder::LPC_WINDOW_SEARCH_AVAILABLE` reports it |
@@ -369,19 +369,19 @@ On a host the encoder can trade time for size as reference `flac -8` does. Two m
 
 | Settings | 16-bit size | Apple M1 Max | Core i5-4590 | 24-bit size | Apple M1 Max | Core i5-4590 |
 | -------- | ----------- | ------------ | ------------ | ----------- | ------------ | ------------ |
-| `lpc_window_subdivisions` 1 | 54.19% | 1.7 s | 2.9 s | 57.05% | 2.4 s | 4.4 s |
-| `lpc_window_subdivisions` 2 | 54.10% | 2.5 s | 4.7 s | 56.77% | 3.6 s | 7.7 s |
-| `lpc_window_subdivisions` 3 | 54.08% | 3.3 s | 6.6 s | 56.70% | 4.9 s | 11.4 s |
-| `flac -8` | 54.12% | 5.1 s | 9.4 s | 56.69% | 7.2 s | 15.1 s |
+| `lpc_window_subdivisions` 1 | 54.19% | 1.6 s | 2.3 s | 57.05% | 2.3 s | 3.6 s |
+| `lpc_window_subdivisions` 2 | 54.10% | 2.4 s | 3.6 s | 56.77% | 3.6 s | 6.1 s |
+| `lpc_window_subdivisions` 3 | 54.08% | 3.2 s | 5.0 s | 56.70% | 4.8 s | 8.8 s |
+| `flac -8` | 54.12% | 5.0 s | 9.4 s | 56.69% | 7.2 s | 15.1 s |
 
 On x86-64 the encoder's loops run in AVX2 where the processor has it, as in the i5 columns above. The same tracks on the i5 with and without those kernels:
 
 | Settings | 16-bit AVX2 | 16-bit C++ | 24-bit AVX2 | 24-bit C++ |
 | -------- | ----------- | ---------- | ----------- | ---------- |
-| Defaults | 1.4 s | 2.0 s | 1.9 s | 2.4 s |
-| `lpc`, order 8 | 2.0 s | 3.6 s | 3.1 s | 4.7 s |
-| `lpc` order 12 + search + partitions | 2.9 s | 5.3 s | 4.4 s | 6.8 s |
-| The same with `lpc_window_subdivisions` 2 | 4.7 s | 9.7 s | 7.7 s | 13.0 s |
+| Defaults | 1.4 s | 2.0 s | 1.7 s | 2.3 s |
+| `lpc`, order 8 | 1.7 s | 3.3 s | 2.6 s | 4.5 s |
+| `lpc` order 12 + search + partitions | 2.3 s | 4.7 s | 3.6 s | 6.6 s |
+| The same with `lpc_window_subdivisions` 2 | 3.6 s | 8.4 s | 6.1 s | 12.8 s |
 
 ### Memory Usage
 
