@@ -18,6 +18,8 @@
 
 #include "compiler.h"
 #include "flac_format.h"
+#include "lpc_window.h"
+#include "x86/avx2_kernels.h"  // IWYU pragma: keep (contents only visible on x86-64 builds)
 
 #include <cstring>
 
@@ -28,28 +30,6 @@ namespace {
 // ============================================================================
 // Window
 // ============================================================================
-
-// Tukey(0.5), libFLAC's default window: flat in the middle half, with taper
-// weight sin^2(pi/2 * u / taper) at distance u from either edge, taper =
-// n/4 - 1. Interpolated from this Q15 table of sin^2(pi/2 * t/64), within 5
-// LSB.
-constexpr uint32_t WINDOW_ONE = 32768;
-constexpr uint32_t WINDOW_Q = 15;
-constexpr uint32_t WINDOW_TABLE_STEPS = 64;
-constexpr uint16_t WINDOW_TABLE[WINDOW_TABLE_STEPS + 1] = {
-    0,     20,    79,    177,   315,   491,   705,   958,   1247,  1573,  1935,  2331,  2761,
-    3224,  3719,  4244,  4799,  5381,  5990,  6624,  7282,  7961,  8661,  9379,  10114, 10864,
-    11628, 12403, 13188, 13980, 14778, 15580, 16384, 17188, 17990, 18788, 19580, 20365, 21140,
-    21904, 22654, 23389, 24107, 24807, 25486, 26144, 26778, 27387, 27969, 28524, 29049, 29544,
-    30007, 30437, 30833, 31195, 31521, 31810, 32063, 32277, 32453, 32591, 32689, 32748, 32768,
-};
-
-// Window phase is Q24: [0, 2^24] spans the taper, and its top 6 bits index
-// the table.
-constexpr uint32_t PHASE_BITS = 24;
-constexpr uint32_t PHASE_ONE = 1U << PHASE_BITS;
-constexpr uint32_t PHASE_INDEX_SHIFT = PHASE_BITS - 6;  // log2(WINDOW_TABLE_STEPS) = 6
-constexpr uint32_t PHASE_FRAC_MASK = (1U << PHASE_INDEX_SHIFT) - 1;
 
 // Taper weight at distance u from the edge, Q15, at most 32767 so a windowed
 // 17-bit sample's product stays in int32. Only the table's end needs the cap:
@@ -103,6 +83,13 @@ void window_piece(const LpcAutocorrelation& ac, const int32_t* x, uint32_t len, 
         fall_begin = (fall_begin < rise_end) ? rise_end : fall_begin;
     }
     uint32_t i = 0;
+#if (FLAC_AVX2 == 1)
+    if (avx2_enabled()) {
+        const uint32_t vectors = (rise_end - i) / AVX2_VECTOR_SAMPLES;
+        avx2_taper(x + i, w + i, vectors, t0 + i, 1, step, shift);
+        i += vectors * AVX2_VECTOR_SAMPLES;
+    }
+#endif
     for (; i < rise_end; i++) {
         w[i] = ((x[i] * taper_weight(t0 + i, step)) + round) >> shift;
     }
@@ -116,6 +103,13 @@ void window_piece(const LpcAutocorrelation& ac, const int32_t* x, uint32_t len, 
             w[i] = clamp_windowed((x[i] + flat_round) >> scale_shift);
         }
     }
+#if (FLAC_AVX2 == 1)
+    if (avx2_enabled()) {
+        const uint32_t vectors = (len - i) / AVX2_VECTOR_SAMPLES;
+        avx2_taper(x + i, w + i, vectors, n - 1 - (t0 + i), -1, step, shift);
+        i += vectors * AVX2_VECTOR_SAMPLES;
+    }
+#endif
     for (; i < len; i++) {
         w[i] = ((x[i] * taper_weight(n - 1 - (t0 + i), step)) + round) >> shift;
     }
@@ -168,26 +162,11 @@ FLAC_ALWAYS_INLINE void correlate_pair(const int32_t* w, uint32_t len, uint32_t 
     sum1 += acc1;
 }
 
-// The wide path keeps windowed samples within +/-(2^23 - 1): full precision
-// for a 24-bit stream (its 25-bit side channel gives up one bit). A product
-// is then under 2^46, and a signal of at most 65535 samples sums under 2^62
-// at every lag: int64_t holds it without scaling.
-constexpr int32_t WIDE_WINDOWED_MAX = (int32_t{1} << 23) - 1;
-constexpr uint32_t WIDE_WINDOWED_BPS = 24;
-
 FLAC_ALWAYS_INLINE int32_t clamp_wide(int64_t v) {
     v = (v > WIDE_WINDOWED_MAX) ? WIDE_WINDOWED_MAX : v;
     return static_cast<int32_t>((v < -WIDE_WINDOWED_MAX) ? -WIDE_WINDOWED_MAX : v);
 }
 
-// The wide path's taper weight, Q31, within 2 LSB. Q15 weights' rounding
-// puts a floor under the windowed spectrum that a deep, oversampled signal's
-// prediction error sits far below. sin(z) is its Taylor series through z^11
-// where z <= pi/4, and 1 - sin^2(pi/2 - z) beyond, on prescaled Q31
-// coefficients so no step divides.
-constexpr uint32_t WIDE_WEIGHT_Q = 31;
-constexpr int64_t WIDE_WEIGHT_ONE = int64_t{1} << WIDE_WEIGHT_Q;
-constexpr int64_t WIDE_WEIGHT_ROUND = int64_t{1} << (WIDE_WEIGHT_Q - 1);
 // pi/2 in Q47, so z = u * (this / taper) >> 16 is Q31 with an error of
 // about 2^-32 for any u <= taper < 2^16.
 constexpr uint64_t WIDE_HALF_PI_Q47 = 221069929750889ULL;
@@ -196,10 +175,6 @@ constexpr uint64_t WIDE_HALF_PI_Q47 = 221069929750889ULL;
 FLAC_ALWAYS_INLINE uint64_t wide_weight_step(uint32_t taper) {
     return (WIDE_HALF_PI_Q47 + (taper / 2)) / taper;
 }
-
-// sin(z) = z + z^3 * P(z^2), with P's coefficients (-1/3!, 1/5!, -1/7!,
-// 1/9!, -1/11!) in Q31, listed innermost first for Horner's rule.
-constexpr int64_t WIDE_SINE_COEFFS[] = {-54, 5918, -426088, 17895697, -357913941};
 
 FLAC_ALWAYS_INLINE int64_t wide_taper_weight(uint32_t u, uint32_t taper, uint64_t step) {
     const bool upper = (2 * u) > taper;
@@ -240,6 +215,13 @@ void window_piece_wide(const LpcAutocorrelation& ac, const int32_t* x, uint32_t 
         fall_begin = (fall_begin < rise_end) ? rise_end : fall_begin;
     }
     uint32_t i = 0;
+#if (FLAC_AVX2 == 1)
+    if (avx2_enabled()) {
+        const uint32_t vectors = (rise_end - i) / AVX2_WIDE_VECTOR_SAMPLES;
+        avx2_taper_wide(x + i, w + i, vectors, t0 + i, 1, taper, step, shift);
+        i += vectors * AVX2_WIDE_VECTOR_SAMPLES;
+    }
+#endif
     for (; i < rise_end; i++) {
         const int64_t weight = wide_taper_weight(t0 + i, taper, step);
         w[i] = clamp_wide(((int64_t{x[i]} * weight) + round) >> shift);
@@ -247,6 +229,13 @@ void window_piece_wide(const LpcAutocorrelation& ac, const int32_t* x, uint32_t 
     for (; i < fall_begin; i++) {
         w[i] = clamp_wide((int64_t{x[i]} + flat_round) >> scale_shift);
     }
+#if (FLAC_AVX2 == 1)
+    if (avx2_enabled()) {
+        const uint32_t vectors = (len - i) / AVX2_WIDE_VECTOR_SAMPLES;
+        avx2_taper_wide(x + i, w + i, vectors, n - 1 - (t0 + i), -1, taper, step, shift);
+        i += vectors * AVX2_WIDE_VECTOR_SAMPLES;
+    }
+#endif
     for (; i < len; i++) {
         const int64_t weight = wide_taper_weight(n - 1 - (t0 + i), taper, step);
         w[i] = clamp_wide(((int64_t{x[i]} * weight) + round) >> shift);
@@ -306,10 +295,18 @@ void correlate_wide(const int32_t* w, uint32_t len, uint32_t lags, int64_t* sums
 #else
 // Every lag's sum over a windowed piece, in 64 bits (see WIDE_WINDOWED_MAX).
 void correlate_wide(const int32_t* w, uint32_t len, uint32_t lags, int64_t* sums) {
+    uint32_t first = 0;
+#if (FLAC_AVX2 == 1)
+    if (avx2_enabled()) {
+        const uint32_t vectors = len / AVX2_VECTOR_SAMPLES;
+        avx2_correlate_wide(w, vectors, lags, sums);
+        first = vectors * AVX2_VECTOR_SAMPLES;
+    }
+#endif
     for (uint32_t l = 0; l <= lags; l++) {
         const int32_t* partner = w - l;
         int64_t acc = 0;
-        for (uint32_t i = 0; i < len; i++) {
+        for (uint32_t i = first; i < len; i++) {
             acc += static_cast<int64_t>(w[i]) * partner[i];
         }
         sums[l] += acc;
@@ -699,6 +696,12 @@ void lpc_autocorrelation_update(LpcAutocorrelation& ac, const int32_t* samples, 
 #endif
         {
             uint32_t l = 0;
+#if (FLAC_AVX2 == 1)
+            if (avx2_enabled()) {
+                avx2_correlate_narrow(w, len, lags, ac.sum);
+                l = lags + 1;
+            }
+#endif
             for (; l + 1 <= lags; l += 2) {
                 correlate_pair(w, len, l, ac.sum[l], ac.sum[l + 1]);
             }
@@ -749,6 +752,12 @@ void lpc_stereo_autocorrelation_update(LpcStereoAutocorrelation& st, const int32
             work_left[i] += work_right[i];
         }
         uint32_t l = 0;
+#if (FLAC_AVX2 == 1)
+        if (avx2_enabled()) {
+            correlate_wide(sum, len, lags, st.sum_lr);
+            l = lags + 1;
+        }
+#endif
         for (; l + 1 <= lags; l += 2) {
             correlate_pair_64(sum, len, l, st.sum_lr[l], st.sum_lr[l + 1]);
         }
@@ -967,6 +976,8 @@ bool lpc_design(const LpcAutocorrelation& ac, uint32_t bps, uint32_t precision, 
 #endif
 #if (FLAC_PIE_ENABLED == 1)
     out.samples16 = !wide && bps <= PIE_LPC_SAMPLE_BITS;
+#elif (FLAC_AVX2 == 1)
+    out.samples16 = !wide && bps <= AVX2_LPC_SAMPLE_BITS;
 #endif
     return true;
 }
@@ -1159,6 +1170,45 @@ FLAC_NOINLINE void split_residuals(const LpcPredictor& predictor, const int32_t*
 }
 #endif  // FLAC_SPLIT_WIDE_LPC
 
+#if (FLAC_AVX2 == 1)
+
+// sum_terms() and its wide form over the kernels, which take the whole vectors
+uint64_t avx2_sum_terms(const LpcPredictor& predictor, const int32_t* x, uint32_t first, uint32_t m,
+                        bool& in_range) {
+    if (predictor.wide) {
+        const uint32_t vectors = (m - first) / AVX2_WIDE_VECTOR_SAMPLES;
+        uint64_t seen = 0;
+        const uint64_t total = avx2_lpc_residual_sum_wide(predictor, x + first, vectors, &seen);
+        in_range = in_range && (seen < static_cast<uint64_t>(LPC_WIDE_RESIDUAL_LIMIT));
+        return total + sum_terms_wide<LPC_MAX_ORDER>(
+                           predictor, x, first + (vectors * AVX2_WIDE_VECTOR_SAMPLES), m, in_range);
+    }
+    const uint32_t vectors = (m - first) / AVX2_VECTOR_SAMPLES;
+    uint32_t seen = 0;
+    uint32_t total = avx2_lpc_residual_sum(predictor, x + first, vectors, &seen);
+    in_range = in_range && (seen < static_cast<uint32_t>(LPC_RESIDUAL_LIMIT));
+    total += sum_terms<LPC_MAX_ORDER>(predictor, x, first + (vectors * AVX2_VECTOR_SAMPLES), m,
+                                      in_range);
+    return total;
+}
+
+// residuals_in_place() and its wide form over the kernels: the whole vectors at the top
+// first, then the samples below them, so that every residual still reads samples
+void avx2_residuals_in_place(const LpcPredictor& predictor, int32_t* x, uint32_t first,
+                             uint32_t m) {
+    if (predictor.wide) {
+        const uint32_t below = first + ((m - first) % AVX2_WIDE_VECTOR_SAMPLES);
+        avx2_lpc_residuals_wide(predictor, x + below, (m - below) / AVX2_WIDE_VECTOR_SAMPLES);
+        residuals_in_place_wide<LPC_MAX_ORDER>(predictor, x, first, below);
+        return;
+    }
+    const uint32_t below = first + ((m - first) % AVX2_VECTOR_SAMPLES);
+    avx2_lpc_residuals(predictor, x + below, (m - below) / AVX2_VECTOR_SAMPLES);
+    residuals_in_place<LPC_MAX_ORDER>(predictor, x, first, below);
+}
+
+#endif  // FLAC_AVX2
+
 // Load a piece behind the walk's history: work = [the previous
 // LPC_MAX_ORDER samples, the piece]. Returns how many of the piece's samples
 // are warmup (the signal's first `order`), which have no residuals, and
@@ -1303,6 +1353,11 @@ uint64_t lpc_residual_sum(const LpcPredictor& predictor, LpcResidualState& state
         return total;
     }
 #endif
+#if (FLAC_AVX2 == 1)
+    if (avx2_enabled()) {
+        return avx2_sum_terms(predictor, x, first, m, state.in_range);
+    }
+#endif
     if (predictor.wide) {
         if (predictor.order <= 4) {
             return sum_terms_wide<4>(predictor, x, first, m, state.in_range);
@@ -1336,6 +1391,13 @@ const int32_t* lpc_residuals(const LpcPredictor& predictor, LpcResidualState& st
 #if FLAC_SPLIT_WIDE_LPC
     if (predictor.split) {
         split_residuals(predictor, samples, work, first, m);
+        count = m - first;
+        return x + first;
+    }
+#endif
+#if (FLAC_AVX2 == 1)
+    if (avx2_enabled()) {
+        avx2_residuals_in_place(predictor, x, first, m);
         count = m - first;
         return x + first;
     }
