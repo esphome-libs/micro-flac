@@ -30,7 +30,7 @@ Files are named for the FLAC concept they handle. A concept both directions touc
 - `flac_decoder.cpp` - `FLACDecoder`: state machine, container detection, frame headers and footers, pending output
 - `subframe_decoder.cpp` - `FLACDecoder::SubframeDecoder`: subframe and residual decoding, with the bit reader's state and the [sample buffers](#sample-buffers)
 - `first_frame_search.cpp` - `FLACDecoder::FirstFrameSearch`: finding a frame header in a stream with no STREAMINFO, and the limit on the bytes skipped before it
-- `ogg_reader.h` / `ogg_reader.cpp` - `OggReader`: strips the Ogg pages and the mapping's prefix off an Ogg FLAC stream, and skips what a malformed packet holds after its frame
+- `ogg_reader.h` / `ogg_reader.cpp` - `OggReader`: strips the Ogg pages and the mapping's prefix off an Ogg FLAC stream, and skips what a malformed packet holds after its frame or the metadata
 - `metadata.cpp` - `FLACDecoder::MetadataReader`: parsing the metadata blocks before the first frame and storing the ones the caller asked for; also `FLACMetadataBlock` and `FLACStreamInfo`
 - `decorrelation.h` / `decorrelation.cpp` - `decorrelate_packed()` for the LEFT_SIDE, RIGHT_SIDE, and MID_SIDE joint stereo modes
 - `lpc.h` / `lpc.cpp` - Fixed-predictor and LPC restoration: overflow detection, the C loops and the MAC16 dispatch
@@ -102,7 +102,7 @@ DETECT_CONTAINER ──→ HEADER ──→ AUDIO
 
 In the Ogg path, `OggReader` uses `micro_ogg::OggDemuxer` to strip Ogg page framing and the 9-byte BOS prefix (`0x7F "FLAC" 0x01 ...`), and `decode_ogg` passes the raw FLAC data it returns to `decode_native` for the actual header/frame parsing.
 
-A packet holds one frame, so bytes after the frame, a frame that fails, or a frame still unfinished at the packet's end make the packet malformed. `decode_ogg()` then has the reader skip to the packet's end (`OggReader::skip_packet()`), returning one error for the packet, and the next packet decodes as usual. The demuxer counts all the packet's bytes in the input as consumed when it hands them over, so for extra bytes after a good frame `decode_ogg()` takes them back out of `bytes_consumed`, and the reader skips them itself on the next call (`unread_bytes_`). That makes the frame's call end at the same byte however the input is chunked, and a caller at the end of its input still makes the call that reports them. An unfinished frame is dropped at the packet's end, so it can't take the next packet's bytes as its own.
+A packet holds one frame or metadata, so bytes after the frame or the last metadata block, a frame that fails, or a frame still unfinished at the packet's end make the packet malformed. `decode_ogg()` then has the reader skip to the packet's end (`OggReader::skip_packet()`), returning one error for the packet, and the next packet decodes as usual. The demuxer counts all the packet's bytes in the input as consumed when it hands them over, so for extra bytes after a good frame or the metadata `decode_ogg()` takes them back out of `bytes_consumed`, and the reader skips them itself on the next call (`unread_bytes_`). That makes the call end at the same byte however the input is chunked, and a caller at the end of its input still makes the call that reports them. An unfinished frame is dropped at the packet's end, so it can't take the next packet's bytes as its own.
 
 ### Frame Decode Stages (`FrameDecodeStage`)
 

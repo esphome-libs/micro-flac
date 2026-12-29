@@ -17,14 +17,16 @@
 // The Ogg mapping puts exactly one frame in a packet. Bytes after a frame in its packet, or a
 // frame that doesn't decode, cost only that packet: the decoder reports one error and resumes
 // at the next packet. Checks, at each input chunk size, with whole-block and small output
-// buffers, through both decode() overloads, with one packet or several on a page, and with and
-// without the end-of-stream flag:
+// buffers, and through both decode() overloads (1 to 4 also with one packet or several on a page,
+// and with and without the end-of-stream flag, except after metadata):
 //
 //   1. A frame with bytes after it is output whole. Then one SYNC_NOT_FOUND, with no samples,
 //      and the next frame. The extra bytes may be zeros or another valid frame, follow any
 //      frame including the last, and lie on the frame's page or the following ones. A loop that
 //      stops when its input and the pending samples run out sees the error for the last packet
 //      too, since bytes_consumed ends at the frame.
+//      Bytes after the last metadata block are reported in the same way, after HEADER_READY,
+//      and don't cost the first frame.
 //   2. A frame in a new format is reported and output before the error too.
 //   3. A corrupt frame returns its own error once, whatever else its packet holds.
 //   4. A packet that ends before its frame does returns one SYNC_NOT_FOUND at its end, and the
@@ -43,6 +45,7 @@
 #include "synthetic_stream.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <vector>
@@ -106,6 +109,17 @@ SyntheticStream build_ogg(const std::vector<Packet>& packets, const Layout& layo
     return stream;
 }
 
+// Appends a packet of any size, one segment to a page
+void append_long_packet(Bytes& out, uint8_t flags, uint32_t& sequence, const Bytes& packet) {
+    for (size_t start = 0; start <= packet.size(); start += 255) {
+        const size_t length = std::min(packet.size() - start, size_t{255});
+        const Bytes segment(packet.begin() + static_cast<std::ptrdiff_t>(start),
+                            packet.begin() + static_cast<std::ptrdiff_t>(start + length));
+        append_ogg_page(out, start == 0 ? flags : PAGE_CONTINUED, sequence++,
+                        {static_cast<uint8_t>(length)}, segment);
+    }
+}
+
 // An error, and how many frames are output before it
 struct ExpectedError {
     FLACDecoderResult result;
@@ -114,9 +128,9 @@ struct ExpectedError {
 
 // Decode with the documented loop and expect exactly these frames and errors, in order, then
 // the stream's end. run_decoder() checks that no error comes in the middle of a frame's output.
-void expect_decode(const SyntheticStream& stream, const std::vector<size_t>& frames,
-                   const std::vector<ExpectedError>& errors, bool eos, const char* name,
-                   const RunConfig& cfg) {
+DecodeRun expect_decode(const SyntheticStream& stream, const std::vector<size_t>& frames,
+                        const std::vector<ExpectedError>& errors, bool eos, const char* name,
+                        const RunConfig& cfg) {
     const int failures_before = g_failures;
     FLACDecoder decoder;
     decoder.set_format_change_enabled(true);
@@ -143,6 +157,7 @@ void expect_decode(const SyntheticStream& stream, const std::vector<size_t>& fra
         std::printf("  ^ %s (chunk %zu, frames %u, 32-bit %d, eos %d)\n", name, cfg.chunk_size,
                     cfg.output_frames, cfg.output_32bit, eos);
     }
+    return run;
 }
 
 void test_extra_bytes(const Layout& layout, const RunConfig& cfg) {
@@ -169,6 +184,50 @@ void test_extra_bytes(const Layout& layout, const RunConfig& cfg) {
         expect_decode(build_ogg(packets, layout), all, errors, layout.eos,
                       "extra bytes after every frame", cfg);
     }
+}
+
+// The metadata's last packet holds `extra` bytes after its last block: STREAMINFO, or a PADDING
+// block in a packet of its own
+void test_extra_bytes_after_metadata(size_t extra, bool padding, const RunConfig& cfg) {
+    const SyntheticStream native = build_stream(STEREO_16_44K, {STEREO_16_44K, STEREO_16_44K});
+    Bytes packet = {0x7F, 'F', 'L', 'A', 'C', 0x01, 0x00, 0x00, 0x00};
+    packet.insert(packet.end(), native.bytes.begin(), native.bytes.begin() + STREAMINFO_END);
+
+    SyntheticStream stream = native;
+    stream.bytes.clear();
+    stream.frame_payload.clear();
+    uint32_t sequence = 0;
+    uint8_t flags = PAGE_BOS;
+    if (padding) {
+        packet[9 + 4] &= 0x7F;  // STREAMINFO is not the last block
+        append_long_packet(stream.bytes, flags, sequence, packet);
+        flags = 0;
+        packet = Bytes(255, 0x00);  // Its end is an empty segment on the next page
+        packet[0] = 0x81;
+        packet[3] = 251;
+    }
+    const size_t metadata_end = stream.bytes.size() + 28 + packet.size();  // Page header, lacing
+    packet.insert(packet.end(), extra, 0x00);
+    append_long_packet(stream.bytes, flags, sequence, packet);
+    size_t start = STREAMINFO_END;
+    for (size_t& frame_end : stream.frame_ends) {
+        append_long_packet(stream.bytes, 0, sequence,
+                           Bytes(native.bytes.begin() + static_cast<std::ptrdiff_t>(start),
+                                 native.bytes.begin() + static_cast<std::ptrdiff_t>(frame_end)));
+        start = frame_end;
+        frame_end = stream.bytes.size();
+    }
+
+    std::vector<ExpectedError> errors;
+    if (extra != 0) {
+        errors.push_back({EXTRA_BYTES, 0});
+    }
+    const DecodeRun run =
+        expect_decode(stream, {0, 1}, errors, false, "extra bytes after the metadata", cfg);
+    EXPECT(run.header_ready_positions == std::vector<size_t>{metadata_end},
+           "%zu extra bytes: HEADER_READY at %zu, not %zu (chunk %zu)", extra,
+           run.header_ready_positions.empty() ? 0 : run.header_ready_positions[0], metadata_end,
+           cfg.chunk_size);
 }
 
 void test_extra_bytes_after_format_change(const Layout& layout, const RunConfig& cfg) {
@@ -260,16 +319,11 @@ SyntheticStream build_continued_packet(const Bytes& frame, size_t extra) {
     EXPECT(frame.size() == 255, "test frame is %zu bytes, not 255", frame.size());
     SyntheticStream stream;
     append_ogg_header(stream.bytes, build_stream(STEREO_8_48K, {}));
-    append_ogg_page(stream.bytes, 0, 1, {255}, frame);
-    stream.frame_ends.push_back(stream.bytes.size());
-    uint32_t sequence = 2;
-    size_t segment = 255;
-    while (segment == 255) {
-        segment = std::min(extra, size_t{255});
-        extra -= segment;
-        append_ogg_page(stream.bytes, PAGE_CONTINUED, sequence++, {static_cast<uint8_t>(segment)},
-                        Bytes(segment, 0x00));
-    }
+    stream.frame_ends.push_back(stream.bytes.size() + 28 + frame.size());  // Page header, lacing
+    uint32_t sequence = 1;
+    Bytes packet = frame;
+    packet.insert(packet.end(), extra, 0x00);
+    append_long_packet(stream.bytes, 0, sequence, packet);
     append_ogg_packet(stream.bytes, 0, sequence, make_frame(1, STEREO_8_48K, 0, BLOCK_SIZE));
     stream.frame_ends.push_back(stream.bytes.size());
     stream.formats = {STEREO_8_48K, STEREO_8_48K};
@@ -333,9 +387,10 @@ void test_continued_packet(const RunConfig& cfg) {
 
     for (bool eos : {false, true}) {
         const SyntheticStream stream = build_empty_last_page(frame, eos);
-        expect_decode(stream, {0}, {}, eos, "valid 255-byte packet, empty last page", cfg);
+        const DecodeRun run =
+            expect_decode(stream, {0}, {}, eos, "valid 255-byte packet, empty last page", cfg);
         // The call that reads the last page reports the end: a loop makes no call after it
-        EXPECT(run_decoder(stream, cfg).end_of_stream == eos,
+        EXPECT(run.end_of_stream == eos,
                "wrong end of stream for an empty last page (chunk %zu, eos %d)", cfg.chunk_size,
                eos);
         expect_decode(build_empty_last_page(cut, eos), {}, {{CUT_FRAME, 0}}, eos,
@@ -474,6 +529,11 @@ int main() {
                         test_corrupt_frames(layout, cfg);
                         test_cut_frames(layout, cfg);
                     }
+                }
+                // 204 and 255 make packets that end in an empty segment
+                for (size_t extra : {0, 1, 5, 20, 204, 255, 300}) {
+                    test_extra_bytes_after_metadata(extra, false, cfg);
+                    test_extra_bytes_after_metadata(extra, true, cfg);
                 }
                 test_continued_packet(cfg);
                 test_empty_packet(cfg);
