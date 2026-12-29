@@ -224,7 +224,7 @@ What shapes the C++ around them:
 
 ### AVX2 Kernels
 
-On x86-64 (GCC or Clang), the scan and the LPC loops have AVX2 kernels in `src/x86/`, declared in `x86/avx2_kernels.h` and laid out as the PIE kernels are: a kernel takes a count of whole vectors, and the C++ beside the scalar loop it replaces (behind `#if (FLAC_AVX2 == 1)`) calls it and runs the scalar loop over what is left. Each kernel is compiled for AVX2 on its own (`FLAC_AVX2_TARGET`), so the build's `-march` does not matter, and is called only where `avx2_enabled()` finds the instructions at run time. `MICRO_FLAC_DISABLE_X86_AVX2` (host CMake `-DMICRO_FLAC_ENABLE_X86_AVX2=OFF`) compiles them out. GCC vectorizes almost none of these loops itself.
+On x86-64 (GCC or Clang), the scan and the LPC loops have AVX2 kernels in `src/x86/`, declared in `x86/avx2_kernels.h` and laid out as the PIE kernels are: a kernel takes a count of whole vectors, and the C++ beside the scalar loop it replaces (behind `#if (FLAC_AVX2 == 1)`) calls it and runs the scalar loop over what is left. Each kernel is compiled for AVX2 on its own (`FLAC_AVX2_TARGET`), so the build's `-march` does not matter, and is called only where `avx2_enabled()` finds the instructions at run time. `MICRO_FLAC_DISABLE_X86_AVX2` (host CMake `-DMICRO_FLAC_ENABLE_X86_AVX2=OFF`) compiles them out.
 
 Every kernel computes exactly what its scalar loop does, so the output is unchanged:
 

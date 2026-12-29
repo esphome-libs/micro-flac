@@ -16,7 +16,7 @@ function(flac_configure_host TARGET SOURCE_DIR)
     )
 
     target_compile_options(${TARGET} PRIVATE
-        -O2
+        -O3
         -Wall
         -Wextra
         -Wpedantic
