@@ -29,8 +29,9 @@ namespace micro_flac {
 
 /// @brief Strips the Ogg pages and the mapping's prefix off a stream, in input chunks of any size
 ///
-/// A packet holds one metadata block or one frame. Bytes after a packet's frame are malformed: the
-/// decoder says when the frame ends (skip_packet()), and read() skips the rest.
+/// A packet holds one metadata block or one frame. Bytes after a frame or the last metadata block
+/// in its packet are malformed: the decoder says where it ends (skip_packet()), and read() skips
+/// the rest.
 class OggReader {
 public:
     /// @brief Bytes of one packet, in the caller's input
@@ -47,12 +48,13 @@ public:
     /// @param[in,out] consumed The position in `input`: moves past what is read, `chunk` included
     /// @return FLAC_DECODER_SUCCESS: `chunk` is set.
     ///         FLAC_DECODER_NEED_MORE_DATA, FLAC_DECODER_END_OF_STREAM: no more in this input.
-    ///         FLAC_DECODER_ERROR_SYNC_NOT_FOUND: bytes after a packet's frame, once a packet.
+    ///         FLAC_DECODER_ERROR_SYNC_NOT_FOUND: bytes to skip in a packet, once a packet.
     ///         FLAC_DECODER_ERROR_OGG_DEMUX, FLAC_DECODER_ERROR_OGG_BAD_HEADER: fatal.
     FLACDecoderResult read(const uint8_t* input, size_t input_length, size_t& consumed,
                            Chunk& chunk);
 
-    /// @brief Skip the rest of the packet `chunk` is from: its frame has decoded or failed
+    /// @brief Skip the rest of the packet `chunk` is from: its frame has decoded or failed, or the
+    ///        metadata has ended
     /// @param unread Bytes at the chunk's end that the caller gives back, to come again at the
     ///        start of the next input
     /// @param error_reported Whether the packet's error has been returned: read() reports the

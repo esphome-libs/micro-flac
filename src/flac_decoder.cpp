@@ -311,7 +311,7 @@ FLACDecoderResult FLACDecoder::decode_ogg(const uint8_t* input, size_t input_len
             return this->set_fatal_error(result);
         }
         if (result != FLAC_DECODER_SUCCESS) {
-            return result;  // No more data, or bytes after a packet's frame
+            return result;  // No more data, or skipped bytes
         }
 
         size_t used = 0;
@@ -330,10 +330,11 @@ FLACDecoderResult FLACDecoder::decode_ogg(const uint8_t* input, size_t input_len
             return this->set_fatal_error(result);
         }
 
-        // Return a good frame alone, leaving any bytes after it in this call's input for the next
-        // call to report. bytes_consumed then ends at the frame however the input is chunked, so
-        // a caller at the end of its input still makes that call.
-        if (result == FLAC_DECODER_SUCCESS || result == FLAC_DECODER_STREAM_INFO_CHANGED) {
+        // Return a good frame, or the end of the metadata, alone, leaving any bytes after it in
+        // this call's input for the next call to report. bytes_consumed then ends there however
+        // the input is chunked, so a caller at the end of its input still makes that call.
+        if (result == FLAC_DECODER_SUCCESS || result == FLAC_DECODER_STREAM_INFO_CHANGED ||
+            result == FLAC_DECODER_HEADER_READY) {
             const size_t unread = chunk.length - used;
             bytes_consumed -= unread;
             this->ogg_reader_->skip_packet(chunk, unread, false);
@@ -346,14 +347,7 @@ FLACDecoderResult FLACDecoder::decode_ogg(const uint8_t* input, size_t input_len
             return result;
         }
 
-        // The reader is past the whole chunk, so any other result that leaves bytes behind
-        // (HEADER_READY) loses them
-        if (used != chunk.length) {
-            return this->set_fatal_error(FLAC_DECODER_ERROR_OGG_DEMUX);
-        }
-        if (result != FLAC_DECODER_NEED_MORE_DATA) {
-            return result;  // HEADER_READY
-        }
+        assert(result == FLAC_DECODER_NEED_MORE_DATA && used == chunk.length);
         // A packet that ends before its frame does: the next packet is not the rest of it
         if (chunk.ends_packet && this->frame_.stage != FrameDecodeStage::IDLE) {
             this->reset_frame_state();

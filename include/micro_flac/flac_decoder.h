@@ -390,10 +390,11 @@ public:
     ///       In Ogg FLAC, the following calls skip the rest of a failed frame's packet and decode
     ///       the next one, so advance by bytes_consumed and no further. Bytes after the frame in
     ///       its packet are an error too: the frame is output first, whole, then one call returns
-    ///       FLAC_DECODER_ERROR_SYNC_NOT_FOUND. A packet that ends before its frame does returns
-    ///       that code too, and the frame is lost. Two errors are fatal in Ogg FLAC, as below:
-    ///       FLAC_DECODER_ERROR_FRAME_MISMATCH and FLAC_DECODER_ERROR_OGG_DEMUX. Two negative
-    ///       codes are not errors in the stream and keep a frame pending instead:
+    ///       FLAC_DECODER_ERROR_SYNC_NOT_FOUND. So are bytes after the last metadata block in its
+    ///       packet, once HEADER_READY has been returned. A packet that ends before its frame does
+    ///       returns that code too, and the frame is lost. Two errors are fatal in Ogg FLAC, as
+    ///       below: FLAC_DECODER_ERROR_FRAME_MISMATCH and FLAC_DECODER_ERROR_OGG_DEMUX. Two
+    ///       negative codes are not errors in the stream and keep a frame pending instead:
     ///       FLAC_DECODER_STREAM_INFO_CHANGED (reconfigure for the new format) and
     ///       FLAC_DECODER_ERROR_OUTPUT_TOO_SMALL (enlarge the buffer). After them, advance by
     ///       bytes_consumed as always but skip no further input, or the start of the next frame is
