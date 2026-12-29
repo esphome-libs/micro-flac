@@ -239,7 +239,7 @@ With a nonzero limit, a `fLaC` stream behind other data (such as an ID3v2 tag) i
 | ---- | ----- | ----------- |
 | `FLAC_DECODER_SUCCESS` | 0 | Frame decoded successfully |
 | `FLAC_DECODER_HEADER_READY` | 1 | Header parsed, stream info available (allocate output buffer now) |
-| `FLAC_DECODER_END_OF_STREAM` | 2 | No more frames to decode |
+| `FLAC_DECODER_END_OF_STREAM` | 2 | An Ogg FLAC stream's last page is done. Native FLAC has no end marker and never returns this: stop when the input has run out and `get_pending_samples()` is 0. To check that nothing is missing, compare with `total_samples_per_channel()`, which is 0 when unknown and wrong in some files |
 | `FLAC_DECODER_NEED_MORE_DATA` | 3 | Not enough input data; feed more and call `decode()` again |
 | `FLAC_DECODER_ERROR_FRAME_MISMATCH` | -18 | A frame's sample rate, channel count, or bit depth differs from the stream's, with format changes disabled (the default). Rejected at the frame's header; fatal in Ogg FLAC |
 | `FLAC_DECODER_ERROR_INVALID_ARGUMENT` | -21 | `input` is null with a nonzero `input_len`, or `output` is null after `HEADER_READY`. Fix the argument and retry; the decoder's state is unchanged. A null `input` with `input_len` 0 is valid: it supplies no new bytes |

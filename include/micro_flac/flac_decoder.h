@@ -77,7 +77,7 @@ enum FLACDecoderResult : int8_t {
     // Success / informational (>= 0)
     FLAC_DECODER_SUCCESS = 0,         // Frame decoded (check samples_decoded)
     FLAC_DECODER_HEADER_READY = 1,    // Header parsed, stream info available
-    FLAC_DECODER_END_OF_STREAM = 2,   // No more frames
+    FLAC_DECODER_END_OF_STREAM = 2,   // Ogg FLAC only: its last page is done (see decode())
     FLAC_DECODER_NEED_MORE_DATA = 3,  // Feed more input data
 
     // Errors (< 0)
@@ -192,6 +192,7 @@ public:
     uint32_t bytes_per_sample() const {
         return (bits_per_sample() + 7) / 8;
     }
+    /// @brief The header's claim: 0 if unknown, and some files get it wrong
     uint64_t total_samples_per_channel() const {
         return (static_cast<uint64_t>(raw_[13] & 0x0F) << 32) |
                (static_cast<uint64_t>(raw_[14]) << 24) | (static_cast<uint64_t>(raw_[15]) << 16) |
@@ -337,7 +338,9 @@ public:
     ///         FLAC_DECODER_SUCCESS when samples were output (a whole frame, or with a
     ///         buffer smaller than the frame, the part that fit)
     ///         FLAC_DECODER_NEED_MORE_DATA when more input is needed
-    ///         FLAC_DECODER_END_OF_STREAM when decoding is complete
+    ///         FLAC_DECODER_END_OF_STREAM after an Ogg FLAC stream's last page. Native FLAC has
+    ///         no end marker, so it never returns this: it is complete once the caller's input
+    ///         has run out and no samples are pending
     ///         FLAC_DECODER_STREAM_INFO_CHANGED when a frame's sample rate, channel count, or
     ///         bit depth differs from the stream's and format changes are enabled
     ///         (recoverable, see the note below); FLAC_DECODER_ERROR_FRAME_MISMATCH when they
