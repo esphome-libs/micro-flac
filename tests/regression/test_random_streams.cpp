@@ -15,7 +15,8 @@
 // Regression test: random valid streams must decode to the samples they were made from, whatever
 // the input chunks, output buffer sizes and output overloads. The decoder works on a slice of a
 // channel at a time, so predictor history, Rice partitions and resumed calls all have to carry over
-// from one slice to the next.
+// from one slice to the next. A reset() at any byte must leave nothing behind from the frame it
+// drops.
 //
 // A small encoder picks any legal coding at random, not only what real encoders choose: every
 // stereo mode, predictor order and depth, wasted bits, escaped partitions, short and odd block
@@ -348,6 +349,25 @@ Stream random_stream() {
     return stream;
 }
 
+// Decodes the stream up to a random byte, then resets the decoder there
+bool drop_midway(FLACDecoder& decoder, const Stream& stream, std::vector<int32_t>& output) {
+    const std::vector<uint8_t> start(
+        stream.bytes.begin(),
+        stream.bytes.begin() + pick(static_cast<uint32_t>(stream.bytes.size())));
+    size_t position = 0;
+    while (position < start.size()) {
+        size_t consumed = 0;
+        size_t decoded = 0;
+        if (decoder.decode(start.data() + position, start.size() - position, output.data(),
+                           output.size(), consumed, decoded) < 0) {
+            return false;
+        }
+        position += consumed;
+    }
+    decoder.reset();
+    return true;
+}
+
 // Decodes with random chunks and output buffers, a random overload for every call, and compares
 // with the samples the stream was made from
 bool decodes_exactly(const Stream& stream, uint32_t number) {
@@ -358,6 +378,10 @@ bool decodes_exactly(const Stream& stream, uint32_t number) {
     const uint32_t bytes = (stream.depth + 7) / 8;
     FLACDecoder decoder;
     std::vector<int32_t> output(static_cast<size_t>(MAX_BLOCK_SIZE) * stream.channels + 1);
+    if (pick(2) != 0 && !drop_midway(decoder, stream, output)) {
+        std::printf("FAIL: stream %u: error before the reset\n", static_cast<unsigned>(number));
+        return false;
+    }
     size_t position = 0;
     size_t checked = 0;
     while (position < stream.bytes.size() || decoder.get_pending_samples() != 0) {

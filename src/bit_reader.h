@@ -128,7 +128,7 @@ static constexpr uint32_t BIT_BUFFER_SHIFT_MASK = BIT_BUFFER_BITS - 1;
 // spill/reload bit_buffer_ (and others) on every iteration.
 //
 // These helpers are the single implementation of the bit-stream primitives.
-// FLACDecoder::read_uint is a thin wrapper that copies state between `this->`
+// SubframeDecoder::read_uint is a thin wrapper that copies state between `this->`
 // and a stack-local struct around a call to read_uint_local.
 // Rice-coded residual reads (decode_rice_samples) use read_rice_sint_local
 // directly against a shared BitReaderLocal to avoid paying for an extra

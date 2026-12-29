@@ -629,19 +629,6 @@ private:
         FRAME_FOOTER,  // Reading + discarding CRC-16 (2 bytes)
     };
 
-    /// @brief Substage within subframe decoding
-    enum class SubframeDecodeStage : uint8_t {
-        SUBFRAME_HEADER,           // Reading subframe type + wasted bits
-        SUBFRAME_CONSTANT,         // Reading constant value
-        SUBFRAME_VERBATIM,         // Reading verbatim samples
-        SUBFRAME_WARMUP,           // Reading warm-up samples (fixed/LPC)
-        LPC_PARAMS,                // Reading LPC precision, shift, coefficients
-        RESIDUAL_HEADER,           // Reading residual method + partition order
-        RESIDUAL_PARTITION_PARAM,  // Reading partition Rice parameter
-        RESIDUAL_ESCAPE_BITS,      // Reading 5-bit escape sample size
-        RESIDUAL_SAMPLES,          // Decoding rice/escape samples
-    };
-
     // ========================================
     // Private Structs
     // ========================================
@@ -747,63 +734,216 @@ private:
         bool allocation_failed_{false};
     };
 
+    /// @brief Decodes a frame's subframes into packed samples, and holds them until they are output
+    ///
+    /// start() takes the block from the frame's header. decode() then reads the subframes from
+    /// input chunks of any size, and skip_padding() and read_crc16() the frame's footer, which
+    /// starts in the bits decode() has loaded.
+    class SubframeDecoder {
+    public:
+        /// @brief A frame's format, from its header
+        struct Block {
+            uint32_t size;  // Samples per channel
+            uint32_t channels;
+            uint32_t channel_assignment;
+            uint32_t bits_per_sample;
+        };
+
+        SubframeDecoder() = default;
+        ~SubframeDecoder();
+        SubframeDecoder(const SubframeDecoder&) = delete;
+        SubframeDecoder& operator=(const SubframeDecoder&) = delete;
+
+        /// @brief Start a frame, with sample buffers for blocks of up to `max_block_size` samples
+        ///        (or for this one, if it is longer)
+        /// @return false if an allocation failed
+        bool start(const Block& block, uint32_t max_block_size);
+        const Block& get_block() const {
+            return this->block_;
+        }
+        void free_buffers();
+
+        /// @brief Decode the frame's subframes, going on where the last call stopped
+        /// @return FLAC_DECODER_SUCCESS after the last one, else FLAC_DECODER_NEED_MORE_DATA or
+        ///         an error
+        FLACDecoderResult decode(const uint8_t* input, size_t length);
+
+        /// @brief Write the decoded block's frames [first, first + frames), interleaved
+        void write_frames(uint8_t* output, uint32_t first, uint32_t frames,
+                          bool output_32bit) const;
+
+        /// @brief Go on reading from `input`: the last call used up the previous one
+        void set_input(const uint8_t* input, size_t length);
+        /// @brief Skip to the end of the byte the last subframe ends in
+        /// @return Bytes of the input before the frame's CRC-16
+        size_t skip_padding();
+        /// @return false if the input ends first
+        bool read_crc16(uint16_t& crc);
+
+        /// @brief Bytes of the input read so far, a partly read one included
+        size_t get_bytes_read() const;
+        /// @brief The same with the bytes the bit reader has loaded ahead
+        size_t get_bytes_loaded() const {
+            return this->buffer_index_;
+        }
+
+    private:
+        /// @brief Substage within subframe decoding
+        enum class SubframeDecodeStage : uint8_t {
+            SUBFRAME_HEADER,           // Reading subframe type + wasted bits
+            SUBFRAME_CONSTANT,         // Reading constant value
+            SUBFRAME_VERBATIM,         // Reading verbatim samples
+            SUBFRAME_WARMUP,           // Reading warm-up samples (fixed/LPC)
+            LPC_PARAMS,                // Reading LPC precision, shift, coefficients
+            RESIDUAL_HEADER,           // Reading residual method + partition order
+            RESIDUAL_PARTITION_PARAM,  // Reading partition Rice parameter
+            RESIDUAL_ESCAPE_BITS,      // Reading 5-bit escape sample size
+            RESIDUAL_SAMPLES,          // Decoding rice/escape samples
+        };
+
+        struct SubframeState {
+            uint32_t slice_start{0};      // The channel's samples already in frame_buffer_
+            uint32_t slice_pos{0};        // Samples decoded into the working slice
+            uint32_t shift{0};            // Wasted bits shift
+            uint32_t bits_per_sample{0};  // Effective sample depth
+            SubframeDecodeStage stage{SubframeDecodeStage::SUBFRAME_HEADER};  // Substage
+            uint8_t type{0};                                                  // Subframe type code
+            bool wasted_pending{false};  // Resuming mid-wasted-bits-loop
+        };
+
+        // LPC coefficient *values* fit in int16_t: FLAC spec bounds coefficient precision to
+        // <= 15 bits (RFC 9639 §9.2.6), so values are in [-16384, 16383]. Storing them as
+        // int16_t halves this array from 128 bytes to 64 bytes per decoder instance. The MAC16
+        // loops take them two to a register, so they are aligned; the C++ loops rely on
+        // implicit int16_t -> int32_t promotion in the multiply step.
+        struct LpcState {
+            // LPC coefficients (precision <= 15 bits => fits int16_t), after the leading zeros
+            // LpcFilter (lpc.h) wants
+            alignas(4) int16_t coefs[32]{};
+            uint32_t order{0};       // Prediction order
+            uint32_t precision{0};   // Coefficient precision
+            int32_t shift{0};        // Quantization shift
+            uint32_t coef_idx{0};    // Coefficient read progress
+            int32_t coef_sum{0};     // Sum of the coefficients
+            bool small_sums{false};  // lpc_has_small_sums()
+        };
+
+        struct ResidualState {
+            uint32_t partition_order{0};
+            uint32_t partition_idx{0};   // Partitions whose parameter has been read
+            uint32_t partition_left{0};  // Samples left in the current partition
+            uint32_t param{0};           // Current Rice parameter
+            uint32_t escape_bits{0};     // Bits per escape sample
+            uint8_t param_bits{0};       // 4 or 5
+            uint8_t escape_param{0};     // 0xF or 0x1F
+            bool is_escape{false};       // Escape partition flag
+        };
+
+        struct RiceState {
+            uint32_t unary_count{0};     // Accumulated unary count
+            bool binary_pending{false};  // Unary done, binary read pending
+            bool pending{false};         // A rice read was interrupted and needs resume
+        };
+
+        /// @brief Decode a single subframe a slice at a time, storing each slice in frame_buffer_
+        /// SampleT = int32_t for normal channels, int64_t for a 33-bit side channel
+        template <typename SampleT>
+        FLACDecoderResult decode_subframe_impl(uint32_t channel, uint32_t bits_per_sample);
+
+        /// @brief Decode the residuals of the working slice's samples up to `length`, resuming from
+        ///        saved state if applicable
+        template <typename SampleT>
+        FLACDecoderResult decode_residuals(SampleT* slice, uint32_t length);
+
+        /// @brief Read the next `count` samples of an escaped partition, stored raw
+        template <typename SampleT>
+        FLACDecoderResult decode_escaped_samples(SampleT* out_ptr, uint32_t count);
+
+        /// @brief Read partition parameter and escape bits, advancing stage accordingly
+        FLACDecoderResult read_partition_param();
+
+        /// @brief Decode the next `count` samples of a non-escape Rice partition (out-of-lined on
+        /// purpose). Kept non-inline so the tight loop gets a clean register file, free of
+        /// pressure from the surrounding subframe state machine.
+        template <typename SampleT>
+        FLACDecoderResult decode_rice_samples(SampleT* out_ptr, uint8_t rice_param, uint32_t count);
+
+        /// @brief Turn the working slice's residuals into samples, keeping the last ones as the
+        ///        next slice's history
+        template <typename SampleT>
+        void restore_slice(SampleT* slice, uint32_t length);
+
+        /// @brief Pack the working slice into frame_buffer_, decorrelating a stereo pair's second
+        ///        channel, and move on to the next slice
+        template <typename SampleT>
+        void store_slice(const SampleT* slice, uint32_t channel, uint32_t length);
+
+        /// @brief The working slice's first sample; the history comes right before it
+        template <typename SampleT>
+        SampleT* get_slice() const {
+            return reinterpret_cast<SampleT*>(this->slice_buffer_) + SLICE_HISTORY;
+        }
+
+        /// @brief Samples in the current channel's next slice (0 at the end of the block)
+        uint32_t get_slice_length() const {
+            const uint32_t left = this->block_.size - this->subframe_.slice_start;
+            return (left < SLICE_SAMPLES) ? left : SLICE_SAMPLES;
+        }
+
+        /// @brief Where sample `index` of a channel is in frame_buffer_ (layout in pcm_packing.h)
+        uint8_t* get_packed(uint32_t channel, uint32_t index) const;
+
+        void free_frame_buffer();
+        void free_slice_buffer();
+
+        /// @brief Move the rest of the input into bit_buffer_, too few bits for the failed read
+        void drain_input();
+
+        /// @brief Read unsigned integer of specified bit width
+        inline uint32_t read_uint(uint8_t num_bits);
+
+        /// @brief Read signed integer of specified bit width (two's complement)
+        /// SampleT = int32_t for normal channels (truncates 33-bit), int64_t for wide side channel
+        template <typename SampleT>
+        inline SampleT read_sint_t(uint8_t num_bits);
+
+        // A channel is decoded and restored a slice at a time in slice_buffer_, at full precision,
+        // and then packed into frame_buffer_, which holds the frame until it is output
+        static constexpr uint32_t SLICE_SAMPLES = 512;  // Of one channel, at a time
+        static constexpr uint32_t SLICE_HISTORY = 32;   // Samples kept from the last slice, at most
+
+        // Bit reader
+        const uint8_t* buffer_{nullptr};  // The current input
+        size_t buffer_index_{0};          // Bytes loaded into bit_buffer_
+        size_t bytes_left_{0};            // Bytes not loaded yet
+        bit_buffer_t bit_buffer_{0};
+        uint8_t bit_buffer_length_{0};  // Number of valid bits in bit_buffer_
+        bool out_of_data_{false};       // The last read needed more bits than the input had
+
+        uint8_t channel_{0};  // The channel being decoded
+        Block block_{};
+        SubframeState subframe_{};
+        ResidualState residual_{};
+        RiceState rice_{};
+        uint8_t* frame_buffer_{nullptr};   // The frame's packed samples (layout in pcm_packing.h)
+        void* slice_buffer_{nullptr};      // History and slice, as int32_t or int64_t samples
+        size_t frame_buffer_capacity_{0};  // Bytes frame_buffer_ holds
+        size_t slice_buffer_capacity_{0};  // Bytes slice_buffer_ holds
+        LpcState lpc_{};
+    };
+
     struct FrameState {
         uint8_t header_buffer[16]{};  // Internal buffer for frame header accumulation
-        uint16_t running_crc16{0};    // Running CRC-16 accumulated across decode_frame calls
+        uint32_t sample_rate{0};
+        uint16_t running_crc16{0};  // Running CRC-16 accumulated across decode_frame calls
         FrameDecodeStage stage{FrameDecodeStage::IDLE};  // Current decode stage
-        uint8_t channel_idx{0};                          // Current channel being decoded
         uint8_t header_buffer_len{0};                    // Bytes accumulated in header buffer
-        bool resuming{false};        // Whether resuming a partial subframe decode
         bool footer_pending{false};  // CRC-16 read is pending from previous call
         bool format_changed{false};  // Frame's rate/channels/depth differ from stream_info_
         bool check_crc{false};       // Verify this frame's CRCs (forced while finding the first
                                      // frame of a stream with no STREAMINFO)
         bool longer_block{false};    // No STREAMINFO: the block exceeds max_block_size(), which
                                      // grows once the frame has decoded
-    };
-
-    struct SubframeState {
-        uint32_t slice_start{0};      // The channel's samples already in frame_buffer_
-        uint32_t slice_pos{0};        // Samples decoded into the working slice
-        uint32_t shift{0};            // Wasted bits shift
-        uint32_t bits_per_sample{0};  // Effective sample depth
-        SubframeDecodeStage stage{SubframeDecodeStage::SUBFRAME_HEADER};  // Substage
-        uint8_t type{0};                                                  // Subframe type code
-        bool wasted_pending{false};  // Resuming mid-wasted-bits-loop
-    };
-
-    // LPC coefficient *values* fit in int16_t: FLAC spec bounds coefficient precision to
-    // <= 15 bits (RFC 9639 §9.2.6), so values are in [-16384, 16383]. Storing them as
-    // int16_t halves this array from 128 bytes to 64 bytes per decoder instance. The MAC16
-    // loops take them two to a register, so they are aligned; the C++ loops rely on
-    // implicit int16_t -> int32_t promotion in the multiply step.
-    struct LpcState {
-        // LPC coefficients (precision <= 15 bits => fits int16_t), after the leading zeros
-        // LpcFilter (lpc.h) wants
-        alignas(4) int16_t coefs[32]{};
-        uint32_t order{0};       // Prediction order
-        uint32_t precision{0};   // Coefficient precision
-        int32_t shift{0};        // Quantization shift
-        uint32_t coef_idx{0};    // Coefficient read progress
-        int32_t coef_sum{0};     // Sum of the coefficients
-        bool small_sums{false};  // lpc_has_small_sums()
-    };
-
-    struct ResidualState {
-        uint32_t partition_order{0};
-        uint32_t partition_idx{0};   // Partitions whose parameter has been read
-        uint32_t partition_left{0};  // Samples left in the current partition
-        uint32_t param{0};           // Current Rice parameter
-        uint32_t escape_bits{0};     // Bits per escape sample
-        uint8_t param_bits{0};       // 4 or 5
-        uint8_t escape_param{0};     // 0xF or 0x1F
-        bool is_escape{false};       // Escape partition flag
-    };
-
-    struct RiceState {
-        uint32_t unary_count{0};     // Accumulated unary count
-        bool binary_pending{false};  // Unary done, binary read pending
-        bool pending{false};         // A rice read was interrupted and needs resume
     };
 
     // ========================================
@@ -828,13 +968,6 @@ private:
     FLACDecoderResult find_first_frame(const uint8_t* input, size_t input_len, uint8_t* output,
                                        size_t output_size, size_t& bytes_consumed,
                                        bool output_32bit);
-
-    /// @brief Hand back the whole bytes the bit reader read past the current position
-    ///
-    /// Moves buffer_index_ back over them, so a candidate frame that fails mid-subframe ends
-    /// right after the byte where it failed, whatever the input chunking. A partly read
-    /// byte counts as consumed.
-    void unread_lookahead();
 
 #ifndef MICRO_FLAC_DISABLE_OGG
     /// @brief Ogg FLAC decode path
@@ -870,102 +1003,12 @@ private:
     /// @brief Give up on the current frame: reset its state and return `result`
     FLACDecoderResult fail_frame(FLACDecoderResult result);
 
-    /// @brief Process subframe decode phase (resume from previous call)
-    FLACDecoderResult decode_frame_subframe_phase(const uint8_t* buffer, size_t buffer_length);
-
     /// @brief Process frame footer phase (alignment + CRC-16)
     FLACDecoderResult decode_frame_footer_phase(const uint8_t* buffer, size_t buffer_length);
-
-    /// @brief Decode all subframes, resuming the interrupted one if frame_.resuming is set
-    FLACDecoderResult decode_subframes();
-
-    /// @brief Decode a single subframe a slice at a time, storing each slice in frame_buffer_
-    /// SampleT = int32_t for normal channels, int64_t for a 33-bit side channel
-    template <typename SampleT>
-    FLACDecoderResult decode_subframe_impl(uint32_t channel, uint32_t bits_per_sample);
-
-    /// @brief Decode the residuals of the working slice's samples up to `length`, resuming from
-    ///        saved state if applicable
-    template <typename SampleT>
-    FLACDecoderResult decode_residuals(SampleT* slice, uint32_t length);
-
-    /// @brief Read the next `count` samples of an escaped partition, stored raw
-    template <typename SampleT>
-    FLACDecoderResult decode_escaped_samples(SampleT* out_ptr, uint32_t count);
-
-    /// @brief Read partition parameter and escape bits, advancing stage accordingly
-    FLACDecoderResult read_partition_param();
-
-    /// @brief Decode the next `count` samples of a non-escape Rice partition (out-of-lined on
-    /// purpose). Kept non-inline so the tight loop gets a clean register file, free of
-    /// pressure from the surrounding subframe state machine.
-    template <typename SampleT>
-    FLACDecoderResult decode_rice_samples(SampleT* out_ptr, uint8_t rice_param, uint32_t count);
-
-    /// @brief Turn the working slice's residuals into samples, keeping the last ones as the next
-    ///        slice's history
-    template <typename SampleT>
-    void restore_slice(SampleT* slice, uint32_t length);
-
-    /// @brief Pack the working slice into frame_buffer_, decorrelating a stereo pair's second
-    ///        channel, and move on to the next slice
-    template <typename SampleT>
-    void store_slice(const SampleT* slice, uint32_t channel, uint32_t length);
-
-    /// @brief The working slice's first sample; the history comes right before it
-    template <typename SampleT>
-    SampleT* get_slice() const {
-        return reinterpret_cast<SampleT*>(this->slice_buffer_) + SLICE_HISTORY;
-    }
-
-    /// @brief Samples in the current channel's next slice (0 at the end of the block)
-    uint32_t get_slice_length() const {
-        const uint32_t left = this->curr_frame_block_size_ - this->subframe_.slice_start;
-        return (left < SLICE_SAMPLES) ? left : SLICE_SAMPLES;
-    }
-
-    /// @brief Where sample `index` of a channel is in frame_buffer_ (pcm_packing.h has the layout)
-    uint8_t* get_packed(uint32_t channel, uint32_t index) const;
-
-    /// @brief Whether the current frame has a 33-bit side channel, in `channel`
-    bool is_wide_side(uint32_t channel) const;
-
-    /// @brief Drain remaining unconsumed bytes from user buffer into bit_buffer_
-    void drain_remaining_to_bit_buffer();
-
-    // ========================================
-    // Bit Stream Reading
-    // ========================================
-
-    /// @brief Read unsigned integer of specified bit width
-    inline uint32_t read_uint(uint8_t num_bits);
-
-    /// @brief Read signed integer of specified bit width (two's complement)
-    /// SampleT = int32_t for normal channels (truncates 33-bit), int64_t for wide side channel
-    template <typename SampleT>
-    inline SampleT read_sint_t(uint8_t num_bits);
-
-    /// @brief Reset bit buffer state and adjust buffer pointers (must be byte-aligned)
-    void reset_bit_buffer();
 
     // ========================================
     // Internal Utilities
     // ========================================
-
-    /// @brief Set up buffer context for reading
-    /// @param buf Pointer to input buffer
-    /// @param len Length of buffer in bytes
-    /// @param reset_bits Whether to reset bit buffer state (default true)
-    void set_buffer(const uint8_t* buf, size_t len, bool reset_bits = true);
-
-    /// @brief Make the working sample buffers large enough for the frame whose header was just read
-    /// @return false if an allocation failed
-    bool reserve_sample_buffers();
-
-    /// @brief Free the working sample buffers (frame_buffer_, slice_buffer_)
-    void free_sample_buffers();
-    void free_frame_buffer();
-    void free_slice_buffer();
 
     /// @brief Transition to unrecoverable error state, latching the error code
     ///
@@ -990,40 +1033,14 @@ private:
     // Member Variables
     // ========================================
 
-    // The bit reader's input: the current call's, after the bytes of a frame header
-    const uint8_t* buffer_{nullptr};
-    size_t buffer_index_{0};  // Bytes loaded into bit_buffer_
-    size_t bytes_left_{0};    // Bytes not loaded yet
-
-    // Current frame state
-    uint32_t curr_frame_block_size_{0};       // Block size of current frame
-    uint32_t curr_frame_channel_assign_{0};   // Channel assignment of current frame
-    uint32_t curr_frame_bits_per_sample_{0};  // Bits per sample of current frame
-    uint32_t curr_frame_sample_rate_{0};      // Sample rate of current frame
-    uint32_t curr_frame_channels_{0};         // Channel count of current frame
     // The STREAMINFO block's rate and depth, which header fields coded as "see STREAMINFO"
     // refer to (stream_info_ changes with the format); 0 when the stream has no STREAMINFO
     uint32_t streaminfo_sample_rate_{0};
     uint32_t streaminfo_bits_per_sample_{0};
-    uint32_t pending_output_offset_{0};  // Next frame of frame_buffer_ to output
+    uint32_t pending_output_offset_{0};  // Next of the decoded block's frames to output
     uint32_t pending_output_frames_{0};  // Decoded frames not yet output
 
-    // Decode buffers. A channel is decoded and restored a slice at a time in slice_buffer_, at full
-    // precision, and then packed into frame_buffer_, which holds the frame until it is output
-    static constexpr uint32_t SLICE_SAMPLES = 512;  // Of one channel, at a time
-    static constexpr uint32_t SLICE_HISTORY = 32;   // Samples kept from the last slice, at most
-    uint8_t* frame_buffer_{nullptr};   // The frame's packed samples (pcm_packing.h has the layout)
-    void* slice_buffer_{nullptr};      // History and slice, as int32_t or int64_t samples
-    size_t frame_buffer_capacity_{0};  // Bytes frame_buffer_ holds
-    size_t slice_buffer_capacity_{0};  // Bytes slice_buffer_ holds
-
-    // Bit buffer state
-    bit_buffer_t bit_buffer_{
-        0};  // Bit buffer for bit-level reading (32-bit on Xtensa, 64-bit on host)
-    uint8_t bit_buffer_length_{0};  // Number of valid bits in bit_buffer_
-
     // Decoder flags
-    bool out_of_data_{false};           // Flag indicating end of input data reached
     bool enable_crc_check_{true};       // Flag to enable/disable CRC validation
     bool enable_format_change_{false};  // Decode mid-stream format changes (else reject them)
     bool headerless_{false};            // The stream has no "fLaC" marker and no STREAMINFO
@@ -1052,10 +1069,7 @@ private:
 
     // Streaming decode state machine
     FrameState frame_{};
-    SubframeState subframe_{};
-    LpcState lpc_{};
-    ResidualState residual_{};
-    RiceState rice_{};
+    SubframeDecoder subframes_;
 };
 
 }  // namespace micro_flac

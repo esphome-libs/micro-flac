@@ -169,8 +169,9 @@ void test_false_frame_buffer_freed() {
     decoder.set_sync_search_limit(prefix.size());
     const DecodeRun run = run_decoder(decoder, stream, cfg);
     expect_frames(run, stream, all_frames(stream), cfg);
-    EXPECT(decoder.frame_buffer_capacity_ == BLOCK_SIZE * 2,
-           "a false frame left the sample buffer at %zu bytes", decoder.frame_buffer_capacity_);
+    EXPECT(decoder.subframes_.frame_buffer_capacity_ == BLOCK_SIZE * 2,
+           "a false frame left the sample buffer at %zu bytes",
+           decoder.subframes_.frame_buffer_capacity_);
 }
 
 // A header that fails its CRC-8 because the first frame starts inside it

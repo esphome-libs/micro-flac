@@ -43,12 +43,9 @@ add_test(NAME headerless COMMAND test_headerless)
 
 # Compiles the sources that allocate with failing_malloc.h's macros; the library has the rest
 add_executable(test_allocation_failure test_allocation_failure.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/../../src/flac_decoder.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/../../src/metadata.cpp)
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../src/metadata.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../src/subframe_decoder.cpp)
 target_link_libraries(test_allocation_failure PRIVATE micro_flac)
-if(MICRO_FLAC_ENABLE_OGG)
-    target_link_libraries(test_allocation_failure PRIVATE micro_ogg_demuxer)
-endif()
 target_include_directories(test_allocation_failure PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../src)
 target_compile_options(test_allocation_failure PRIVATE -fno-access-control
     -include ${CMAKE_CURRENT_SOURCE_DIR}/failing_malloc.h)

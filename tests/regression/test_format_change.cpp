@@ -307,17 +307,17 @@ void test_rejected_change_allocates_nothing() {
         FLACDecoder rejecting;
         DecodeRun run = run_decoder(rejecting, stream, cfg);
         expect_rejected_at(run, stream, 1, cfg);
-        EXPECT(rejecting.frame_buffer_capacity_ == BLOCK_SIZE * 2,
+        EXPECT(rejecting.subframes_.frame_buffer_capacity_ == BLOCK_SIZE * 2,
                "a rejected frame grew the sample buffer to %zu bytes (chunk %zu)",
-               rejecting.frame_buffer_capacity_, chunk_size);
+               rejecting.subframes_.frame_buffer_capacity_, chunk_size);
 
         FLACDecoder decoding;
         decoding.set_format_change_enabled(true);
         DecodeRun decoded = run_decoder(decoding, stream, cfg);
         expect_frames(decoded, stream, all_frames(stream), cfg);
-        EXPECT(decoding.frame_buffer_capacity_ == BLOCK_SIZE * octo.channels * 2,
+        EXPECT(decoding.subframes_.frame_buffer_capacity_ == BLOCK_SIZE * octo.channels * 2,
                "a decoded 8-channel frame left the sample buffer at %zu bytes (chunk %zu)",
-               decoding.frame_buffer_capacity_, chunk_size);
+               decoding.subframes_.frame_buffer_capacity_, chunk_size);
     }
 }
 
