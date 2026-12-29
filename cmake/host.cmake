@@ -16,7 +16,7 @@ function(flac_configure_host TARGET SOURCE_DIR)
     )
 
     target_compile_options(${TARGET} PRIVATE
-        -O2
+        -O3
         -Wall
         -Wextra
         -Wpedantic
@@ -45,19 +45,6 @@ function(flac_configure_host TARGET SOURCE_DIR)
     if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
         target_compile_options(${TARGET} PRIVATE
             "SHELL:-Xclang -mllvm" "SHELL:-Xclang -inline-threshold=10000"
-        )
-    endif()
-
-    # GCC vectorizes little at -O2. Only the encoder's own files ask for more:
-    # its analysis loops gain from it, while vectorizing pcm_packing.cpp made
-    # 16-bit decoding 2% slower on x86-64.
-    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-        set_source_files_properties(
-            ${SOURCE_DIR}/src/flac_encoder.cpp
-            ${SOURCE_DIR}/src/lpc_analysis.cpp
-            ${SOURCE_DIR}/src/rice_partitions.cpp
-            ${SOURCE_DIR}/src/subframe_coding.cpp
-            PROPERTIES COMPILE_OPTIONS "-ftree-vectorize;-fvect-cost-model=dynamic"
         )
     endif()
 
