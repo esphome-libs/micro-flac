@@ -21,6 +21,7 @@
 #include "ogg_reader.h"
 
 #include <algorithm>
+#include <cassert>
 #include <cstring>
 
 namespace micro_flac {
@@ -340,6 +341,7 @@ FLACDecoderResult FLACDecoder::decode_ogg(const uint8_t* input, size_t input_len
         }
         // A frame error costs only its packet
         if (result < 0) {
+            this->frame_.header_buffer_len = 0;  // Kept by reject_header(), but it can't start one
             this->ogg_reader_->skip_packet(chunk, 0, true);
             return result;
         }
@@ -371,7 +373,6 @@ FLAC_HOT FLACDecoderResult FLACDecoder::decode_frame(const uint8_t* buffer, size
     // If idle, start a new frame
     if (this->frame_.stage == FrameDecodeStage::IDLE) {
         this->frame_.stage = FrameDecodeStage::FRAME_HEADER;
-        this->frame_.header_buffer_len = 0;
         this->frame_.footer_pending = false;
         // CRC-16 covers all frame bytes from sync code through the last byte before the 2-byte
         // CRC field. Accumulated incrementally across three phases:
@@ -406,11 +407,8 @@ FLAC_HOT FLACDecoderResult FLACDecoder::decode_frame(const uint8_t* buffer, size
             return ret;
         }
         if (ret != FLAC_DECODER_SUCCESS) {
-            // A failed candidate in the first-frame search: resume right after the byte
-            // where it failed, not after the read-ahead that the chunking decided
-            bytes_consumed += (this->decode_phase_ == DecodePhase::HEADER)
-                                  ? this->subframes_.get_bytes_read()
-                                  : this->subframes_.get_bytes_loaded();
+            // Resume right after the byte where it failed, whatever the input chunking
+            bytes_consumed += this->subframes_.get_bytes_read();
             return this->fail_frame(ret);
         }
 
@@ -507,20 +505,31 @@ FLAC_HOT FLACDecoderResult FLACDecoder::decode_frame_header_phase(const uint8_t*
         return FLAC_DECODER_NEED_MORE_DATA;
     }
 
-    // Sync validation: quick-reject before computing target length
+    // From here on, reject what is no header as soon as a byte shows it. The next frame may start
+    // at any 0xFF after the first byte, and a header has none before its last 5 bytes, so
+    // reject_header() never has to keep more bytes than the next header takes.
+    const uint8_t* const header = this->frame_.header_buffer;
     // NOLINTNEXTLINE(readability-magic-numbers)
-    if (this->frame_.header_buffer[0] != 0xFF || (this->frame_.header_buffer[1] & 0xFE) != 0xF8) {
-        return this->fail_frame(FLAC_DECODER_ERROR_SYNC_NOT_FOUND);
+    if (header[0] != 0xFF || (header[1] & 0xFE) != 0xF8 || header[2] == 0xFF || header[3] == 0xFF) {
+        return this->reject_header(buffer, buffer_length, bytes_consumed,
+                                   FLAC_DECODER_ERROR_SYNC_NOT_FOUND);
     }
 
     // Phase 2: Compute exact target length, accumulate remaining bytes
     uint8_t target = compute_frame_header_length(this->frame_.header_buffer);
     if (target < FRAME_HEADER_MIN_LENGTH) {
         // Minimum valid frame header is 6 bytes; 0 indicates an invalid UTF-8 coded number
-        return this->fail_frame(FLAC_DECODER_ERROR_BAD_HEADER);
+        return this->reject_header(buffer, buffer_length, bytes_consumed,
+                                   FLAC_DECODER_ERROR_BAD_HEADER);
     }
     while (buf_offset < buffer_length && this->frame_.header_buffer_len < target) {
-        this->frame_.header_buffer[this->frame_.header_buffer_len++] = buffer[buf_offset++];
+        const uint8_t byte = buffer[buf_offset++];
+        this->frame_.header_buffer[this->frame_.header_buffer_len++] = byte;
+        if (FLAC_UNLIKELY(byte == 0xFF) && this->frame_.header_buffer_len + 4 < target) {
+            bytes_consumed = buf_offset;  // 0xFF in the coded number
+            return this->reject_header(buffer, buffer_length, bytes_consumed,
+                                       FLAC_DECODER_ERROR_BAD_HEADER);
+        }
     }
     bytes_consumed = buf_offset;
     if (this->frame_.header_buffer_len < target) {
@@ -535,7 +544,7 @@ FLAC_HOT FLACDecoderResult FLACDecoder::decode_frame_header_phase(const uint8_t*
         this->streaminfo_bits_per_sample_, this->frame_.check_crc, header_info);
 
     if (ret != FLAC_DECODER_SUCCESS) {
-        return this->fail_frame(ret);
+        return this->reject_header(buffer, buffer_length, bytes_consumed, ret);
     }
 
     this->frame_.sample_rate = header_info.sample_rate;
@@ -546,7 +555,10 @@ FLAC_HOT FLACDecoderResult FLACDecoder::decode_frame_header_phase(const uint8_t*
     const bool longer_block = header_info.block_size > max_block_size;
     if (FLAC_UNLIKELY(longer_block) &&
         (!this->headerless_ || header_info.block_size > UINT16_MAX)) {
-        return this->fail_frame(FLAC_DECODER_ERROR_BAD_BLOCK_SIZE);
+        // Without its CRC-8 checked, this may be no header at all
+        return this->frame_.check_crc ? this->fail_frame(FLAC_DECODER_ERROR_BAD_BLOCK_SIZE)
+                                      : this->reject_header(buffer, buffer_length, bytes_consumed,
+                                                            FLAC_DECODER_ERROR_BAD_BLOCK_SIZE);
     }
     this->frame_.longer_block = longer_block;
 
@@ -562,7 +574,8 @@ FLAC_HOT FLACDecoderResult FLACDecoder::decode_frame_header_phase(const uint8_t*
         const uint8_t crc_len = static_cast<uint8_t>(this->frame_.header_buffer_len - 1);
         if (calculate_crc8(this->frame_.header_buffer, crc_len) !=
             this->frame_.header_buffer[crc_len]) {
-            return this->fail_frame(FLAC_DECODER_ERROR_CRC_MISMATCH);
+            return this->reject_header(buffer, buffer_length, bytes_consumed,
+                                       FLAC_DECODER_ERROR_CRC_MISMATCH);
         }
     }
 
@@ -591,6 +604,45 @@ FLAC_HOT FLACDecoderResult FLACDecoder::decode_frame_header_phase(const uint8_t*
     this->frame_.stage = FrameDecodeStage::SUBFRAME;
 
     return FLAC_DECODER_SUCCESS;
+}
+
+// Whether the bytes can start a frame header, as far as its first 5 tell
+FLAC_COLD_SECTION static bool can_start_frame(const uint8_t* bytes, size_t length) {
+    // NOLINTBEGIN(readability-magic-numbers) -- sync code bytes
+    return bytes[0] == 0xFF && (length < 2 || (bytes[1] & 0xFE) == 0xF8) &&
+           (length < 3 || bytes[2] != 0xFF) && (length < 4 || bytes[3] != 0xFF) &&
+           (length < 5 || compute_frame_header_length(bytes) >= FRAME_HEADER_MIN_LENGTH);
+    // NOLINTEND(readability-magic-numbers)
+}
+
+FLAC_COLD_SECTION FLACDecoderResult FLACDecoder::reject_header(const uint8_t* buffer,
+                                                               size_t buffer_length,
+                                                               size_t& bytes_consumed,
+                                                               FLACDecoderResult result) {
+    uint8_t header[sizeof(this->frame_.header_buffer)];
+    const size_t header_len = this->frame_.header_buffer_len;
+    std::memcpy(header, this->frame_.header_buffer, header_len);
+    this->fail_frame(result);
+
+    // The next frame may start at any byte after the rejected header's first. If that byte came in
+    // an earlier call, or first in this one, keep what there is of its header for the next call.
+    assert(bytes_consumed > 0 && bytes_consumed <= header_len);
+    const size_t earlier = header_len - bytes_consumed;
+    for (size_t i = 1; i <= earlier; i++) {
+        const size_t left = header_len - i;
+        if (can_start_frame(header + i, left)) {
+            assert(left <= 5);  // Fewer than any header has
+            std::memcpy(this->frame_.header_buffer, header + i, left);
+            this->frame_.header_buffer_len = static_cast<uint8_t>(left);
+            return result;
+        }
+    }
+    bytes_consumed = 1;
+    while (bytes_consumed < buffer_length &&
+           !can_start_frame(buffer + bytes_consumed, buffer_length - bytes_consumed)) {
+        bytes_consumed++;
+    }
+    return result;
 }
 
 FLAC_HOT FLACDecoderResult FLACDecoder::decode_frame_footer_phase(const uint8_t* buffer,

@@ -56,7 +56,7 @@ void test_frame_buffers() {
     const SyntheticStream stream = build_stream(MONO_16_44K, {MONO_16_44K, MONO_16_44K});
     for (int buffer : {0, 1}) {  // The frame buffer, the working slice
         g_allocations_before_failure = buffer;
-        // Its frame error ends at the header, so the resync steps through the rest of the frame
+        // Its frame error ends at the header, and one more skips the rest of the frame
         const DecodeRun run = run_decoder(stream, CFG);
         EXPECT(g_allocations_before_failure < 0, "allocation %d never happened", buffer);
         EXPECT(!run.errors.empty() && run.errors[0] == NO_MEMORY, "buffer %d: %zu errors, first %d",

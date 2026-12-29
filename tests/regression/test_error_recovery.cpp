@@ -22,9 +22,9 @@
 //      bytes_consumed lands exactly at the next frame's first byte, so a
 //      caller following the documented recovery contract (advance by
 //      bytes_consumed, retry) loses only the corrupted frame. An error in
-//      a subframe reports the bytes up to the failing one, and at most the
-//      bit reader's read-ahead past it. Regression test for subframe and
-//      footer errors that left the frame header's bytes out of
+//      a subframe reports the bytes up to the failing one, whatever the
+//      input chunks, and costs only its own frame too. Regression test for
+//      subframe and footer errors that left the frame header's bytes out of
 //      bytes_consumed.
 //   3. Frames with a malformed coded frame number (invalid 0xFF leading
 //      byte, invalid continuation byte, or the 7-byte sample-number form
@@ -40,6 +40,10 @@
 //   6. A header whose STREAMINFO is missing, not first, or repeated must be
 //      rejected with a fatal BAD_HEADER, in native and Ogg FLAC, in one call
 //      and in small chunks.
+//   7. Bytes between two frames cost neither, whatever their number and even
+//      if they look like a frame's start: the search for the next frame tries
+//      every byte. In one call it reports one SYNC_NOT_FOUND, whose
+//      bytes_consumed ends at the next frame.
 //
 // Exits 0 on success; prints each failure and exits 1 otherwise.
 
@@ -48,6 +52,7 @@
 #include "stream_bytes.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <iterator>
@@ -67,6 +72,7 @@ using namespace synthetic;  // NOLINT(google-build-using-namespace)
 
 constexpr uint32_t BLOCK_SIZE = 192;
 constexpr uint32_t LARGE_BLOCK_SIZE = 256;
+constexpr uint32_t LARGEST_BLOCK_SIZE = 65535;
 constexpr uint32_t SAMPLE_RATE = 44100;
 constexpr size_t NUM_FRAMES = 5;
 constexpr int16_t FRAME_VALUES[NUM_FRAMES] = {0x1234, 0x2345, 0x3456, 0x4567, 0x5678};
@@ -99,7 +105,10 @@ void append_frame(std::vector<uint8_t>& out, uint32_t frame_number, int16_t valu
     frame.push_back(0xFF);
     frame.push_back(0xF8);  // sync (15 bits) + mandatory 0 + fixed block size strategy
     // block size code 1 (192) or 8 (256) | sample rate code 9 (44100)
-    frame.push_back(block_size == LARGE_BLOCK_SIZE ? 0x89 : 0x19);
+    // or 7 and 13 (both in 2 bytes at the header's end)
+    frame.push_back(block_size == LARGEST_BLOCK_SIZE ? 0x7D
+                    : block_size == LARGE_BLOCK_SIZE ? 0x89
+                                                     : 0x19);
     frame.push_back(0x08);  // channel assignment 0 (mono) | bit depth code 4 (16) | 0
 
     switch (variant) {
@@ -124,6 +133,10 @@ void append_frame(std::vector<uint8_t>& out, uint32_t frame_number, int16_t valu
             break;
     }
 
+    if (block_size == LARGEST_BLOCK_SIZE) {
+        append_be(frame, block_size - 1, 2);
+        append_be(frame, SAMPLE_RATE, 2);
+    }
     frame.push_back(calculate_crc8(frame.data(), frame.size()));
 
     // Constant subframe: header byte (type 0, no wasted bits) + 16-bit value.
@@ -207,17 +220,18 @@ struct DecodeRun {
     std::vector<size_t> error_resume_positions;  // stream position after each error
     bool header_ready = false;
     bool invariant_violated = false;
+    bool error_consumed_nothing = false;
 };
 
 // Feed the stream in fixed-size chunks, following the documented recovery
 // contract: after an error, advance by bytes_consumed and keep decoding.
 DecodeRun run_decoder(FLACDecoder& decoder, const std::vector<uint8_t>& stream, size_t chunk_size) {
     DecodeRun run;
-    std::vector<uint8_t> output(LARGE_BLOCK_SIZE * sizeof(int16_t));
+    std::vector<uint8_t> output(LARGEST_BLOCK_SIZE * sizeof(int16_t));
 
     size_t pos = 0;
     size_t stalled_calls = 0;
-    while (pos < stream.size() && run.errors.size() < 32 && stalled_calls < 3) {
+    while (pos < stream.size() && run.errors.size() < 64 && stalled_calls < 3) {
         size_t len = std::min(chunk_size, stream.size() - pos);
         size_t bytes_consumed = 0;
         size_t samples_decoded = 0;
@@ -241,6 +255,7 @@ DecodeRun run_decoder(FLACDecoder& decoder, const std::vector<uint8_t>& stream, 
                 static_cast<int16_t>(static_cast<uint16_t>(output[0] | (output[1] << 8)));
             run.frame_values.push_back(first_sample);
         } else if (result < 0) {
+            run.error_consumed_nothing |= bytes_consumed == 0;
             run.errors.push_back(result);
             run.error_resume_positions.push_back(pos);
         } else if (result == micro_flac::FLAC_DECODER_END_OF_STREAM) {
@@ -316,7 +331,7 @@ void test_crc_error_recovery(size_t chunk_size) {
            chunk_size);
 }
 
-void test_subframe_error_position(size_t chunk_size) {
+void test_subframe_error_recovery(size_t chunk_size) {
     SyntheticStream stream = build_stream(CodedNumberVariant::VALID);
     // After frame 2's 6-byte header: FIXED order 1, its warm-up sample, a reserved residual method
     const uint8_t subframe[] = {0x12, 0x00, 0x00, 0xC0};
@@ -331,9 +346,86 @@ void test_subframe_error_position(size_t chunk_size) {
            run.errors.empty() ? 0 : static_cast<int>(run.errors[0]), chunk_size);
     if (!run.errors.empty()) {
         const size_t pos = run.error_resume_positions[0];
-        EXPECT(pos >= failing_end && pos < failing_end + sizeof(micro_flac::bit_buffer_t),
-               "error at %zu, the failing byte ends at %zu (chunk %zu)", pos, failing_end,
-               chunk_size);
+        EXPECT(pos == failing_end, "error at %zu, the failing byte ends at %zu (chunk %zu)", pos,
+               failing_end, chunk_size);
+    }
+    const std::vector<int16_t> expected = {FRAME_VALUES[0], FRAME_VALUES[1], FRAME_VALUES[3],
+                                           FRAME_VALUES[4]};
+    EXPECT(run.frame_values == expected, "recovered frames [%s] (chunk %zu)",
+           values_to_string(run.frame_values).c_str(), chunk_size);
+}
+
+void test_junk_between_frames(size_t chunk_size) {
+    const std::vector<uint8_t> patterns[] = {
+        {0x00},
+        {0xFF},
+        {0xFF, 0xF8},                          // Sync codes
+        {0xFF, 0xF8, 0x19, 0x08, 0x02, 0x00},  // A frame header with a wrong CRC-8
+        {0xFF, 0xF9, 0x7D, 0x08, 0xFE, 0x80},  // The start of one of 16 bytes
+        // Two sync codes, then a coded number of 7 bytes if read from the first
+        {0xFF, 0xF9, 0xFF, 0xF9, 0xFE, 0x08, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00},
+        // Ones of 16 bytes whose last 5 start with a sync code but can't be a header either
+        {0xFF, 0xF9, 0x7D, 0x08, 0xFE, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0xFF, 0xF8, 0xFF, 0, 0},
+        {0xFF, 0xF9, 0x7D, 0x08, 0xFE, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0xFF, 0xF8, 0, 0xFF, 0},
+        {0xFF, 0xF9, 0x7D, 0x08, 0xFE, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0xFF, 0xF8, 0, 0, 0xFF},
+    };
+    const std::vector<int16_t> expected(std::begin(FRAME_VALUES), std::end(FRAME_VALUES));
+    for (const std::vector<uint8_t>& pattern : patterns) {
+        for (size_t length : {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 16, 40}) {
+            SyntheticStream stream = build_stream(CodedNumberVariant::VALID);
+            std::vector<uint8_t> junk;
+            for (size_t i = 0; i < length; ++i) {
+                junk.push_back(pattern[i % pattern.size()]);
+            }
+            stream.bytes.insert(
+                stream.bytes.begin() + static_cast<std::ptrdiff_t>(stream.frame_offsets[2]),
+                junk.begin(), junk.end());
+            const DecodeRun run = run_decoder(stream.bytes, chunk_size);
+            EXPECT(run.frame_values == expected, "%zu bytes of 0x%02X...: frames [%s] (chunk %zu)",
+                   length, pattern.back(), values_to_string(run.frame_values).c_str(), chunk_size);
+            EXPECT(!run.errors.empty(), "%zu bytes of junk not reported (chunk %zu)", length,
+                   chunk_size);
+            // So a caller never has to skip a byte itself
+            EXPECT(!run.error_consumed_nothing,
+                   "%zu bytes of 0x%02X...: an empty error (chunk %zu)", length, pattern.back(),
+                   chunk_size);
+            if (pattern.size() == 1 && chunk_size == SIZE_MAX && !run.errors.empty()) {
+                EXPECT(run.errors.size() == 1 &&
+                           run.errors[0] == micro_flac::FLAC_DECODER_ERROR_SYNC_NOT_FOUND &&
+                           run.error_resume_positions[0] == stream.frame_offsets[2] + length,
+                       "%zu bytes of 0x%02X: %zu errors, first %d at %zu", length, pattern[0],
+                       run.errors.size(), static_cast<int>(run.errors[0]),
+                       run.error_resume_positions[0]);
+            }
+        }
+    }
+}
+
+// The two bytes of a block size can start with 0xFF, unlike the header before them
+void test_ff_in_header(size_t chunk_size) {
+    const SyntheticStream stream = build_stream(CodedNumberVariant::VALID, LARGEST_BLOCK_SIZE);
+    const DecodeRun run = run_decoder(stream.bytes, chunk_size);
+    EXPECT(run.errors.empty() && run.frame_values.size() == NUM_FRAMES,
+           "%zu errors, %zu/%zu frames (chunk %zu)", run.errors.size(), run.frame_values.size(),
+           NUM_FRAMES, chunk_size);
+}
+
+// With CRC checking off, junk before a frame can read its sync code as a block size or sample
+// rate that is then rejected. The frame must still be found in the rejected header.
+void test_junk_without_crc(size_t chunk_size) {
+    const std::vector<int16_t> expected(std::begin(FRAME_VALUES), std::end(FRAME_VALUES));
+    for (const std::vector<uint8_t>& junk : {std::vector<uint8_t>{0xFF, 0xF8, 0x79, 0x08, 0x05},
+                                             std::vector<uint8_t>{0xFF, 0xF8, 0x1D, 0x08, 0x05}}) {
+        SyntheticStream stream = build_stream(CodedNumberVariant::VALID);
+        stream.bytes.insert(
+            stream.bytes.begin() + static_cast<std::ptrdiff_t>(stream.frame_offsets[2]),
+            junk.begin(), junk.end());
+        FLACDecoder decoder;
+        decoder.set_crc_check_enabled(false);
+        const DecodeRun run = run_decoder(decoder, stream.bytes, chunk_size);
+        EXPECT(run.frame_values == expected && !run.error_consumed_nothing,
+               "junk 0x%02X: frames [%s] (chunk %zu)", junk[2],
+               values_to_string(run.frame_values).c_str(), chunk_size);
     }
 }
 
@@ -451,7 +543,8 @@ int main() {
     test_crc_error_recovery(7);
     test_crc_error_recovery(1);
     for (size_t chunk_size : {SIZE_MAX, size_t{7}, size_t{5}, size_t{1}}) {
-        test_subframe_error_position(chunk_size);
+        test_subframe_error_recovery(chunk_size);
+        test_junk_between_frames(chunk_size);
     }
 
     test_malformed_coded_number(CodedNumberVariant::INVALID_LEAD_FF, "lead_0xFF");
@@ -459,6 +552,10 @@ int main() {
     test_malformed_coded_number(CodedNumberVariant::SEVEN_BYTE_FORM, "7byte_in_fixed");
 
     test_reset_to_larger_blocks();
+    for (size_t chunk_size : {SIZE_MAX, size_t{7}, size_t{1}}) {
+        test_ff_in_header(chunk_size);
+        test_junk_without_crc(chunk_size);
+    }
 
     test_forbidden_metadata_type(SIZE_MAX);
     test_forbidden_metadata_type(7);
