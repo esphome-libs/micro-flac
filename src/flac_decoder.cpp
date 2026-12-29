@@ -263,25 +263,9 @@ FLACDecoderResult FLACDecoder::decode_native(const uint8_t* input, size_t input_
         return this->set_fatal_error(result);
     }
 
-    if (this->decode_phase_ == DecodePhase::AUDIO) {
-        // Output buffer is validated at the API boundary (decode_impl) before delegation.
-        uint32_t num_samples = 0;
-        auto result =
-            this->decode_frame(input, input_len, output, output_size, &num_samples, output_32bit);
-        bytes_consumed = this->get_bytes_index();
-
-        if (result == FLAC_DECODER_NEED_MORE_DATA) {
-            bytes_consumed = input_len;  // decode_frame consumed all input
-            return FLAC_DECODER_NEED_MORE_DATA;
-        }
-        if (result == FLAC_DECODER_SUCCESS) {
-            samples_decoded = num_samples;
-            return FLAC_DECODER_SUCCESS;
-        }
-        return result;  // Error
-    }
-
-    return FLAC_DECODER_END_OF_STREAM;
+    // Output buffer is validated at the API boundary (decode_impl) before delegation.
+    return this->decode_frame(input, input_len, output, output_size, bytes_consumed,
+                              samples_decoded, output_32bit);
 }
 
 FLAC_COLD_SECTION FLACDecoderResult FLACDecoder::find_first_frame(const uint8_t* input,
@@ -311,13 +295,12 @@ FLAC_COLD_SECTION FLACDecoderResult FLACDecoder::find_first_frame(const uint8_t*
             this->frame_.check_crc = true;
         }
 
-        uint32_t num_samples = 0;
         const size_t available =
             std::min(input_len - bytes_consumed, this->search_.candidate_bytes_left());
+        size_t used = 0;
+        size_t samples = 0;  // None: the first frame is left pending
         const FLACDecoderResult result = this->decode_frame(
-            input + bytes_consumed, available, output, output_size, &num_samples, output_32bit);
-        const size_t used =
-            (result == FLAC_DECODER_NEED_MORE_DATA) ? available : this->get_bytes_index();
+            input + bytes_consumed, available, output, output_size, used, samples, output_32bit);
         bytes_consumed += used;
         this->search_.consume_candidate(used);
 
@@ -416,8 +399,10 @@ FLACDecoderResult FLACDecoder::decode_ogg(const uint8_t* input, size_t input_len
 
 FLAC_HOT FLACDecoderResult FLACDecoder::decode_frame(const uint8_t* buffer, size_t buffer_length,
                                                      uint8_t* output_buffer, size_t output_size,
-                                                     uint32_t* num_samples, bool output_32bit) {
-    *num_samples = 0;
+                                                     size_t& bytes_consumed,
+                                                     size_t& samples_decoded, bool output_32bit) {
+    bytes_consumed = 0;
+    samples_decoded = 0;
 
     // If idle, start a new frame
     if (this->frame_.stage == FrameDecodeStage::IDLE) {
@@ -434,24 +419,23 @@ FLAC_HOT FLACDecoderResult FLACDecoder::decode_frame(const uint8_t* buffer, size
         this->frame_.check_crc = this->enable_crc_check_;
     }
 
-    size_t consumed = 0;
-
     if (this->frame_.stage == FrameDecodeStage::FRAME_HEADER) {
-        FLACDecoderResult ret = this->decode_frame_header_phase(buffer, buffer_length);
+        FLACDecoderResult ret =
+            this->decode_frame_header_phase(buffer, buffer_length, bytes_consumed);
         if (ret != FLAC_DECODER_SUCCESS) {
             return ret;
         }
-        consumed = this->buffer_index_;
     }
 
-    // Remaining user buffer bytes after header consumption
-    const uint8_t* data = buffer + consumed;
-    size_t data_len = buffer_length - consumed;
+    // Remaining user buffer bytes after header consumption: the bit reader's input, which
+    // buffer_index_ counts from
+    const uint8_t* data = buffer + bytes_consumed;
+    size_t data_len = buffer_length - bytes_consumed;
 
     if (this->frame_.stage == FrameDecodeStage::SUBFRAME) {
         FLACDecoderResult ret = this->decode_frame_subframe_phase(data, data_len);
         if (ret == FLAC_DECODER_NEED_MORE_DATA) {
-            this->buffer_index_ = buffer_length;
+            bytes_consumed = buffer_length;
             return ret;
         }
         if (ret != FLAC_DECODER_SUCCESS) {
@@ -460,11 +444,8 @@ FLAC_HOT FLACDecoderResult FLACDecoder::decode_frame(const uint8_t* buffer, size
                 // where it failed, not after the read-ahead that the chunking decided
                 this->unread_lookahead();
             }
-            // buffer_index_ is relative to the sub-buffer (data); re-base it to the
-            // caller's buffer so the bytes_consumed reported for this error is usable.
-            this->buffer_index_ += consumed;
-            this->reset_frame_state();
-            return ret;
+            bytes_consumed += this->buffer_index_;
+            return this->fail_frame(ret);
         }
 
         this->frame_.stage = FrameDecodeStage::FRAME_FOOTER;
@@ -475,21 +456,13 @@ FLAC_HOT FLACDecoderResult FLACDecoder::decode_frame(const uint8_t* buffer, size
         FLACDecoderResult ret = this->decode_frame_footer_phase(data, data_len);
 
         if (ret == FLAC_DECODER_NEED_MORE_DATA) {
-            this->buffer_index_ = buffer_length;
+            bytes_consumed = buffer_length;
             return ret;
         }
+        bytes_consumed += this->buffer_index_;
         if (ret != FLAC_DECODER_SUCCESS) {
-            // Same re-basing as the success path below: without it, bytes_consumed
-            // omits the header bytes and callers can never resync after a CRC error.
-            this->buffer_index_ += consumed;
-            this->reset_frame_state();
-            return ret;
+            return this->fail_frame(ret);
         }
-
-        // Footer used the user sub-buffer (data), so add the header offset.
-        this->buffer_index_ += consumed;
-        this->buffer_ = buffer;
-        this->bytes_left_ = buffer_length - this->buffer_index_;
         this->frame_.stage = FrameDecodeStage::IDLE;
     }
 
@@ -513,13 +486,12 @@ FLAC_HOT FLACDecoderResult FLACDecoder::decode_frame(const uint8_t* buffer, size
         }
         const uint32_t frames = this->output_block(output_buffer, output_size, 0,
                                                    this->curr_frame_block_size_, output_32bit);
-        *num_samples = frames * this->stream_info_.num_channels();
+        samples_decoded = static_cast<size_t>(frames) * this->stream_info_.num_channels();
         return FLAC_DECODER_SUCCESS;
     }
 
     // Should not reach here
-    this->reset_frame_state();
-    return FLAC_DECODER_ERROR_INTERNAL;
+    return this->fail_frame(FLAC_DECODER_ERROR_INTERNAL);
 }
 
 // Bytes from one channel to the next in frame_buffer_, where more than two channels are in rows
@@ -589,45 +561,43 @@ void FLACDecoder::reset_frame_state() {
 // Streaming State Machine
 // ============================================================================
 
-// decode_native() returns buffer_index_ as bytes_consumed, so it must be this call's count: a
-// stale one could exceed the input
 FLAC_COLD_SECTION FLAC_NOINLINE FLACDecoderResult
-FLACDecoder::reject_frame_header(size_t consumed, FLACDecoderResult result) {
-    this->buffer_index_ = consumed;
+FLACDecoder::fail_frame(FLACDecoderResult result) {
     this->reset_frame_state();
     return result;
 }
 
 FLAC_HOT FLACDecoderResult FLACDecoder::decode_frame_header_phase(const uint8_t* buffer,
-                                                                  size_t buffer_length) {
+                                                                  size_t buffer_length,
+                                                                  size_t& bytes_consumed) {
     size_t buf_offset = 0;
 
     // Phase 1: Accumulate first 5 bytes
     while (buf_offset < buffer_length && this->frame_.header_buffer_len < 5) {
         this->frame_.header_buffer[this->frame_.header_buffer_len++] = buffer[buf_offset++];
     }
+    bytes_consumed = buf_offset;
     if (this->frame_.header_buffer_len < 5) {
-        this->buffer_index_ = buffer_length;
         return FLAC_DECODER_NEED_MORE_DATA;
     }
 
     // Sync validation: quick-reject before computing target length
     // NOLINTNEXTLINE(readability-magic-numbers)
     if (this->frame_.header_buffer[0] != 0xFF || (this->frame_.header_buffer[1] & 0xFE) != 0xF8) {
-        return this->reject_frame_header(buf_offset, FLAC_DECODER_ERROR_SYNC_NOT_FOUND);
+        return this->fail_frame(FLAC_DECODER_ERROR_SYNC_NOT_FOUND);
     }
 
     // Phase 2: Compute exact target length, accumulate remaining bytes
     uint8_t target = compute_frame_header_length(this->frame_.header_buffer);
     if (target < FRAME_HEADER_MIN_LENGTH) {
         // Minimum valid frame header is 6 bytes; 0 indicates an invalid UTF-8 coded number
-        return this->reject_frame_header(buf_offset, FLAC_DECODER_ERROR_BAD_HEADER);
+        return this->fail_frame(FLAC_DECODER_ERROR_BAD_HEADER);
     }
     while (buf_offset < buffer_length && this->frame_.header_buffer_len < target) {
         this->frame_.header_buffer[this->frame_.header_buffer_len++] = buffer[buf_offset++];
     }
+    bytes_consumed = buf_offset;
     if (this->frame_.header_buffer_len < target) {
-        this->buffer_index_ = buffer_length;
         return FLAC_DECODER_NEED_MORE_DATA;
     }
 
@@ -639,7 +609,7 @@ FLAC_HOT FLACDecoderResult FLACDecoder::decode_frame_header_phase(const uint8_t*
         this->streaminfo_bits_per_sample_, this->frame_.check_crc, header_info);
 
     if (ret != FLAC_DECODER_SUCCESS) {
-        return this->reject_frame_header(buf_offset, ret);
+        return this->fail_frame(ret);
     }
 
     this->curr_frame_block_size_ = header_info.block_size;
@@ -653,7 +623,7 @@ FLAC_HOT FLACDecoderResult FLACDecoder::decode_frame_header_phase(const uint8_t*
     const bool longer_block = this->curr_frame_block_size_ > this->stream_info_.max_block_size();
     if (FLAC_UNLIKELY(longer_block) &&
         (!this->headerless_ || this->curr_frame_block_size_ > UINT16_MAX)) {
-        return this->reject_frame_header(buf_offset, FLAC_DECODER_ERROR_BAD_BLOCK_SIZE);
+        return this->fail_frame(FLAC_DECODER_ERROR_BAD_BLOCK_SIZE);
     }
     this->frame_.longer_block = longer_block;
 
@@ -669,7 +639,7 @@ FLAC_HOT FLACDecoderResult FLACDecoder::decode_frame_header_phase(const uint8_t*
         const uint8_t crc_len = static_cast<uint8_t>(this->frame_.header_buffer_len - 1);
         if (calculate_crc8(this->frame_.header_buffer, crc_len) !=
             this->frame_.header_buffer[crc_len]) {
-            return this->reject_frame_header(buf_offset, FLAC_DECODER_ERROR_CRC_MISMATCH);
+            return this->fail_frame(FLAC_DECODER_ERROR_CRC_MISMATCH);
         }
     }
 
@@ -678,11 +648,11 @@ FLAC_HOT FLACDecoderResult FLACDecoder::decode_frame_header_phase(const uint8_t*
     // format.
     if (FLAC_UNLIKELY(this->frame_.format_changed) && !this->enable_format_change_ &&
         this->decode_phase_ == DecodePhase::AUDIO) {
-        return this->reject_frame_header(buf_offset, FLAC_DECODER_ERROR_FRAME_MISMATCH);
+        return this->fail_frame(FLAC_DECODER_ERROR_FRAME_MISMATCH);
     }
 
     if (!this->reserve_sample_buffers()) {
-        return this->reject_frame_header(buf_offset, FLAC_DECODER_ERROR_MEMORY_ALLOCATION);
+        return this->fail_frame(FLAC_DECODER_ERROR_MEMORY_ALLOCATION);
     }
 
     // CRC the frame header bytes
@@ -698,8 +668,6 @@ FLAC_HOT FLACDecoderResult FLACDecoder::decode_frame_header_phase(const uint8_t*
     this->frame_.channel_idx = 0;
     this->subframe_.slice_start = 0;
 
-    this->buffer_index_ = buf_offset;
-
     return FLAC_DECODER_SUCCESS;
 }
 
@@ -713,8 +681,6 @@ FLAC_HOT FLACDecoderResult FLACDecoder::decode_frame_subframe_phase(const uint8_
     if (sf_ret == FLAC_DECODER_NEED_MORE_DATA) {
         this->drain_remaining_to_bit_buffer();
         this->frame_.resuming = true;
-        this->buffer_index_ = buffer_length;
-        this->bytes_left_ = 0;
         if (this->frame_.check_crc) {
             this->frame_.running_crc16 =
                 update_crc16(this->frame_.running_crc16, buffer, buffer_length);
@@ -753,22 +719,15 @@ FLAC_HOT FLACDecoderResult FLACDecoder::decode_frame_footer_phase(const uint8_t*
     if (FLAC_UNLIKELY(this->out_of_data_)) {
         this->drain_remaining_to_bit_buffer();
         this->frame_.footer_pending = true;
-        this->buffer_index_ = buffer_length;
-        this->bytes_left_ = 0;
         return FLAC_DECODER_NEED_MORE_DATA;
     }
 
+    // Push back the whole bytes read past the CRC-16. Even if it is wrong, the frame is consumed
+    // to its end, so the caller can resume at the next one.
+    this->reset_bit_buffer();
     if (this->frame_.check_crc && crc_read != this->frame_.running_crc16) {
-        // Push back over-read bytes just like the success path: the full frame
-        // (through its CRC field) is consumed, so bytes_consumed lands exactly on
-        // the next frame's sync code and callers can resume decoding there.
-        this->reset_bit_buffer();
         return FLAC_DECODER_ERROR_CRC_MISMATCH;
     }
-
-    // Push back any remaining whole bytes so buffer_index_ reflects
-    // the true consumed position (start of next frame)
-    this->reset_bit_buffer();
     return FLAC_DECODER_SUCCESS;
 }
 

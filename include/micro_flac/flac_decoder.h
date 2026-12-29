@@ -385,8 +385,9 @@ public:
     ///       FLAC_DECODER_ERROR_FRAME_MISMATCH or FLAC_DECODER_ERROR_BAD_BLOCK_SIZE) leaves
     ///       bytes_consumed at the end of that header, and the resync that follows steps
     ///       through the frame's remaining bytes 5 at a time, so it can step over the next
-    ///       frame's start and lose that frame too. An error found later in the frame (a
-    ///       CRC-16 mismatch) leaves bytes_consumed at the next frame. In Ogg FLAC, the
+    ///       frame's start and lose that frame too. So can an error found in a subframe, which
+    ///       leaves bytes_consumed up to a few bytes past the one that shows it. A CRC-16
+    ///       mismatch leaves it at the next frame. In Ogg FLAC, the
     ///       following calls skip the rest of a failed frame's packet and decode the next one, so
     ///       advance by bytes_consumed and no further. Bytes after the frame in its packet are an
     ///       error too: the frame is output first, whole, then one call returns
@@ -842,9 +843,13 @@ private:
                                  size_t& samples_decoded, bool output_32bit);
 #endif
 
+    /// @brief Decode one frame, or as much of it as `buffer` holds, and output what fits
+    /// @param bytes_consumed [out] Bytes of `buffer` read, whatever the result
+    /// @param samples_decoded [out] Interleaved samples written to the output
     FLACDecoderResult decode_frame(const uint8_t* buffer, size_t buffer_length,
                                    uint8_t* output_buffer, size_t output_size,
-                                   uint32_t* num_samples, bool output_32bit);
+                                   size_t& bytes_consumed, size_t& samples_decoded,
+                                   bool output_32bit);
 
     /// @brief Pack the decoded block's frames [first, first + count) into the output, as many
     ///        whole interleaved frames as fit, and record the rest as pending
@@ -859,11 +864,11 @@ private:
     // ========================================
 
     /// @brief Process frame header phase (accumulation, parsing, and initial decode attempt)
-    FLACDecoderResult decode_frame_header_phase(const uint8_t* buffer, size_t buffer_length);
+    FLACDecoderResult decode_frame_header_phase(const uint8_t* buffer, size_t buffer_length,
+                                                size_t& bytes_consumed);
 
-    /// @brief Give up on the current frame header: record the call's consumed bytes, reset the
-    /// frame state and return `result`
-    FLACDecoderResult reject_frame_header(size_t consumed, FLACDecoderResult result);
+    /// @brief Give up on the current frame: reset its state and return `result`
+    FLACDecoderResult fail_frame(FLACDecoderResult result);
 
     /// @brief Process subframe decode phase (resume from previous call)
     FLACDecoderResult decode_frame_subframe_phase(const uint8_t* buffer, size_t buffer_length);
@@ -981,18 +986,14 @@ private:
         return this->stream_info_.num_channels() * bytes_per_sample;
     }
 
-    size_t get_bytes_index() const {
-        return this->buffer_index_;
-    }
-
     // ========================================
     // Member Variables
     // ========================================
 
-    // Input buffer state
-    const uint8_t* buffer_{nullptr};  // Pointer to current input buffer
-    size_t buffer_index_{0};          // Current position in input buffer
-    size_t bytes_left_{0};            // Bytes remaining in input buffer
+    // The bit reader's input: the current call's, after the bytes of a frame header
+    const uint8_t* buffer_{nullptr};
+    size_t buffer_index_{0};  // Bytes loaded into bit_buffer_
+    size_t bytes_left_{0};    // Bytes not loaded yet
 
     // Current frame state
     uint32_t curr_frame_block_size_{0};       // Block size of current frame
