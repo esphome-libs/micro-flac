@@ -989,11 +989,7 @@ FLAC_NOINLINE bool design_lpc(const PackedSignal& signal, uint32_t bps,
         LpcAutocorrelation ac;
         const uint32_t max_order = settings.lpc_max_order;
         const uint32_t lags = (max_order < n) ? max_order : (n - 1);
-        if (deep_stream(signal)) {
-            lpc_autocorrelation_begin_wide(ac, n, lags, bps);
-        } else {
-            lpc_autocorrelation_begin(ac, n, lags, bps);
-        }
+        lpc_autocorrelation_begin(ac, n, lags, bps, deep_stream(signal));
         auto correlate = [&](const int32_t* s, uint32_t m) {
             lpc_autocorrelation_update(ac, s, m, work);
         };
@@ -1289,18 +1285,6 @@ constexpr uint32_t LPC_WINDOW_MAX_PARTS = 5;
 // Parts shorter than this are not tried: too few samples to fit a predictor to
 constexpr uint32_t LPC_WINDOW_MIN_PART_SAMPLES = 64;
 
-// Begin the autocorrelation of n samples under a Tukey(0.5 / divisor) window:
-// the taper lpc_autocorrelation_begin() gives a signal `divisor` times shorter
-FLAC_COLD_SECTION void begin_window(LpcAutocorrelation& ac, uint32_t n, uint32_t lags, uint32_t bps,
-                                    bool wide, uint32_t divisor) {
-    if (wide) {
-        lpc_autocorrelation_begin_wide(ac, n / divisor, lags, bps);
-    } else {
-        lpc_autocorrelation_begin(ac, n / divisor, lags, bps);
-    }
-    ac.n = n;
-}
-
 struct LpcWindows {
     LpcAutocorrelation whole;
     LpcAutocorrelation part[LPC_WINDOW_MAX_PARTS];
@@ -1319,8 +1303,10 @@ FLAC_COLD_SECTION FLAC_NOINLINE void correlate_lpc_windows(const PackedSignal& s
     const bool wide = deep_stream(signal);
     // Each part's taper is a quarter of the part at either end. The whole
     // block's is as long as the shortest part's, or taking a part away would
-    // leave negative weights at the block's ends.
-    begin_window(windows.whole, n, lags, bps, wide, subdivisions);
+    // leave negative weights at the block's ends: begin at that length, which
+    // sets the taper, then restore the block's.
+    lpc_autocorrelation_begin(windows.whole, n / subdivisions, lags, bps, wide);
+    windows.whole.n = n;
     windows.count = 0;
     for (uint32_t parts = 2; parts <= subdivisions && n / parts >= LPC_WINDOW_MIN_PART_SAMPLES;
          parts++) {
@@ -1328,7 +1314,8 @@ FLAC_COLD_SECTION FLAC_NOINLINE void correlate_lpc_windows(const PackedSignal& s
             const uint32_t w = windows.count++;
             windows.begin[w] = static_cast<uint32_t>((static_cast<uint64_t>(i) * n) / parts);
             windows.end[w] = static_cast<uint32_t>((static_cast<uint64_t>(i + 1) * n) / parts);
-            begin_window(windows.part[w], windows.end[w] - windows.begin[w], lags, bps, wide, 1);
+            lpc_autocorrelation_begin(windows.part[w], windows.end[w] - windows.begin[w], lags, bps,
+                                      wide);
         }
     }
     uint32_t position = 0;

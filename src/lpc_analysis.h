@@ -82,23 +82,19 @@ struct LpcAutocorrelation {
     uint32_t taper;        // Last index of the rising taper; 0 for no window
     uint32_t step;         // Window phase per taper sample, Q24
     uint32_t scale_shift;  // Right shift bringing windowed samples into the path's range
-    bool wide;             // Whether this signal takes the wide path: bps > 17, or any
-                           // subframe of a stream deeper than 16 bits
+    bool wide;             // Whether this signal takes the wide path
 #if (FLAC_PIE_ENABLED == 1)
     bool keep_windowed;  // The caller reads the windowed piece back from the work buffer,
                          // as the stereo pair's update does
 #endif
 };
 
-/// Begin the autocorrelation of an n-sample signal of subframe depth bps, on
-/// the narrow path up to 17 bits and the wide one above
-void lpc_autocorrelation_begin(LpcAutocorrelation& ac, uint32_t n, uint32_t lags, uint32_t bps);
-
-/// lpc_autocorrelation_begin() on the wide path at any depth, for every
-/// subframe of a stream deeper than 16 bits: a 17-bit stream's 17-bit
-/// subframes need the wide design's precision too.
-void lpc_autocorrelation_begin_wide(LpcAutocorrelation& ac, uint32_t n, uint32_t lags,
-                                    uint32_t bps);
+/// Begin the autocorrelation of an n-sample signal of subframe depth bps.
+/// `wide` takes the wide path, for every subframe of a stream deeper than 16
+/// bits: a 17-bit stream's 17-bit subframes need the wide design's precision
+/// too. The narrow path takes at most LPC_NARROW_MAX_SUBFRAME_BPS.
+void lpc_autocorrelation_begin(LpcAutocorrelation& ac, uint32_t n, uint32_t lags, uint32_t bps,
+                               bool wide);
 
 /// Feed the next m samples. `work` holds LPC_WORK_SAMPLES.
 void lpc_autocorrelation_update(LpcAutocorrelation& ac, const int32_t* samples, uint32_t m,

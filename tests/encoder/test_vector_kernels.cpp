@@ -205,7 +205,8 @@ void test_autocorrelation() {
                 for (uint32_t kernels = 0; kernels < 2; kernels++) {
                     micro_flac_avx2_off = (kernels == 0);
                     FLAC_LPC_WORK_BUFFER(work);
-                    lpc_autocorrelation_begin(ac[kernels], n, LPC_MAX_ORDER, bps);
+                    lpc_autocorrelation_begin(ac[kernels], n, LPC_MAX_ORDER, bps,
+                                              bps > LPC_NARROW_MAX_SUBFRAME_BPS);
                     lpc_autocorrelation_update(ac[kernels], samples.data(), n, work);
                 }
                 for (uint32_t l = 0; l <= LPC_MAX_ORDER; l++) {
