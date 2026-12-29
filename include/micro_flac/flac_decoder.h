@@ -600,7 +600,7 @@ public:
     ///
     /// @param max_bytes Bytes that may be skipped before the first frame (0 = none)
     void set_sync_search_limit(size_t max_bytes) {
-        this->sync_search_limit_ = max_bytes;
+        this->search_.set_limit(max_bytes);
     }
 
     /// @brief Get the sync search limit (see set_sync_search_limit())
@@ -609,7 +609,7 @@ public:
     // the limit back, but consumers and tests do.
     // cppcheck-suppress unusedFunction
     size_t get_sync_search_limit() const {
-        return this->sync_search_limit_;
+        return this->search_.get_limit();
     }
 
 private:
@@ -697,6 +697,55 @@ private:
         uint32_t* max_sizes_{nullptr};
     };
 
+    /// @brief Finds the frame headers that may start a stream with no STREAMINFO, and counts the
+    /// bytes skipped before them against the caller's limit
+    ///
+    /// A header it finds is only a candidate: find_first_frame() decodes the frame to find out.
+    class FirstFrameSearch {
+    public:
+        void set_limit(size_t max_bytes) {
+            this->limit_ = max_bytes;
+        }
+        size_t get_limit() const {
+            return this->limit_;
+        }
+
+        /// @brief Get ready for a new stream, keeping the limit
+        void reset();
+
+        /// @brief Shift bytes into `header` until it holds a frame header that passes its CRC-8
+        /// @param[in,out] consumed The position in `input`
+        /// @param[in,out] header The bytes that may start a header, kept between calls
+        /// @return FLAC_DECODER_SUCCESS: a candidate. FLAC_DECODER_NEED_MORE_DATA.
+        ///         FLAC_DECODER_ERROR_INPUT_INVALID: the limit is passed, or
+        ///         FLAC_DECODER_ERROR_MEMORY_ALLOCATION if a candidate didn't fit in memory.
+        FLACDecoderResult find_header(const uint8_t* input, size_t input_length, size_t& consumed,
+                                      uint8_t* header, uint8_t& header_length);
+
+        /// @brief How much further the candidate may read: to the largest frame its header
+        /// describes, so data that keeps a residual's unary run going can't hold the search open
+        size_t candidate_bytes_left() const {
+            return this->candidate_bytes_left_;
+        }
+
+        /// @brief Count bytes the candidate has read: skipped ones, if it fails
+        void consume_candidate(size_t count) {
+            this->consumed_ += count;
+            this->candidate_bytes_left_ -= count;
+        }
+
+        /// @brief The candidate's sample buffers couldn't be allocated
+        void set_allocation_failed() {
+            this->allocation_failed_ = true;
+        }
+
+    private:
+        size_t limit_{0};     // User configuration: bytes that may precede the first frame
+        size_t consumed_{0};  // Bytes of the stream read
+        size_t candidate_bytes_left_{0};
+        bool allocation_failed_{false};
+    };
+
     struct FrameState {
         uint8_t header_buffer[16]{};  // Internal buffer for frame header accumulation
         uint16_t running_crc16{0};    // Running CRC-16 accumulated across decode_frame calls
@@ -772,7 +821,7 @@ private:
 
     /// @brief Find and decode the first frame of a stream with no STREAMINFO
     ///
-    /// Skips at most sync_search_limit_ bytes before a frame whose header and CRC-16 check
+    /// Skips at most the sync search limit before a frame whose header and CRC-16 check
     /// out, then adopts its format and leaves it pending. Returns
     /// FLAC_DECODER_HEADER_READY, FLAC_DECODER_NEED_MORE_DATA, or a fatal error.
     FLACDecoderResult find_first_frame(const uint8_t* input, size_t input_len, uint8_t* output,
@@ -785,16 +834,6 @@ private:
     /// right after the byte where it failed, whatever the input chunking. A partly read
     /// byte counts as consumed.
     void unread_lookahead();
-
-    /// @brief Shift bytes into frame_.header_buffer until it holds a valid frame header
-    ///
-    /// Drops a byte from the front whenever the buffer can't start a valid header. Returns
-    /// true once it holds one (with its CRC-8 checked); `consumed` is set either way.
-    bool scan_frame_header(const uint8_t* buffer, size_t buffer_length, size_t& consumed);
-
-    /// @brief End the first-frame search with its fatal error: MEMORY_ALLOCATION if a
-    /// candidate didn't fit in memory, else INPUT_INVALID
-    FLACDecoderResult fail_search();
 
 #ifndef MICRO_FLAC_DISABLE_OGG
     /// @brief Ogg FLAC decode path
@@ -988,11 +1027,7 @@ private:
     bool enable_format_change_{false};  // Decode mid-stream format changes (else reject them)
     bool headerless_{false};            // The stream has no "fLaC" marker and no STREAMINFO
 
-    // First-frame search for a stream with no STREAMINFO (see find_first_frame())
-    size_t sync_search_limit_{0};     // User configuration: bytes that may precede the first frame
-    size_t search_consumed_{0};       // Bytes consumed while searching, including detect_buffer_
-    size_t candidate_bytes_left_{0};  // Bytes the candidate frame may still consume
-    bool search_allocation_failed_{false};  // A candidate's sample buffers couldn't be allocated
+    FirstFrameSearch search_;  // For a stream with no STREAMINFO (see find_first_frame())
 
     // Container detection state
     DecodePhase decode_phase_{DecodePhase::DETECT_CONTAINER};
@@ -1006,7 +1041,6 @@ private:
     static constexpr uint8_t DETECT_BUFFER_SIZE = 4;
     uint8_t detect_buffer_[DETECT_BUFFER_SIZE]{};
     uint8_t detect_buffer_len_{0};
-    bool detect_buffer_fed_{false};  // find_first_frame() has scanned detect_buffer_
 
 #ifndef MICRO_FLAC_DISABLE_OGG
     std::unique_ptr<OggReader> ogg_reader_;  // Only an Ogg stream has one

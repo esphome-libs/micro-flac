@@ -29,11 +29,13 @@
 //      returns INPUT_INVALID. Input that ends within the limit just needs more data.
 //   3. A header that passes its CRC-8 in a frame that fails its CRC-16 is skipped, and its
 //      bytes count toward the limit, even with CRC checking off. Its block size and channel
-//      count don't leak into get_stream_info().
+//      count don't leak into get_stream_info(), and the sample buffer it sized is freed. After
+//      a header that fails its CRC-8, the search resumes at the header's second byte.
 //   4. A candidate that fails mid-subframe (in its subframe header, or in its residual after
 //      warm-up samples) ends right after the failing byte at every chunk size, so the limit it
 //      needs doesn't depend on how the input arrives. A candidate whose data keeps a Rice
-//      unary run going stops at the largest frame its header describes.
+//      unary run going stops at the largest frame its header describes, and a frame right
+//      after it decodes. An uncompressed frame is not larger than that.
 //   5. Data that only starts like a frame header (an AAC ADTS frame's FF F9) is rejected.
 //   6. A header field coded as "see STREAMINFO" is invalid with no STREAMINFO, so such a
 //      frame is never the first one.
@@ -44,7 +46,8 @@
 //   8. Stray sync bytes just before the first frame can cost that frame, never more.
 //   9. With format changes enabled, a change after the first frame is reported as in any
 //      stream.
-//  10. reset() keeps the sync search limit and clears the stream's state.
+//  10. reset() keeps the sync search limit and clears the stream's state, the bytes an earlier
+//      search skipped included.
 //  11. With a limit, a "fLaC" stream behind other data (an ID3v2 tag) decodes from its first
 //      frame like a stream with no STREAMINFO; without one it is rejected.
 //  12. A search that passes the limit fails at the same byte at every chunk size.
@@ -154,6 +157,73 @@ void test_false_frame_skipped(const RunConfig& cfg) {
                "the false frame's bytes must count toward the limit (crc %d, chunk %zu)", crc_check,
                cfg.chunk_size);
     }
+}
+
+// A false frame of 8 channels claims a sample buffer the mono stream has no use for
+void test_false_frame_buffer_freed() {
+    std::vector<uint8_t> prefix = make_frame(0, {44100, 8, 24}, 0, 4096);
+    prefix.back() ^= 0x01;  // CRC-16
+    const SyntheticStream stream = build_headerless({MONO_16_44K, MONO_16_44K}, prefix);
+    const RunConfig cfg{SIZE_MAX, 0, false};
+    FLACDecoder decoder;
+    decoder.set_sync_search_limit(prefix.size());
+    const DecodeRun run = run_decoder(decoder, stream, cfg);
+    expect_frames(run, stream, all_frames(stream), cfg);
+    EXPECT(decoder.frame_buffer_capacity_ == BLOCK_SIZE * 2,
+           "a false frame left the sample buffer at %zu bytes", decoder.frame_buffer_capacity_);
+}
+
+// A header that fails its CRC-8 because the first frame starts inside it
+void test_frame_starts_in_bad_header(const RunConfig& cfg) {
+    // An 8-byte header: the first frame's first 3 bytes are its 16-bit block size and CRC-8
+    const std::vector<uint8_t> prefix = {0xFF, 0xF8, 0x79, 0x08, 0x00};
+    const SyntheticStream stream = build_headerless({MONO_16_44K, MONO_16_44K}, prefix);
+    EXPECT(calculate_crc8(stream.bytes.data(), 7) != stream.bytes[7], "the header is valid");
+    const DecodeRun run = run_decoder(stream, cfg, true, prefix.size());
+    expect_first_frame_adopted(run, stream, cfg);
+    EXPECT(run.errors.empty(), "unexpected error %d (chunk %zu)",
+           static_cast<int>(first_error(run)), cfg.chunk_size);
+    expect_frames(run, stream, all_frames(stream), cfg);
+}
+
+// A first frame whose samples are stored uncompressed, the largest an encoder writes: in
+// left-side stereo, so that the second channel has 17 bits a sample
+void test_uncompressed_first_frame(const RunConfig& cfg) {
+    SyntheticStream stream = build_headerless({STEREO_16_44K});
+    const int32_t left = frame_value(0, 0, 16);
+    const int32_t right = frame_value(0, 1, 16);
+    BitWriter writer;
+    writer.bytes.assign(stream.bytes.begin(), stream.bytes.begin() + 5);
+    writer.bytes[3] = static_cast<uint8_t>(0x80 | (writer.bytes[3] & 0x0F));  // Left-side
+    writer.put(calculate_crc8(writer.bytes.data(), writer.bytes.size()), 8);
+    for (uint32_t ch = 0; ch < 2; ++ch) {
+        writer.put(0x02, 8);  // Verbatim subframe, no wasted bits
+        for (uint32_t i = 0; i < BLOCK_SIZE; ++i) {
+            writer.put_signed(ch == 0 ? left : left - right, 16 + ch);
+        }
+    }
+    append_be(writer.bytes, update_crc16(0, writer.bytes.data(), writer.bytes.size()), 2);
+    stream.bytes = writer.bytes;
+    stream.frame_ends[0] = stream.bytes.size();
+    const DecodeRun run = run_decoder(stream, cfg);
+    expect_first_frame_adopted(run, stream, cfg);
+    expect_frames(run, stream, all_frames(stream), cfg);
+}
+
+// A candidate cut off at the largest frame its header describes leaves nothing behind: the frame
+// right after it decodes
+void test_frame_after_cut_off_candidate(const RunConfig& cfg) {
+    const std::vector<uint8_t> frame = make_frame(0, MONO_16_44K, 0, BLOCK_SIZE);
+    std::vector<uint8_t> prefix(frame.begin(), frame.begin() + 6);
+    prefix.push_back(0x10);  // FIXED order 0, then an endless unary run
+    // The header, 17 bits a sample, the subframe header and wasted-bits count, and the CRC-16
+    prefix.resize(6 + ((BLOCK_SIZE * 17 + 8 + 16 + 7) / 8) + 2, 0x00);
+    const SyntheticStream stream = build_headerless({MONO_16_44K, MONO_16_44K}, prefix);
+    const DecodeRun run = run_decoder(stream, cfg, true, prefix.size());
+    expect_first_frame_adopted(run, stream, cfg);
+    EXPECT(run.errors.empty(), "unexpected error %d (chunk %zu)",
+           static_cast<int>(first_error(run)), cfg.chunk_size);
+    expect_frames(run, stream, all_frames(stream), cfg);
 }
 
 // A candidate that fails in its first subframe header (a reserved subframe type) ends right
@@ -565,7 +635,7 @@ void test_flac_behind_tag(const RunConfig& cfg) {
 }
 
 // reset() keeps the limit and forgets the previous stream: a stream with STREAMINFO, then
-// a headerless one with a prefix, then the first again
+// a headerless one with a prefix as long as the limit, twice, then the first again
 void test_reset() {
     const RunConfig cfg{SIZE_MAX, 0, false};
     SyntheticStream with_header = build_stream(MONO_8_48K, {MONO_8_48K, MONO_8_48K});
@@ -581,11 +651,13 @@ void test_reset() {
 
     decoder.reset();
     EXPECT(decoder.get_sync_search_limit() == 20, "reset() must keep the sync search limit");
-    DecodeRun second = run_decoder(decoder, headerless, cfg);
-    expect_first_frame_adopted(second, headerless, cfg);
-    expect_frames(second, headerless, all_frames(headerless), cfg);
+    for (int i = 0; i < 2; ++i) {
+        DecodeRun second = run_decoder(decoder, headerless, cfg);
+        expect_first_frame_adopted(second, headerless, cfg);
+        expect_frames(second, headerless, all_frames(headerless), cfg);
+        decoder.reset();
+    }
 
-    decoder.reset();
     DecodeRun third = run_decoder(decoder, with_header, cfg);
     EXPECT(third.errors.empty() && third.header_ready_info.max_block_size() == BLOCK_SIZE &&
                third.header_ready_info.total_samples_per_channel() == STREAMINFO_TOTAL_SAMPLES,
@@ -604,6 +676,9 @@ int main() {
                 test_starts_with_frame(cfg);
                 test_prefix_limit(cfg);
                 test_false_frame_skipped(cfg);
+                test_frame_starts_in_bad_header(cfg);
+                test_uncompressed_first_frame(cfg);
+                test_frame_after_cut_off_candidate(cfg);
                 test_failed_candidate_mid_subframe(cfg);
                 test_failed_candidate_in_residual(cfg);
                 test_endless_candidate_stops(cfg);
@@ -622,6 +697,7 @@ int main() {
         }
     }
     test_reset();
+    test_false_frame_buffer_freed();
     test_error_position_independent_of_chunking();
 
     if (synthetic::g_failures == 0) {
