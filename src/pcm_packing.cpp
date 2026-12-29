@@ -663,6 +663,9 @@ void unpack_channel(int32_t* dst, const uint8_t* src, uint32_t n, uint32_t ch,
         dst += done;
         src += static_cast<size_t>(num_channels) * bytes * done;
         n -= done;
+        if (n == 0) {
+            return;  // fill_channel() would point the second channel past the input's end
+        }
     }
 #endif
     switch (bytes) {

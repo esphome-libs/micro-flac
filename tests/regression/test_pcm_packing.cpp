@@ -215,7 +215,9 @@ bool check_unpack(uint32_t bps, uint32_t channels, size_t misalignment, uint32_t
     const uint8_t* const src = input.data() + misalignment;
     // One past the end shows a store too many
     std::vector<int32_t> expected(static_cast<size_t>(frames) + 1, SENTINEL);
-    std::vector<int32_t> actual = expected;
+    // Refilled before every call, or a missing store would leave the last call's sample
+    const std::vector<int32_t> untouched = expected;
+    std::vector<int32_t> actual;
     const auto sample = [&](uint32_t i, uint32_t ch, uint32_t depth) {
         return reference_sample(src + (i * frame_bytes) + (static_cast<size_t>(ch) * bytes), bytes,
                                 depth);
@@ -226,26 +228,30 @@ bool check_unpack(uint32_t bps, uint32_t channels, size_t misalignment, uint32_t
         for (uint32_t i = 0; i < frames; i++) {
             expected[i] = sample(i, ch, bps - wasted);
         }
+        actual = untouched;
         micro_flac::unpack_channel(actual.data(), src, frames, ch, channels, bps - wasted, bytes);
         ok = ok && actual == expected;
     }
     if (channels == 2) {
-        std::vector<int32_t> right = actual;
-        std::vector<int32_t> expected_right = expected;
+        std::vector<int32_t> right = untouched;
+        std::vector<int32_t> expected_right = untouched;
         for (uint32_t i = 0; i < frames; i++) {
             expected[i] = sample(i, 0, bps);
             expected_right[i] = sample(i, 1, bps);
         }
+        actual = untouched;
         micro_flac::unpack_stereo(actual.data(), right.data(), src, frames, bps, bytes);
         ok = ok && actual == expected && right == expected_right;
         for (uint32_t i = 0; i < frames; i++) {
             expected[i] = (sample(i, 0, bps) + sample(i, 1, bps)) >> (1 + wasted);
         }
+        actual = untouched;
         micro_flac::unpack_mid(actual.data(), src, frames, bps, bytes, wasted);
         ok = ok && actual == expected;
         for (uint32_t i = 0; i < frames; i++) {
             expected[i] = (sample(i, 0, bps) - sample(i, 1, bps)) >> wasted;
         }
+        actual = untouched;
         micro_flac::unpack_side(actual.data(), src, frames, bps, bytes, wasted);
         ok = ok && actual == expected;
     }
