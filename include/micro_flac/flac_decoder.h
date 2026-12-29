@@ -378,19 +378,18 @@ public:
     ///       FLAC_DECODER_NEED_MORE_DATA, held no stream.
     ///
     /// @note Error recovery: After a negative error code during audio decoding (after
-    ///       HEADER_READY), the decoder resets its internal frame state so that the next
-    ///       call begins parsing a new frame header from the current input position.
-    ///       The caller is responsible for advancing the input pointer past corrupted
-    ///       data before retrying. An error found in a frame's header (such as
-    ///       FLAC_DECODER_ERROR_FRAME_MISMATCH or FLAC_DECODER_ERROR_BAD_BLOCK_SIZE) leaves
-    ///       bytes_consumed at the end of that header, and the resync that follows steps
-    ///       through the frame's remaining bytes 5 at a time, so it can step over the next
-    ///       frame's start and lose that frame too. So can an error found in a subframe, which
-    ///       leaves bytes_consumed right after the byte that shows it. A CRC-16 mismatch leaves
-    ///       it at the next frame. In Ogg FLAC, the
-    ///       following calls skip the rest of a failed frame's packet and decode the next one, so
-    ///       advance by bytes_consumed and no further. Bytes after the frame in its packet are an
-    ///       error too: the frame is output first, whole, then one call returns
+    ///       HEADER_READY), advance by bytes_consumed as always and go on with the bytes that
+    ///       follow: the decoder looks for the next frame itself. It may already hold the first
+    ///       bytes of one, so bytes_consumed is not always where a frame starts. An error in a
+    ///       subframe leaves bytes_consumed right after the byte that shows it, a rejected format
+    ///       (FLAC_DECODER_ERROR_FRAME_MISMATCH) at the end of the frame's header, and a CRC-16
+    ///       mismatch at the end of the frame as it decoded. Skipping bytes that are no frame
+    ///       header returns FLAC_DECODER_ERROR_SYNC_NOT_FOUND or a header error, usually once a
+    ///       call. A damaged frame costs only itself, unless the damage changes its length, so
+    ///       that it reads into the next frame, or it holds what looks like a valid header.
+    ///       In Ogg FLAC, the following calls skip the rest of a failed frame's packet and decode
+    ///       the next one, so advance by bytes_consumed and no further. Bytes after the frame in
+    ///       its packet are an error too: the frame is output first, whole, then one call returns
     ///       FLAC_DECODER_ERROR_SYNC_NOT_FOUND. A packet that ends before its frame does returns
     ///       that code too, and the frame is lost. Two errors are fatal in Ogg FLAC, as below:
     ///       FLAC_DECODER_ERROR_FRAME_MISMATCH and FLAC_DECODER_ERROR_OGG_DEMUX. Two negative
@@ -545,10 +544,10 @@ public:
     /// from the stream's returns FLAC_DECODER_ERROR_FRAME_MISMATCH as soon as its header is
     /// read, before the decoder sizes its sample buffer for the frame. In a native stream the
     /// error is a frame error (see decode()): bytes_consumed ends at the frame's header, so its
-    /// subframes are still ahead in the input, and the resync that follows can lose the next
-    /// frame as well; a caller that can't use another format usually ends the stream here. In
-    /// Ogg FLAC it is fatal. A STREAMINFO whose format is wrong rejects every frame. With CRC
-    /// checking off, a header whose format fields fail its CRC-8 returns
+    /// subframes are still ahead in the input, and the next calls skip them with
+    /// FLAC_DECODER_ERROR_SYNC_NOT_FOUND; a caller that can't use another format usually ends
+    /// the stream here. In Ogg FLAC it is fatal. A STREAMINFO whose format is wrong rejects every
+    /// frame. With CRC checking off, a header whose format fields fail its CRC-8 returns
     /// FLAC_DECODER_ERROR_CRC_MISMATCH instead.
     ///
     /// Enabled, such a frame decodes and returns FLAC_DECODER_STREAM_INFO_CHANGED (see
@@ -999,6 +998,12 @@ private:
 
     /// @brief Give up on the current frame: reset its state and return `result`
     FLACDecoderResult fail_frame(FLACDecoderResult result);
+
+    /// @brief Give up on bytes that are no frame header, and go on to the next ones that can start
+    ///        a frame, in the header or in the rest of `buffer`
+    /// @return `result`
+    FLACDecoderResult reject_header(const uint8_t* buffer, size_t buffer_length,
+                                    size_t& bytes_consumed, FLACDecoderResult result);
 
     /// @brief Process frame footer phase (alignment + CRC-16)
     FLACDecoderResult decode_frame_footer_phase(const uint8_t* buffer, size_t buffer_length);

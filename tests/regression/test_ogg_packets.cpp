@@ -211,6 +211,12 @@ void test_corrupt_frames(const Layout& layout, const RunConfig& cfg) {
         expect_decode(build_ogg(packets, layout), {0, 2},
                       {{micro_flac::FLAC_DECODER_ERROR_SYNC_NOT_FOUND, 1}}, layout.eos, "no frame",
                       cfg);
+
+        packets[1].frame[3] = 0xFF;  // A sync code in the rejected header
+        packets[1].frame[4] = 0xF8;
+        expect_decode(build_ogg(packets, layout), {0, 2},
+                      {{micro_flac::FLAC_DECODER_ERROR_SYNC_NOT_FOUND, 1}}, layout.eos,
+                      "a sync code but no frame", cfg);
     }
 }
 
