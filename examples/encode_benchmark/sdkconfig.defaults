@@ -20,3 +20,6 @@ CONFIG_SPIRAM_USE_CAPS_ALLOC=y
 
 # Compiler optimizations
 CONFIG_COMPILER_OPTIMIZATION_PERF=y
+
+# The LPC window search, off by default under ESP-IDF, for the "w2" and "w3" cases
+CONFIG_MICRO_FLAC_ENCODER_ENABLE_LPC_WINDOW_SEARCH=y

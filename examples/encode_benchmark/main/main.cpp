@@ -157,7 +157,11 @@ int16_t* decode_test_audio(uint32_t& out_sample_rate, uint32_t& out_channels,
 // How many times each test case re-encodes the full decoded clip, to get
 // enough frames for a stable per-frame timing distribution and to amortize
 // any one-time warmup cost (cache fills, etc.) over the total.
+#ifdef BENCHMARK_PASSES
+constexpr uint32_t NUM_PASSES{BENCHMARK_PASSES};  // Braces reject a negative count
+#else
 constexpr uint32_t NUM_PASSES = 8;
+#endif
 
 struct EncodeBenchmarkStats {
     const char* label = "";
@@ -237,7 +241,7 @@ EncodeBenchmarkStats run_encode_benchmark(const uint8_t* input, uint32_t samples
                                           const char* label, uint32_t bits_per_sample,
                                           uint32_t num_channels, uint32_t block_size,
                                           uint32_t lpc_order, bool lpc_stereo_search,
-                                          uint32_t partition_order) {
+                                          uint32_t partition_order, uint32_t window_subdivisions) {
     EncodeBenchmarkStats stats;
     stats.label = label;
     stats.bits_per_sample = bits_per_sample;
@@ -254,6 +258,7 @@ EncodeBenchmarkStats run_encode_benchmark(const uint8_t* input, uint32_t samples
     }
     options.lpc_stereo_search = lpc_stereo_search;
     options.max_rice_partition_order = static_cast<uint8_t>(partition_order);
+    options.lpc_window_subdivisions = static_cast<uint8_t>(window_subdivisions);
     FLACEncoder encoder(format, options);
 
     const size_t out_capacity = encoder.get_max_output_bytes();
@@ -470,7 +475,8 @@ extern "C" void app_main(void) {
 
     // Test cases: block sizes from small to large; LPC at orders 4, 8 and 12
     // and with the stereo search; "r6" cases with Rice partitioning up to
-    // order 6. A build without a feature runs its cases without it.
+    // order 6; "w2" and "w3" cases with the LPC window search. A build
+    // without a feature runs its cases without it.
     //
     // The 24-bit cases encode the clip widened into a second PSRAM buffer,
     // exercising the 3-byte unpacking. The mono case runs last: it compacts that
@@ -481,13 +487,14 @@ extern "C" void app_main(void) {
     // The 8-channel cases run last, on the clip's four quarters side by side
     // (a quarter of its duration), which replaces the stereo clip in PSRAM.
     struct TestCase {
-        const char* label;
-        uint32_t bits_per_sample;
-        uint32_t num_channels;
-        uint32_t block_size;
-        uint32_t lpc_order;
-        bool lpc_stereo_search;
-        uint32_t partition_order;
+        const char* label = "";
+        uint32_t bits_per_sample = 16;
+        uint32_t num_channels = 2;
+        uint32_t block_size = 4096;
+        uint32_t lpc_order = 0;
+        bool lpc_stereo_search = false;
+        uint32_t partition_order = 0;
+        uint32_t window_subdivisions = 1;  // No window search
     };
     static const TestCase test_cases[] = {
         {"4096 (large)", 16, 2, 4096, 0, false, 0},
@@ -504,6 +511,9 @@ extern "C" void app_main(void) {
         {"1152 r6", 16, 2, 1152, 0, false, 6},
         {"LPC-8 r6 4096", 16, 2, 4096, 8, false, 6},
         {"LPC-8 search r6 4096", 16, 2, 4096, 8, true, 6},
+        {"LPC-12 search r6", 16, 2, 4096, 12, true, 6},
+        {"LPC-12 search r6 w2", 16, 2, 4096, 12, true, 6, 2},
+        {"LPC-12 search r6 w3", 16, 2, 4096, 12, true, 6, 3},
         {"24b 4096 (large)", 24, 2, 4096, 0, false, 0},
         {"24b 1152 (typical)", 24, 2, 1152, 0, false, 0},
         {"24b 4096 r6", 24, 2, 4096, 0, false, 6},
@@ -548,6 +558,11 @@ extern "C" void app_main(void) {
     bool signal8_24_tried = false;
     for (size_t i = 0; i < num_tests; i++) {
         const TestCase& tc = test_cases[i];
+#ifdef BENCHMARK_FILTER
+        if (strstr(tc.label, BENCHMARK_FILTER) == nullptr) {
+            continue;
+        }
+#endif
         const uint8_t* input = reinterpret_cast<const uint8_t*>(signal);
         uint32_t case_samples = samples_per_channel;
         if (tc.num_channels == 8) {
@@ -623,9 +638,9 @@ extern "C" void app_main(void) {
         if (input == nullptr) {
             continue;
         }
-        results[num_run] = run_encode_benchmark(input, case_samples, tc.label, tc.bits_per_sample,
-                                                tc.num_channels, tc.block_size, tc.lpc_order,
-                                                tc.lpc_stereo_search, tc.partition_order);
+        results[num_run] = run_encode_benchmark(
+            input, case_samples, tc.label, tc.bits_per_sample, tc.num_channels, tc.block_size,
+            tc.lpc_order, tc.lpc_stereo_search, tc.partition_order, tc.window_subdivisions);
         print_benchmark_results(results[num_run]);
         num_run++;
     }
