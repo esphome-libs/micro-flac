@@ -21,6 +21,7 @@
 #include "lpc_window.h"
 #include "x86/avx2_kernels.h"  // IWYU pragma: keep (contents only visible on x86-64 builds)
 
+#include <cassert>
 #include <cstring>
 
 namespace micro_flac {
@@ -52,6 +53,7 @@ FLAC_ALWAYS_INLINE int32_t taper_weight(uint32_t u, uint32_t step) {
 // Windowed samples are kept within +/-32767, so two of their products sum
 // in int32 (see correlate()).
 constexpr int32_t WINDOWED_MAX = 32767;
+constexpr uint32_t WINDOWED_BPS = 16;
 
 FLAC_ALWAYS_INLINE int32_t clamp_windowed(int32_t v) {
     v = (v > WINDOWED_MAX) ? WINDOWED_MAX : v;
@@ -618,9 +620,11 @@ void pie_autocorrelation_piece(LpcAutocorrelation& ac, const int32_t* x, uint32_
 // Autocorrelation
 // ============================================================================
 
-// bps <= LPC_MAX_SUBFRAME_BPS. Up to 17 bits, window_piece()'s int32 bounds
-// hold; deeper signals take the wide path.
-void lpc_autocorrelation_begin(LpcAutocorrelation& ac, uint32_t n, uint32_t lags, uint32_t bps) {
+// bps <= LPC_MAX_SUBFRAME_BPS
+void lpc_autocorrelation_begin(LpcAutocorrelation& ac, uint32_t n, uint32_t lags, uint32_t bps,
+                               bool wide) {
+    // window_piece()'s int32 bounds hold no further
+    assert(wide || bps <= LPC_NARROW_MAX_SUBFRAME_BPS);
     for (int64_t& s : ac.sum) {
         s = 0;
     }
@@ -635,22 +639,12 @@ void lpc_autocorrelation_begin(LpcAutocorrelation& ac, uint32_t n, uint32_t lags
     const uint32_t quarter = n / 4;
     ac.taper = (quarter >= 2) ? (quarter - 1) : 0;
     ac.step = (ac.taper != 0) ? ((PHASE_ONE + (ac.taper / 2)) / ac.taper) : 0;
-    ac.scale_shift = (bps > 16) ? (bps - 16) : 0;
-    ac.wide = false;
+    const uint32_t windowed_bps = wide ? WIDE_WINDOWED_BPS : WINDOWED_BPS;
+    ac.scale_shift = (bps > windowed_bps) ? (bps - windowed_bps) : 0;
+    ac.wide = wide;
 #if (FLAC_PIE_ENABLED == 1)
     ac.keep_windowed = false;
 #endif
-    if (bps > LPC_NARROW_MAX_SUBFRAME_BPS) {
-        ac.wide = true;
-        ac.scale_shift = (bps > WIDE_WINDOWED_BPS) ? (bps - WIDE_WINDOWED_BPS) : 0;
-    }
-}
-
-void lpc_autocorrelation_begin_wide(LpcAutocorrelation& ac, uint32_t n, uint32_t lags,
-                                    uint32_t bps) {
-    lpc_autocorrelation_begin(ac, n, lags, bps);
-    ac.wide = true;
-    ac.scale_shift = (bps > WIDE_WINDOWED_BPS) ? (bps - WIDE_WINDOWED_BPS) : 0;
 }
 
 void lpc_autocorrelation_update(LpcAutocorrelation& ac, const int32_t* samples, uint32_t m,
@@ -718,13 +712,8 @@ void lpc_autocorrelation_update(LpcAutocorrelation& ac, const int32_t* samples, 
 
 void lpc_stereo_autocorrelation_begin(LpcStereoAutocorrelation& st, uint32_t n, uint32_t lags,
                                       uint32_t bps, bool wide) {
-    if (wide) {
-        lpc_autocorrelation_begin_wide(st.left, n, lags, bps);
-        lpc_autocorrelation_begin_wide(st.right, n, lags, bps);
-    } else {
-        lpc_autocorrelation_begin(st.left, n, lags, bps);
-        lpc_autocorrelation_begin(st.right, n, lags, bps);
-    }
+    lpc_autocorrelation_begin(st.left, n, lags, bps, wide);
+    lpc_autocorrelation_begin(st.right, n, lags, bps, wide);
     for (int64_t& s : st.sum_lr) {
         s = 0;
     }
@@ -784,6 +773,7 @@ void lpc_stereo_autocorrelation_finish(const LpcStereoAutocorrelation& st, LpcAu
     const uint32_t n = st.left.n;
     const uint32_t lags = st.left.lags;
     const uint32_t channel_shift = st.left.scale_shift;
+    const bool wide = st.left.wide;
     int64_t mid_sum[LPC_MAX_ORDER + 1];
     int64_t side_sum[LPC_MAX_ORDER + 1];
     for (uint32_t l = 0; l <= lags; l++) {
@@ -791,13 +781,8 @@ void lpc_stereo_autocorrelation_finish(const LpcStereoAutocorrelation& st, LpcAu
         mid_sum[l] = sum_lr / 4;
         side_sum[l] = (2 * (st.left.sum[l] + st.right.sum[l])) - sum_lr;
     }
-    if (st.left.wide) {
-        lpc_autocorrelation_begin_wide(mid, n, lags, st.bps);
-        lpc_autocorrelation_begin_wide(side, n, lags, st.bps + 1);
-    } else {
-        lpc_autocorrelation_begin(mid, n, lags, st.bps);
-        lpc_autocorrelation_begin(side, n, lags, st.bps + 1);
-    }
+    lpc_autocorrelation_begin(mid, n, lags, st.bps, wide);
+    lpc_autocorrelation_begin(side, n, lags, st.bps + 1, wide);
     // Each at the windowed scale its own autocorrelation would have. The
     // sums are at the channels' scale, which mid (at the same depth) shares;
     // a side past its path's range is scaled down by the difference.

@@ -135,8 +135,13 @@ FLAC_ALWAYS_INLINE uint64_t estimate_rice(uint64_t abs_sum, uint32_t count, uint
 // four and writes the two its channel assignment needs.
 enum class SignalId : uint8_t { LEFT, RIGHT, MID, SIDE };
 
+// A stereo candidate's place in the arrays that hold all four
+constexpr uint32_t signal_index(SignalId id) {
+    return static_cast<uint32_t>(id);
+}
+
 // Pass A's verdict on one signal. Largest members first, so it packs to 16
-// bytes: it is copied through the stereo planner on the hot function's stack.
+// bytes: encode_frame() keeps four on its stack.
 struct ChannelAnalysis {
     uint64_t estimated_bits{0};  // Estimated subframe size, capped at VERBATIM's
                                  // (see fixed_subframe_bits_bound())
@@ -246,7 +251,7 @@ struct PackedSignal {
     uint32_t bytes;  // Bytes per packed sample (1-4)
     uint32_t num_channels;
     uint32_t channel;  // The channel read when num_channels != 2
-    SignalId sig;      // The candidate derived when num_channels == 2
+    SignalId sig;      // The candidate derived when num_channels == 2, else LEFT
     int32_t* buf;      // chunk_; unpack() fills its first chunk_len samples, and the
                        // stereo search's joint walk unpacks right into the second
     uint32_t chunk_len;
@@ -254,6 +259,12 @@ struct PackedSignal {
 
     FLAC_ALWAYS_INLINE uint32_t wasted_bits() const {
         return this->wasted;
+    }
+
+    // The depth its subframe is coded at: side is a bit deeper than the
+    // stream (RFC 9639 SS9.1.3), and wasted bits are not coded
+    FLAC_ALWAYS_INLINE uint32_t subframe_bps() const {
+        return this->bps + ((this->sig == SignalId::SIDE) ? 1U : 0U) - this->wasted;
     }
 
     // Unpack samples [start, start + m) into chunk_ and return them. Defined
@@ -346,6 +357,15 @@ struct PackedSignal {
         }
     }
 };
+
+// Stereo candidate `id` of the frame `base` reads. `wasted` is indexed by SignalId.
+FLAC_ALWAYS_INLINE PackedSignal stereo_signal(const PackedSignal& base, SignalId id,
+                                              const uint32_t (&wasted)[4]) {
+    PackedSignal signal = base;
+    signal.sig = id;
+    signal.wasted = wasted[signal_index(id)];
+    return signal;
+}
 
 // Hand `signal`'s order-`order` residuals to `sink`, chunk by chunk.
 template <typename Sink>
@@ -441,15 +461,15 @@ FLAC_ALWAYS_INLINE void write_sample(BitWriterLocal& bw, int64_t sample, uint8_t
 }
 
 // Write the first `order` samples, a FIXED subframe's warmup
-void write_warmup(BitWriterLocal& bw, const PackedSignal& signal, uint32_t order, uint8_t bps8);
+void write_warmup(BitWriterLocal& bw, const PackedSignal& signal, uint32_t order);
 
 // FIXED subframe header (RFC 9639 SS9.2.5) through the first Rice parameter
 FLAC_ALWAYS_INLINE void write_fixed_header(BitWriterLocal& bw, const PackedSignal& signal,
-                                           uint8_t bps8, uint8_t order, uint8_t partition_order,
-                                           uint8_t k, uint32_t parameter_bits) {
+                                           uint8_t order, uint8_t partition_order, uint8_t k,
+                                           uint32_t parameter_bits) {
     write_subframe_header(bw, static_cast<uint8_t>(SUBFRAME_TYPE_FIXED_MIN + order),
                           signal.wasted_bits());
-    write_warmup(bw, signal, order, bps8);
+    write_warmup(bw, signal, order);
     write_coding_method(bw, parameter_bits);
     write_uint(bw, partition_order, RICE_PARTITION_ORDER_BITS);
     write_uint(bw, k, static_cast<uint8_t>(parameter_bits));

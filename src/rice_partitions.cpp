@@ -166,9 +166,8 @@ FLAC_NOINLINE void emit_partitioned(BitWriterLocal& bw, RiceEmitter& e, const in
 }
 
 // Out of line so the leaf sums take stack only here
-FLAC_NOINLINE uint64_t partition_fixed(const PackedSignal& signal, uint32_t bps,
-                                       const ChannelAnalysis& analysis, uint32_t max_order,
-                                       RicePartitions& rice) {
+FLAC_NOINLINE uint64_t partition_fixed(const PackedSignal& signal, const ChannelAnalysis& analysis,
+                                       uint32_t max_order, RicePartitions& rice) {
     const uint32_t n = signal.n;
     const uint32_t order = analysis.order;
     const uint32_t p = partition_order_limit(n, order, max_order);
@@ -181,6 +180,7 @@ FLAC_NOINLINE uint64_t partition_fixed(const PackedSignal& signal, uint32_t bps,
         uint32_t bps;
     } context;
     leaf_sums_begin(context.sums, n, p, order);
+    const uint32_t bps = signal.subframe_bps();
     context.bps = bps;
     const ResidualSink sink{[](void* c, const int32_t* r, uint32_t m) {
                                 Context& x = *static_cast<Context*>(c);
@@ -198,7 +198,7 @@ FLAC_NOINLINE uint64_t partition_fixed(const PackedSignal& signal, uint32_t bps,
 }
 
 FLAC_NOINLINE void write_partitioned_fixed(BitWriterLocal& bw, const PackedSignal& signal,
-                                           uint32_t bps, uint8_t order, const RicePartitions& rice,
+                                           uint8_t order, const RicePartitions& rice,
                                            uint64_t estimated_bits) {
     const uint32_t n = signal.n;
     const uint64_t bound = residual_bits_bound(estimated_bits, n, order);
@@ -206,8 +206,7 @@ FLAC_NOINLINE void write_partitioned_fixed(BitWriterLocal& bw, const PackedSigna
         BitWriterLocal* bw;
         RiceEmitter emitter;
     } context{&bw, rice_emitter(rice, n, order, capacity_for(bw, bound + signal.wasted_bits()))};
-    write_fixed_header(bw, signal, static_cast<uint8_t>(bps), order, rice.order, rice.k[0],
-                       rice.parameter_bits);
+    write_fixed_header(bw, signal, order, rice.order, rice.k[0], rice.parameter_bits);
     const ResidualSink sink{[](void* c, const int32_t* r, uint32_t m) {
                                 Context& x = *static_cast<Context*>(c);
                                 emit_partitioned(*x.bw, x.emitter, r, m);

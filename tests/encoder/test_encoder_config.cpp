@@ -1708,7 +1708,7 @@ void check_split_residuals() {
         for (uint32_t order = 1; order <= LPC_MAX_ORDER; order++) {
             int32_t work[LPC_WORK_SAMPLES];
             LpcAutocorrelation ac{};
-            lpc_autocorrelation_begin_wide(ac, N, order, BPS);
+            lpc_autocorrelation_begin(ac, N, order, BPS, true);
             lpc_autocorrelation_update(ac, x.data(), N, work);
             LpcPredictor split{};
             if (!lpc_design(ac, BPS, LPC_PRECISION_MAX, split)) {

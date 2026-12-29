@@ -190,8 +190,8 @@ FLAC_COLD_SECTION FLAC_NOINLINE int32_t* PackedSignal::unpack32(uint32_t start, 
     return this->buf;
 }
 
-FLAC_NOINLINE void write_warmup(BitWriterLocal& bw, const PackedSignal& signal, uint32_t order,
-                                uint8_t bps8) {
+FLAC_NOINLINE void write_warmup(BitWriterLocal& bw, const PackedSignal& signal, uint32_t order) {
+    const uint8_t bps8 = static_cast<uint8_t>(signal.subframe_bps());
     for (uint32_t i = 0; i < order; i++) {
         write_sample(bw, signal.warmup_sample(i), bps8);
     }
