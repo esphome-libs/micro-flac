@@ -17,6 +17,7 @@
 #include "compiler.h"
 #include "riscv/pie_kernels.h"  // IWYU pragma: keep (contents only visible on ESP32-P4 builds)
 #include "wrapping_arithmetic.h"
+#include "x86/avx2_kernels.h"  // IWYU pragma: keep (contents only visible on x86-64 builds)
 #include "xtensa/pie_kernels_xtensa.h"  // IWYU pragma: keep (contents only visible on ESP32-S3 builds)
 
 #include <algorithm>
@@ -627,6 +628,16 @@ void fill_mid_side(int32_t* dst, const uint8_t* src, uint32_t n, uint32_t bps, u
 template <bool SIDE>
 void dispatch_mid_side(int32_t* dst, const uint8_t* src, uint32_t n, uint32_t bps, uint32_t bytes,
                        uint32_t wasted) {
+#if (FLAC_AVX2 == 1)
+    if (bytes != 1 && avx2_enabled()) {
+        const uint32_t vectors = n / AVX2_VECTOR_SAMPLES;
+        avx2_unpack_mid_side(dst, src, vectors, 32 - bps, bytes, wasted, SIDE);
+        const uint32_t done = vectors * AVX2_VECTOR_SAMPLES;
+        dst += done;
+        src += static_cast<size_t>(2) * bytes * done;
+        n -= done;
+    }
+#endif
     switch (bytes) {
         case 1:
             fill_mid_side<1, SIDE>(dst, src, n, bps, wasted);
@@ -644,6 +655,19 @@ void dispatch_mid_side(int32_t* dst, const uint8_t* src, uint32_t n, uint32_t bp
 
 void unpack_channel(int32_t* dst, const uint8_t* src, uint32_t n, uint32_t ch,
                     uint32_t num_channels, uint32_t bps, uint32_t bytes) {
+#if (FLAC_AVX2 == 1)
+    if (bytes != 1 && num_channels <= 2 && avx2_enabled()) {
+        const uint32_t vectors = n / AVX2_VECTOR_SAMPLES;
+        avx2_unpack_channel(dst, src, vectors, ch, num_channels, 32 - bps, bytes);
+        const uint32_t done = vectors * AVX2_VECTOR_SAMPLES;
+        dst += done;
+        src += static_cast<size_t>(num_channels) * bytes * done;
+        n -= done;
+        if (n == 0) {
+            return;  // fill_channel() would point the second channel past the input's end
+        }
+    }
+#endif
     switch (bytes) {
         case 1:
             fill_channel<1>(dst, src, n, ch, num_channels, bps);
@@ -675,6 +699,17 @@ void unpack_channel(int32_t* dst, const uint8_t* src, uint32_t n, uint32_t ch,
 
 void unpack_stereo(int32_t* left, int32_t* right, const uint8_t* src, uint32_t n, uint32_t bps,
                    uint32_t bytes) {
+#if (FLAC_AVX2 == 1)
+    if (bytes != 1 && avx2_enabled()) {
+        const uint32_t vectors = n / AVX2_VECTOR_SAMPLES;
+        avx2_unpack_stereo(left, right, src, vectors, 32 - bps, bytes);
+        const uint32_t done = vectors * AVX2_VECTOR_SAMPLES;
+        left += done;
+        right += done;
+        src += static_cast<size_t>(2) * bytes * done;
+        n -= done;
+    }
+#endif
     switch (bytes) {
         case 1:
             fill_stereo<1>(left, right, src, n, bps);

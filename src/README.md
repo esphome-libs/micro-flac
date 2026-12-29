@@ -41,7 +41,7 @@ Files are named for the FLAC concept they handle. A concept both directions touc
 - `riscv/pie_kernels.h`, `riscv/fixed_predictor_pie.S`, `riscv/lpc_analysis_pie.S`, `riscv/rice_coding_pie.S`, `riscv/pcm_unpacking_pie.S` - The encoder's loops in ESP32-P4 PIE assembly (see [PIE Kernels](#pie-kernels) below)
 - `xtensa/pie_kernels_xtensa.h`, `xtensa/fixed_predictor_pie_xtensa.S`, `xtensa/lpc_analysis_pie_xtensa.S`, `xtensa/rice_coding_pie_xtensa.S` - The same for the ESP32-S3, without unpacking kernels
 - `x86/avx2_kernels.h` - The x86-64 AVX2 kernels' declarations and switches (see [AVX2 Kernels](#avx2-kernels) below)
-- `x86/fixed_predictor_avx2.cpp`, `x86/lpc_analysis_avx2.cpp`, `x86/avx2_intrinsics.h` - The AVX2 kernels for x86-64 and the helpers they share
+- `x86/fixed_predictor_avx2.cpp`, `x86/lpc_analysis_avx2.cpp`, `x86/pcm_packing_avx2.cpp`, `x86/avx2_intrinsics.h` - The AVX2 kernels for x86-64 and the helpers they share
 
 ### Utilities
 
@@ -224,7 +224,7 @@ What shapes the C++ around them:
 
 ### AVX2 Kernels
 
-On x86-64 (GCC or Clang), the scan and the LPC loops have AVX2 kernels in `src/x86/`, declared in `x86/avx2_kernels.h` and laid out as the PIE kernels are: a kernel takes a count of whole vectors, and the C++ beside the scalar loop it replaces (behind `#if (FLAC_AVX2 == 1)`) calls it and runs the scalar loop over what is left. Each kernel is compiled for AVX2 on its own (`FLAC_AVX2_TARGET`), so the build's `-march` does not matter, and is called only where `avx2_enabled()` finds the instructions at run time. `MICRO_FLAC_DISABLE_X86_AVX2` (host CMake `-DMICRO_FLAC_ENABLE_X86_AVX2=OFF`) compiles them out.
+On x86-64 (GCC or Clang), the scan, the LPC loops and the unpacking of 2- and 3-byte mono and stereo samples have AVX2 kernels in `src/x86/`, declared in `x86/avx2_kernels.h` and laid out as the PIE kernels are: a kernel takes a count of whole vectors, and the C++ beside the scalar loop it replaces (behind `#if (FLAC_AVX2 == 1)`) calls it and runs the scalar loop over what is left. Each kernel is compiled for AVX2 on its own (`FLAC_AVX2_TARGET`), so the build's `-march` does not matter, and is called only where `avx2_enabled()` finds the instructions at run time. `MICRO_FLAC_DISABLE_X86_AVX2` (host CMake `-DMICRO_FLAC_ENABLE_X86_AVX2=OFF`) compiles them out.
 
 Every kernel computes exactly what its scalar loop does, so the output is unchanged:
 
@@ -232,6 +232,7 @@ Every kernel computes exactly what its scalar loop does, so the output is unchan
 - **Window tapers** (`avx2_taper()`, `avx2_taper_wide()`): the weights come from the same table and polynomial as the scalar window's, which is why those live in `lpc_window.h`. The table lookup is one gather that reads an entry and the next, 16 bits each; the wide path's Q31 sine polynomial runs in 64-bit lanes, each product a signed 32x32 multiply of the lanes' low halves.
 - **Autocorrelation**: narrow windowed samples fit 16 bits, so a piece is packed to 16 bits and each lag takes sixteen products per multiply-add (`avx2_correlate_narrow()`); a pair of them reaches almost 2^31, so each result is widened before it is added. The wide path and the stereo pair's windowed sum multiply 32x32 into 64-bit lanes (`avx2_correlate_wide()`).
 - **Residuals** (`avx2_lpc_residual_sum()`, `avx2_lpc_residuals()` and their wide forms): eight predictions at a time on the narrow path, with a 16-bit multiply-add per coefficient where the samples fit 16 bits (`LpcPredictor::samples16`) and a 32-bit multiply for a 17-bit side channel; four at a time in 64 bits on the wide path, whose arithmetic 64-bit shift AVX2 lacks and a biased logical shift replaces. In place, the kernel takes the whole vectors at the top, last first, before the scalar loop takes the samples below them: a residual reads only samples below it.
+- **Unpacking** (`avx2_unpack_stereo()`, `avx2_unpack_channel()`, `avx2_unpack_mid_side()`): eight frames of 2- or 3-byte mono or stereo samples. A 2-byte stereo frame is one 32-bit lane, so shifts alone separate its samples; 3-byte samples are shuffled to the top of theirs.
 
 `tests/encoder/test_vector_kernels` encodes the same input with the kernels off and on (`MICRO_FLAC_AVX2_TEST_SWITCH`, which only that build defines) and requires identical bytes, and that both reject the same out-of-range predictors, which no whole encode reaches.
 

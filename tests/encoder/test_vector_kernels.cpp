@@ -15,10 +15,10 @@
 /// @file test_vector_kernels.cpp
 /// @brief Whole encodes through the x86-64 AVX2 kernels against the code they replace
 ///
-/// The kernels (the fixed-predictor scan and the LPC window, autocorrelation and residual
-/// loops) must leave every encoded byte unchanged, and reject the same LPC predictors. On other
-/// processors, and on an x86-64 one without AVX2, both encodes take the same code and the test
-/// passes trivially.
+/// The kernels (the sample reading, the fixed-predictor scan and the LPC window, autocorrelation
+/// and residual loops) must leave every encoded byte unchanged, and reject the same LPC predictors.
+/// On other processors, and on an x86-64 one without AVX2, both encodes take the same code and the
+/// test passes trivially.
 
 // The checks are asserts, so they must survive a release build
 #undef NDEBUG
