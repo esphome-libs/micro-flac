@@ -67,6 +67,7 @@ cd tests/encoder
 cmake -B build && cmake --build build
 ./build/test_bit_writer                                 # Bit writer unit test (assert-based)
 ./build/test_crc                                        # CRC-16 unit test
+./build/test_version                                    # version.h vs the CMake project version
 ./build/test_encoder_config                             # Encoder config/argument validation unit test
 ./build/test_vector_kernels                             # Encodes with the x86-64 AVX2 kernels off vs on
 ```

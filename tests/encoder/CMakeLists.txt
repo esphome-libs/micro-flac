@@ -61,6 +61,15 @@ target_link_libraries(test_crc PRIVATE micro_flac)
 target_include_directories(test_crc PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../src)
 target_compile_options(test_crc PRIVATE -O2 ${TEST_WARNINGS})
 
+# The library's project() version, which version.h must match
+get_directory_property(MICRO_FLAC_PROJECT_VERSION
+    DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/../.. DEFINITION micro_flac_VERSION)
+add_executable(test_version test_version.cpp)
+target_link_libraries(test_version PRIVATE micro_flac)
+target_compile_definitions(test_version PRIVATE
+    MICRO_FLAC_PROJECT_VERSION="${MICRO_FLAC_PROJECT_VERSION}")
+target_compile_options(test_version PRIVATE -O2 ${TEST_WARNINGS})
+
 # x86/avx2_kernels.h is an internal header under src/.
 add_executable(test_vector_kernels test_vector_kernels.cpp)
 target_link_libraries(test_vector_kernels PRIVATE micro_flac)
@@ -71,4 +80,5 @@ enable_testing()
 add_test(NAME bit_writer COMMAND test_bit_writer)
 add_test(NAME encoder_config COMMAND test_encoder_config)
 add_test(NAME crc COMMAND test_crc)
+add_test(NAME version COMMAND test_version)
 add_test(NAME vector_kernels COMMAND test_vector_kernels)

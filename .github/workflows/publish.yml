@@ -16,17 +16,19 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Check library.json and idf_component.yml against the release tag
+      - name: Check library.json, idf_component.yml and version.h against the release tag
         env:
           TAG: ${{ github.event.release.tag_name }}
         run: |
           expected="${TAG#v}"
           lib="$(jq -r '.version' library.json)"
           idf="$(grep -m1 '^version:' idf_component.yml | sed -e 's/^version:[[:space:]]*//' -e 's/"//g' -e 's/[[:space:]]*$//')"
-          echo "tag=$TAG expected=$expected library.json=$lib idf_component.yml=$idf"
+          hdr="$(awk '/^#define MICRO_FLAC_VERSION_(MAJOR|MINOR|PATCH) / { v = v sep $3; sep = "." } END { print v }' include/micro_flac/version.h)"
+          echo "tag=$TAG expected=$expected library.json=$lib idf_component.yml=$idf version.h=$hdr"
           fail=0
           [ "$lib" = "$expected" ] || { echo "::error::library.json version ($lib) != release tag ($expected)"; fail=1; }
           [ "$idf" = "$expected" ] || { echo "::error::idf_component.yml version ($idf) != release tag ($expected)"; fail=1; }
+          [ "$hdr" = "$expected" ] || { echo "::error::version.h version ($hdr) != release tag ($expected)"; fail=1; }
           exit $fail
 
   ci-gate:

@@ -20,6 +20,8 @@
 
 #pragma once
 
+#include "micro_flac/version.h"  // IWYU pragma: export
+
 #include <cstddef>
 #include <cstdint>
 #include <memory>

@@ -15,6 +15,7 @@ Files are named for the FLAC concept they handle. A concept both directions touc
 - `include/micro_flac/flac_decoder.h` - `FLACDecoder`, `FLACStreamInfo`, `FLACMetadataBlock`, result codes
 - `include/micro_flac/flac_encoder.h` - `FLACEncoder`, `FLACEncoderOptions`, result codes
 - `include/micro_flac/pcm_format.h` - `PcmFormat`, the packed PCM layout the encoder reads
+- `include/micro_flac/version.h` - Version macros; the release workflow rewrites their numbers
 
 ### Shared
 
