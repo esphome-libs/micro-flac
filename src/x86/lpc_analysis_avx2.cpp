@@ -145,16 +145,17 @@ FLAC_AVX2_TARGET void avx2_correlate_narrow(const int32_t* w, uint32_t len, uint
     for (uint32_t i = 1; i <= LPC_MAX_ORDER; i++) {
         p[-static_cast<int32_t>(i)] = static_cast<int16_t>(w[-static_cast<int32_t>(i)]);
     }
+    const uint32_t whole = len & ~(NARROW_VECTOR_SAMPLES - 1);
     const uint32_t padded = (len + NARROW_VECTOR_SAMPLES - 1) & ~(NARROW_VECTOR_SAMPLES - 1);
-    for (uint32_t i = 0; i < padded; i += NARROW_VECTOR_SAMPLES) {
+    for (uint32_t i = 0; i < whole; i += NARROW_VECTOR_SAMPLES) {
         // The pack works within each 128-bit half, so its quarters come out interleaved
         const __m256i packed =
             _mm256_packs_epi32(avx2_load(w + i), avx2_load(w + i + AVX2_VECTOR_SAMPLES));
         _mm256_store_si256(reinterpret_cast<__m256i*>(p + i),
                            _mm256_permute4x64_epi64(packed, _MM_SHUFFLE(3, 1, 2, 0)));
     }
-    for (uint32_t i = len; i < padded; i++) {
-        p[i] = 0;
+    for (uint32_t i = whole; i < padded; i++) {
+        p[i] = (i < len) ? static_cast<int16_t>(w[i]) : int16_t{0};
     }
     for (uint32_t l = 0; l <= lags; l++) {
         __m256i acc = _mm256_setzero_si256();

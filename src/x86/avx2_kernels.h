@@ -87,8 +87,8 @@ void avx2_taper_wide(const int32_t* x, int32_t* w, uint32_t vectors, uint32_t u,
 
 /// @brief Adds the sum of w[i] * w[i - l] over `len` samples to sums[l], l = 0 to lags
 ///
-/// For samples that fit 16 bits. w holds LPC_KERNEL_SAMPLES, whatever len is, with
-/// LPC_MAX_ORDER samples of history before it. This one takes any len: it pads its own copy.
+/// For samples that fit 16 bits, with LPC_MAX_ORDER samples of history before w. This one
+/// takes any len up to LPC_KERNEL_SAMPLES: it pads its own copy.
 void avx2_correlate_narrow(const int32_t* w, uint32_t len, uint32_t lags, int64_t* sums);
 
 /// @brief avx2_correlate_narrow() over 8 * vectors samples of any 32-bit values, each
