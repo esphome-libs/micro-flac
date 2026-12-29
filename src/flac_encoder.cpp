@@ -312,7 +312,7 @@ FLAC_NOINLINE ChannelAnalysis finish_analysis(const uint64_t (&sums)[MAX_FIXED_O
     }
 
     // Pass B never writes more than VERBATIM, so the estimate is capped there
-    // too, or the stereo plan would overprice noise-like candidates. A capped
+    // too, or the stereo choice would overprice noise-like candidates. A capped
     // estimate sends Pass B down fixed_subframe_budget()'s exact path.
     const uint64_t verbatim_bits = verbatim_subframe_bits(n, bps);
     if (FLAC_UNLIKELY(best_bits == UINT64_MAX)) {
@@ -671,7 +671,7 @@ FLAC_ALWAYS_INLINE uint64_t fixed_subframe_bits_bound(const ChannelAnalysis& ana
 // rare path behind fixed_subframe_bits_bound(), so it stays out of line.
 // A ChannelAnalysis::verbatim signal, estimated at VERBATIM's size, also
 // lands here and is priced out.
-FLAC_NOINLINE uint64_t fixed_subframe_exact_bits(const PackedSignal& signal, uint32_t bps,
+FLAC_NOINLINE uint64_t fixed_subframe_exact_bits(const PackedSignal& signal,
                                                  const ChannelAnalysis& analysis) {
     if (FLAC_UNLIKELY(analysis.verbatim)) {
         return UINT64_MAX;
@@ -684,7 +684,7 @@ FLAC_NOINLINE uint64_t fixed_subframe_exact_bits(const PackedSignal& signal, uin
         }
     });
     const uint64_t residual_count = signal.n - analysis.order;
-    return SUBFRAME_HEADER_BITS + static_cast<uint64_t>(analysis.order) * bps +
+    return SUBFRAME_HEADER_BITS + static_cast<uint64_t>(analysis.order) * signal.subframe_bps() +
            RESIDUAL_CODING_METHOD_BITS + RICE_PARTITION_ORDER_BITS + rice_parameter_bits(k) +
            residual_count * (k + 1U) + quotients;
 }
@@ -692,20 +692,20 @@ FLAC_NOINLINE uint64_t fixed_subframe_exact_bits(const PackedSignal& signal, uin
 // An upper bound on the FIXED subframe's size when it is provably smaller than
 // VERBATIM, else 0 (write VERBATIM). Never writing a FIXED subframe larger
 // than VERBATIM is what makes get_max_output_bytes() a hard bound.
-FLAC_ALWAYS_INLINE uint64_t fixed_subframe_budget(const PackedSignal& signal, uint32_t bps,
+FLAC_ALWAYS_INLINE uint64_t fixed_subframe_budget(const PackedSignal& signal,
                                                   const ChannelAnalysis& analysis) {
-    const uint64_t verbatim_total_bits = verbatim_subframe_bits(signal.n, bps);
+    const uint64_t verbatim_total_bits = verbatim_subframe_bits(signal.n, signal.subframe_bps());
     const uint64_t bound = fixed_subframe_bits_bound(analysis, signal.n);
     if (FLAC_LIKELY(bound < verbatim_total_bits)) {
         return bound;
     }
-    const uint64_t exact = fixed_subframe_exact_bits(signal, bps, analysis);
+    const uint64_t exact = fixed_subframe_exact_bits(signal, analysis);
     return (exact < verbatim_total_bits) ? exact : 0;
 }
 
 // VERBATIM subframe: the header, then every sample
-FLAC_NOINLINE void write_verbatim_subframe(BitWriterLocal& bw, const PackedSignal& signal,
-                                           uint8_t bps8) {
+FLAC_NOINLINE void write_verbatim_subframe(BitWriterLocal& bw, const PackedSignal& signal) {
+    const uint8_t bps8 = static_cast<uint8_t>(signal.subframe_bps());
     write_subframe_header(bw, SUBFRAME_TYPE_VERBATIM, signal.wasted_bits());
     if (FLAC_UNLIKELY(bps8 > 32)) {
         // A 33-bit side, which unpack() wraps: derive it from left and right
@@ -733,8 +733,8 @@ FLAC_NOINLINE void write_verbatim_subframe(BitWriterLocal& bw, const PackedSigna
 // CONSTANT subframe: the header, then the first sample. Never with wasted
 // bits, which would save only what they cost. Out of line, keeping its
 // 64-bit read out of write_subframe().
-FLAC_NOINLINE void write_constant_subframe(BitWriterLocal& bw, const PackedSignal& signal,
-                                           uint8_t bps8) {
+FLAC_NOINLINE void write_constant_subframe(BitWriterLocal& bw, const PackedSignal& signal) {
+    const uint8_t bps8 = static_cast<uint8_t>(signal.subframe_bps());
     write_subframe_header(bw, SUBFRAME_TYPE_CONSTANT, 0);
     write_sample(bw, signal.warmup_sample(0), bps8);
 }
@@ -890,10 +890,10 @@ FLAC_ALWAYS_INLINE bool deep_stream(const PackedSignal& signal) {
 // Walk 2: price the designed predictor from its residual magnitudes, per
 // leaf partition when the subframe can split. Returns false as design_lpc()
 // does. Inlined so design_lpc()'s walks share one stack frame.
-FLAC_ALWAYS_INLINE bool price_lpc(const PackedSignal& signal, uint32_t bps,
-                                  const SubframeSettings& settings, LpcCandidate& candidate,
-                                  int32_t* work) {
+FLAC_ALWAYS_INLINE bool price_lpc(const PackedSignal& signal, const SubframeSettings& settings,
+                                  LpcCandidate& candidate, int32_t* work) {
     const uint32_t n = signal.n;
+    const uint32_t bps = signal.subframe_bps();
     const LpcPredictor& predictor = candidate.predictor;
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init) -- lpc_residual_begin() sets it
     LpcResidualState state;
@@ -933,12 +933,13 @@ FLAC_ALWAYS_INLINE bool price_lpc(const PackedSignal& signal, uint32_t bps,
 // Walks 1 and 2: design and price the signal's LPC candidate. Returns false
 // when LPC cannot code it (a degenerate autocorrelation or a residual out of
 // range) or cannot be proven smaller than VERBATIM.
-FLAC_NOINLINE bool design_lpc(const PackedSignal& signal, uint32_t bps,
-                              const SubframeSettings& settings, LpcCandidate& candidate) {
+FLAC_NOINLINE bool design_lpc(const PackedSignal& signal, const SubframeSettings& settings,
+                              LpcCandidate& candidate) {
     const uint32_t n = signal.n;
     if (n < 2) {
         return false;  // No residual after the warmup
     }
+    const uint32_t bps = signal.subframe_bps();
     FLAC_LPC_WORK_BUFFER(work);
 
     // Walk 1: the windowed autocorrelation and the design, scoped so walk 2
@@ -957,11 +958,11 @@ FLAC_NOINLINE bool design_lpc(const PackedSignal& signal, uint32_t bps,
             return false;
         }
     }
-    return price_lpc(signal, bps, settings, candidate, work);
+    return price_lpc(signal, settings, candidate, work);
 }
 
 // Walk 3: write the LPC subframe design_lpc() designed
-FLAC_NOINLINE void write_lpc_subframe(BitWriterLocal& bw, const PackedSignal& signal, uint32_t bps,
+FLAC_NOINLINE void write_lpc_subframe(BitWriterLocal& bw, const PackedSignal& signal,
                                       const LpcCandidate& candidate) {
     FLAC_LPC_WORK_BUFFER(work);
     const LpcPredictor& predictor = candidate.predictor;
@@ -972,7 +973,8 @@ FLAC_NOINLINE void write_lpc_subframe(BitWriterLocal& bw, const PackedSignal& si
         // Fits: LPC streams are at most MAX_LPC_BITS_PER_SAMPLE deep
         warmup[i] = static_cast<int32_t>(signal.warmup_sample(i));
     }
-    write_lpc_header(bw, candidate, warmup, static_cast<uint8_t>(bps), signal.wasted_bits());
+    write_lpc_header(bw, candidate, warmup, static_cast<uint8_t>(signal.subframe_bps()),
+                     signal.wasted_bits());
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init) -- lpc_residual_begin() sets it
     LpcResidualState state;
     lpc_residual_begin(state);
@@ -995,25 +997,23 @@ FLAC_NOINLINE void write_lpc_subframe(BitWriterLocal& bw, const PackedSignal& si
 }
 
 #ifdef FLAC_LPC_WINDOW_SEARCH
-void search_lpc_windows(const PackedSignal& signal, uint32_t bps, const SubframeSettings& settings,
+void search_lpc_windows(const PackedSignal& signal, const SubframeSettings& settings,
                         LpcCandidate& best, bool& have_best);
 #endif
 
 #endif  // MICRO_FLAC_ENCODER_DISABLE_LPC
 
-// Write one subframe at depth bps: CONSTANT, the cheaper of FIXED (at its
-// best partitioning) and LPC, or VERBATIM when FIXED cannot be proven
-// smaller. `designed` is the stereo search's LPC design for this signal, if
-// any; otherwise LPC is designed here when enabled.
+// Write one subframe: CONSTANT, the cheaper of FIXED (at its best
+// partitioning) and LPC, or VERBATIM when FIXED cannot be proven smaller.
+// `designed` is the stereo search's LPC design for this signal, if any;
+// otherwise LPC is designed here when enabled.
 //
-// Out of line: encode_frame() calls it from three places.
-FLAC_NOINLINE void write_subframe(BitWriterLocal& bw, const PackedSignal& signal, uint32_t bps,
+// Out of line, so its callers share one copy.
+FLAC_NOINLINE void write_subframe(BitWriterLocal& bw, const PackedSignal& signal,
                                   const ChannelAnalysis& analysis, const SubframeSettings& settings,
                                   const LpcCandidate* designed) {
-    const uint8_t bps8 = static_cast<uint8_t>(bps);
-
     if (analysis.is_constant) {
-        write_constant_subframe(bw, signal, bps8);
+        write_constant_subframe(bw, signal);
         return;
     }
 
@@ -1023,7 +1023,7 @@ FLAC_NOINLINE void write_subframe(BitWriterLocal& bw, const PackedSignal& signal
     RicePartitions rice;
     rice.order = 0;
     if (settings.max_partition_order != 0) {
-        fixed_bits = partition_fixed(signal, bps, analysis, settings.max_partition_order, rice);
+        fixed_bits = partition_fixed(signal, analysis, settings.max_partition_order, rice);
     }
 #endif
 
@@ -1032,20 +1032,20 @@ FLAC_NOINLINE void write_subframe(BitWriterLocal& bw, const PackedSignal& signal
         // The search hands over only designs that beat unpartitioned FIXED,
         // so without partitioning this folds away.
         if (!FLACEncoder::RICE_PARTITIONS_AVAILABLE || designed->estimated_bits < fixed_bits) {
-            write_lpc_subframe(bw, signal, bps, *designed);
+            write_lpc_subframe(bw, signal, *designed);
             return;
         }
     } else if (settings.lpc_max_order != 0) {
         // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init) -- design_lpc() sets it
         LpcCandidate candidate;
-        bool designed_here = design_lpc(signal, bps, settings, candidate);
+        bool designed_here = design_lpc(signal, settings, candidate);
 #ifdef FLAC_LPC_WINDOW_SEARCH
         if (settings.lpc_window_subdivisions > 1) {
-            search_lpc_windows(signal, bps, settings, candidate, designed_here);
+            search_lpc_windows(signal, settings, candidate, designed_here);
         }
 #endif
         if (designed_here && candidate.estimated_bits < fixed_bits) {
-            write_lpc_subframe(bw, signal, bps, candidate);
+            write_lpc_subframe(bw, signal, candidate);
             return;
         }
     }
@@ -1057,14 +1057,14 @@ FLAC_NOINLINE void write_subframe(BitWriterLocal& bw, const PackedSignal& signal
 
 #ifndef MICRO_FLAC_ENCODER_DISABLE_RICE_PARTITIONS
     if (rice.order != 0) {
-        write_partitioned_fixed(bw, signal, bps, analysis.order, rice, fixed_bits);
+        write_partitioned_fixed(bw, signal, analysis.order, rice, fixed_bits);
         return;
     }
 #endif
 
-    const uint64_t budget = fixed_subframe_budget(signal, bps, analysis);
+    const uint64_t budget = fixed_subframe_budget(signal, analysis);
     if (FLAC_UNLIKELY(budget == 0)) {
-        write_verbatim_subframe(bw, signal, bps8);
+        write_verbatim_subframe(bw, signal);
         return;
     }
     // The budget bounds the whole subframe, so one check lets every code go
@@ -1074,7 +1074,7 @@ FLAC_NOINLINE void write_subframe(BitWriterLocal& bw, const PackedSignal& signal
 
     const uint8_t order = analysis.order;
     const uint8_t k = analysis.k;
-    write_fixed_header(bw, signal, bps8, order, 0, k, rice_parameter_bits(k));
+    write_fixed_header(bw, signal, order, 0, k, rice_parameter_bits(k));
 
     for_each_residual_chunk(signal, order, [&](const int32_t* r, uint32_t m) {
         emit_rice_codes(bw, r, m, k, capacity_proven);
@@ -1113,10 +1113,10 @@ const StereoAssignment& choose_stereo_assignment_with_lpc(const ChannelAnalysis 
 }
 
 // price_lpc() out of line, for the stereo search
-FLAC_NOINLINE bool price_lpc_alone(const PackedSignal& signal, uint32_t bps,
-                                   const SubframeSettings& settings, LpcCandidate& candidate) {
+FLAC_NOINLINE bool price_lpc_alone(const PackedSignal& signal, const SubframeSettings& settings,
+                                   LpcCandidate& candidate) {
     FLAC_LPC_WORK_BUFFER(work);
-    return price_lpc(signal, bps, settings, candidate, work);
+    return price_lpc(signal, settings, candidate, work);
 }
 
 // Design the four candidates from a finished joint autocorrelation, skipping
@@ -1140,7 +1140,7 @@ void design_stereo_candidates(LpcStereoAutocorrelation& st, const ChannelAnalysi
 // each chunk once as left and right. Out of line, so its stack is gone before
 // the pricing walks.
 FLAC_NOINLINE void design_stereo(const PackedSignal& base, const ChannelAnalysis (&analyses)[4],
-                                 uint32_t bps, bool wide, const SubframeSettings& settings,
+                                 bool wide, const SubframeSettings& settings,
                                  LpcCandidate (&designs)[4], bool (&designed)[4]) {
     const uint32_t n = base.n;
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init) -- set by its begin()
@@ -1148,7 +1148,7 @@ FLAC_NOINLINE void design_stereo(const PackedSignal& base, const ChannelAnalysis
     FLAC_LPC_WORK_BUFFER(work_left);
     FLAC_LPC_WORK_BUFFER(work_right);
     const uint32_t max_order = settings.lpc_max_order;
-    lpc_stereo_autocorrelation_begin(st, n, (max_order < n) ? max_order : (n - 1), bps, wide);
+    lpc_stereo_autocorrelation_begin(st, n, (max_order < n) ? max_order : (n - 1), base.bps, wide);
     const size_t frame_bytes = static_cast<size_t>(base.bytes) * 2;
     int32_t* const left = base.buf;
     int32_t* const right = base.buf + base.chunk_len;
@@ -1157,16 +1157,18 @@ FLAC_NOINLINE void design_stereo(const PackedSignal& base, const ChannelAnalysis
         unpack_stereo(left, right, base.input + (start * frame_bytes), m, base.bps, base.bytes);
         lpc_stereo_autocorrelation_update(st, left, right, m, work_left, work_right);
     }
-    design_stereo_candidates(st, analyses, bps, settings.lpc_precision, designs, designed);
+    design_stereo_candidates(st, analyses, base.bps, settings.lpc_precision, designs, designed);
 }
 
 // The stereo search: one walk designs all four candidates, then each is
 // priced. Candidates are designed one by one instead of jointly when the
 // joint sums could overflow (a long wide block) or when any candidate has
 // wasted bits (`wasted` is indexed by SignalId).
-FLAC_NOINLINE const StereoAssignment& search_stereo_lpc(
-    const PackedSignal& base, const ChannelAnalysis (&analyses)[4], uint32_t bps,
-    const SubframeSettings& settings, const uint32_t (&wasted)[4], StereoLpc& out) {
+FLAC_NOINLINE const StereoAssignment& search_stereo_lpc(const PackedSignal& base,
+                                                        const ChannelAnalysis (&analyses)[4],
+                                                        const SubframeSettings& settings,
+                                                        const uint32_t (&wasted)[4],
+                                                        StereoLpc& out) {
     LpcCandidate designs[4];
     bool designed[4] = {false, false, false, false};
     const uint32_t n = base.n;
@@ -1174,16 +1176,14 @@ FLAC_NOINLINE const StereoAssignment& search_stereo_lpc(
     const bool joint = n >= 2 && (!wide || n <= LPC_STEREO_WIDE_MAX_SAMPLES) &&
                        (wasted[0] | wasted[1] | wasted[2] | wasted[3]) == 0;
     if (joint) {
-        design_stereo(base, analyses, bps, wide, settings, designs, designed);
+        design_stereo(base, analyses, wide, settings, designs, designed);
     }
     for (uint32_t i = 0; i < 4; i++) {
         const PackedSignal signal = stereo_signal(base, static_cast<SignalId>(i), wasted);
-        const uint32_t signal_bps = signal.subframe_bps();
         if (joint) {
-            designed[i] = designed[i] && price_lpc_alone(signal, signal_bps, settings, designs[i]);
+            designed[i] = designed[i] && price_lpc_alone(signal, settings, designs[i]);
         } else {
-            designed[i] =
-                !analyses[i].is_constant && design_lpc(signal, signal_bps, settings, designs[i]);
+            designed[i] = !analyses[i].is_constant && design_lpc(signal, settings, designs[i]);
         }
     }
 #ifdef FLAC_LPC_WINDOW_SEARCH
@@ -1195,8 +1195,7 @@ FLAC_NOINLINE const StereoAssignment& search_stereo_lpc(
             const uint32_t i = signal_index(id);
             if (!analyses[i].is_constant) {
                 const PackedSignal signal = stereo_signal(base, id, wasted);
-                search_lpc_windows(signal, signal.subframe_bps(), settings, designs[i],
-                                   designed[i]);
+                search_lpc_windows(signal, settings, designs[i], designed[i]);
             }
         }
     }
@@ -1241,11 +1240,12 @@ struct LpcWindows {
 
 // One walk for every window's autocorrelation: each sample goes to the whole
 // block's and to one part's per subdivision
-FLAC_COLD_SECTION FLAC_NOINLINE void correlate_lpc_windows(const PackedSignal& signal, uint32_t bps,
+FLAC_COLD_SECTION FLAC_NOINLINE void correlate_lpc_windows(const PackedSignal& signal,
                                                            uint32_t lags, uint32_t subdivisions,
                                                            LpcWindows& windows) {
     FLAC_LPC_WORK_BUFFER(work);
     const uint32_t n = signal.n;
+    const uint32_t bps = signal.subframe_bps();
     const bool wide = deep_stream(signal);
     // Each part's taper is a quarter of the part at either end. The whole
     // block's is as long as the shortest part's, or taking a part away would
@@ -1281,7 +1281,7 @@ FLAC_COLD_SECTION FLAC_NOINLINE void correlate_lpc_windows(const PackedSignal& s
 
 // Design and price the predictor of one window's autocorrelation, keeping it
 // if it beats `best`
-FLAC_COLD_SECTION FLAC_NOINLINE void try_lpc_window(const PackedSignal& signal, uint32_t bps,
+FLAC_COLD_SECTION FLAC_NOINLINE void try_lpc_window(const PackedSignal& signal,
                                                     const SubframeSettings& settings,
                                                     const LpcAutocorrelation& ac,
                                                     LpcCandidate& best, bool& have_best) {
@@ -1295,8 +1295,8 @@ FLAC_COLD_SECTION FLAC_NOINLINE void try_lpc_window(const PackedSignal& signal, 
     }
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init) -- lpc_design() and pricing set it
     LpcCandidate candidate;
-    if (lpc_design(ac, bps, settings.lpc_precision, candidate.predictor) &&
-        price_lpc_alone(signal, bps, settings, candidate) &&
+    if (lpc_design(ac, signal.subframe_bps(), settings.lpc_precision, candidate.predictor) &&
+        price_lpc_alone(signal, settings, candidate) &&
         (!have_best || candidate.estimated_bits < best.estimated_bits)) {
         best = candidate;
         have_best = true;
@@ -1305,7 +1305,7 @@ FLAC_COLD_SECTION FLAC_NOINLINE void try_lpc_window(const PackedSignal& signal, 
 
 // The window search for one signal. `best` is the whole block's candidate if
 // `have_best`; both are updated when a window's predictor is cheaper.
-FLAC_COLD_SECTION FLAC_NOINLINE void search_lpc_windows(const PackedSignal& signal, uint32_t bps,
+FLAC_COLD_SECTION FLAC_NOINLINE void search_lpc_windows(const PackedSignal& signal,
                                                         const SubframeSettings& settings,
                                                         LpcCandidate& best, bool& have_best) {
     const uint32_t n = signal.n;
@@ -1314,7 +1314,7 @@ FLAC_COLD_SECTION FLAC_NOINLINE void search_lpc_windows(const PackedSignal& sign
     }
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init) -- correlate_lpc_windows() sets it
     LpcWindows windows;
-    correlate_lpc_windows(signal, bps, settings.lpc_max_order, settings.lpc_window_subdivisions,
+    correlate_lpc_windows(signal, settings.lpc_max_order, settings.lpc_window_subdivisions,
                           windows);
     for (uint32_t w = 0; w < windows.count; w++) {
         LpcAutocorrelation& part = windows.part[w];
@@ -1325,8 +1325,8 @@ FLAC_COLD_SECTION FLAC_NOINLINE void search_lpc_windows(const PackedSignal& sign
             rest.sum[l] -= part.sum[l];
         }
         part.n = n;
-        try_lpc_window(signal, bps, settings, part, best, have_best);
-        try_lpc_window(signal, bps, settings, rest, best, have_best);
+        try_lpc_window(signal, settings, part, best, have_best);
+        try_lpc_window(signal, settings, rest, best, have_best);
     }
 }
 
@@ -1345,8 +1345,7 @@ FLAC_NOINLINE void write_stereo_subframes(BitWriterLocal& bw, const PackedSignal
     for (uint32_t k = 0; k < 2; k++) {
         const SignalId id = assignment.signals[k];
         const PackedSignal signal = stereo_signal(base, id, wasted);
-        write_subframe(bw, signal, signal.subframe_bps(), analyses[signal_index(id)], settings,
-                       designs[k]);
+        write_subframe(bw, signal, analyses[signal_index(id)], settings, designs[k]);
     }
 }
 
@@ -1781,7 +1780,7 @@ FLACEncoderResult FLACEncoder::encode_frame(const uint8_t* input, uint32_t num_s
 #endif
             const ChannelAnalysis analysis =
                 finish_wasted_analysis(scan, num_samples, bps, bits, signal.wasted);
-            write_subframe(bw, signal, signal.subframe_bps(), analysis, settings, nullptr);
+            write_subframe(bw, signal, analysis, settings, nullptr);
         }
 
         return this->finish_frame(close_frame(bw, output), num_samples, bytes_written);
@@ -1870,7 +1869,7 @@ FLACEncoderResult FLACEncoder::encode_frame(const uint8_t* input, uint32_t num_s
     if (estimate_stereo) {
 #ifndef MICRO_FLAC_ENCODER_DISABLE_LPC
         if (this->lpc_stereo_search_) {
-            assignment = &search_stereo_lpc(base, analyses, bps, settings, wasted, searched);
+            assignment = &search_stereo_lpc(base, analyses, settings, wasted, searched);
             settings.lpc_max_order = 0;  // Pass B designs no LPC of its own
             designs[0] = searched.use[0] ? &searched.candidate[0] : nullptr;
             designs[1] = searched.use[1] ? &searched.candidate[1] : nullptr;
@@ -1914,7 +1913,7 @@ FLAC_COLD_SECTION FLACEncoderResult FLACEncoder::encode_frame64(const uint8_t* i
             PackedSignal signal = base;
             signal.channel = ch;
             const ChannelAnalysis analysis = analyze_channel64(signal, find_wasted, signal.wasted);
-            write_subframe(bw, signal, signal.subframe_bps(), analysis, settings, nullptr);
+            write_subframe(bw, signal, analysis, settings, nullptr);
         }
         return this->finish_frame(close_frame(bw, output), num_samples, bytes_written);
     }

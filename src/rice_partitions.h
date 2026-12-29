@@ -130,13 +130,13 @@ void emit_partitioned(BitWriterLocal& bw, RiceEmitter& e, const int32_t* r, uint
 // it smaller than VERBATIM (as write_partitioned_fixed() needs), so LPC is
 // weighed against the FIXED subframe actually written; a dropped split, or a
 // subframe too short to split, leaves analysis.estimated_bits.
-uint64_t partition_fixed(const PackedSignal& signal, uint32_t bps, const ChannelAnalysis& analysis,
+uint64_t partition_fixed(const PackedSignal& signal, const ChannelAnalysis& analysis,
                          uint32_t max_order, RicePartitions& rice);
 
 // Write the FIXED subframe partitioned as `rice`, which partition_fixed()
 // kept only when its bound proves it smaller than VERBATIM
-void write_partitioned_fixed(BitWriterLocal& bw, const PackedSignal& signal, uint32_t bps,
-                             uint8_t order, const RicePartitions& rice, uint64_t estimated_bits);
+void write_partitioned_fixed(BitWriterLocal& bw, const PackedSignal& signal, uint8_t order,
+                             const RicePartitions& rice, uint64_t estimated_bits);
 
 #endif  // MICRO_FLAC_ENCODER_DISABLE_RICE_PARTITIONS
 

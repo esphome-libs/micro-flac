@@ -461,15 +461,15 @@ FLAC_ALWAYS_INLINE void write_sample(BitWriterLocal& bw, int64_t sample, uint8_t
 }
 
 // Write the first `order` samples, a FIXED subframe's warmup
-void write_warmup(BitWriterLocal& bw, const PackedSignal& signal, uint32_t order, uint8_t bps8);
+void write_warmup(BitWriterLocal& bw, const PackedSignal& signal, uint32_t order);
 
 // FIXED subframe header (RFC 9639 SS9.2.5) through the first Rice parameter
 FLAC_ALWAYS_INLINE void write_fixed_header(BitWriterLocal& bw, const PackedSignal& signal,
-                                           uint8_t bps8, uint8_t order, uint8_t partition_order,
-                                           uint8_t k, uint32_t parameter_bits) {
+                                           uint8_t order, uint8_t partition_order, uint8_t k,
+                                           uint32_t parameter_bits) {
     write_subframe_header(bw, static_cast<uint8_t>(SUBFRAME_TYPE_FIXED_MIN + order),
                           signal.wasted_bits());
-    write_warmup(bw, signal, order, bps8);
+    write_warmup(bw, signal, order);
     write_coding_method(bw, parameter_bits);
     write_uint(bw, partition_order, RICE_PARTITION_ORDER_BITS);
     write_uint(bw, k, static_cast<uint8_t>(parameter_bits));
