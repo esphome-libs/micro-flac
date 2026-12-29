@@ -38,123 +38,17 @@ namespace micro_flac {
 // read_uint_local, read_rice_sint_local) live in bit_reader.h.
 
 // ============================================================================
-// FLACMetadataBlock Lifecycle
-// ============================================================================
-
-FLACMetadataBlock::~FLACMetadataBlock() {
-    if (this->data) {
-        FLAC_FREE(this->data);
-    }
-}
-
-FLACMetadataBlock::FLACMetadataBlock(FLACMetadataBlock&& other) noexcept
-    : type(other.type), length(other.length), data(other.data) {
-    other.type = FLAC_METADATA_TYPE_INVALID;
-    other.data = nullptr;
-    other.length = 0;
-}
-
-FLACMetadataBlock& FLACMetadataBlock::operator=(FLACMetadataBlock&& other) noexcept {
-    if (this != &other) {
-        if (this->data) {
-            FLAC_FREE(this->data);
-        }
-        this->type = other.type;
-        this->length = other.length;
-        this->data = other.data;
-        other.data = nullptr;
-        other.length = 0;
-    }
-    return *this;
-}
-
-// ============================================================================
-// FLACStreamInfo
-// ============================================================================
-
-// NOLINTBEGIN(readability-magic-numbers) -- byte offsets per FLAC STREAMINFO spec
-void FLACStreamInfo::set_format(uint32_t rate, uint32_t channels, uint32_t depth) {
-    // Bytes 10-13: sample_rate(20) | channels-1(3) | bps-1(5) | total_samples(36), the low 4
-    // bits of byte 13 starting total_samples. The total sample count and MD5 are kept: they
-    // describe the whole stream, whatever its format changes.
-    const uint32_t channels_code = channels - 1;
-    const uint32_t bps_code = depth - 1;
-    this->raw_[10] = static_cast<uint8_t>(rate >> 12);
-    this->raw_[11] = static_cast<uint8_t>(rate >> 4);
-    this->raw_[12] =
-        static_cast<uint8_t>(((rate & 0x0F) << 4) | (channels_code << 1) | (bps_code >> 4));
-    this->raw_[13] = static_cast<uint8_t>(((bps_code & 0x0F) << 4) | (this->raw_[13] & 0x0F));
-}
-
-void FLACStreamInfo::set_block_sizes(uint32_t min_size, uint32_t max_size) {
-    // Bytes 0-3: min_block_size(16) | max_block_size(16)
-    this->raw_[0] = static_cast<uint8_t>(min_size >> 8);
-    this->raw_[1] = static_cast<uint8_t>(min_size);
-    this->raw_[2] = static_cast<uint8_t>(max_size >> 8);
-    this->raw_[3] = static_cast<uint8_t>(max_size);
-}
-// NOLINTEND(readability-magic-numbers)
-
-// ============================================================================
-// HeaderParseState Lifecycle
-// ============================================================================
-
-FLACDecoder::HeaderParseState::~HeaderParseState() {
-    if (this->data) {
-        FLAC_FREE(this->data);
-    }
-}
-
-FLACDecoder::HeaderParseState::HeaderParseState(HeaderParseState&& other) noexcept
-    : data(other.data),
-      length(other.length),
-      bytes_read(other.bytes_read),
-      type(other.type),
-      block_header_len(other.block_header_len),
-      in_progress(other.in_progress),
-      last_block(other.last_block),
-      streaminfo_seen(other.streaminfo_seen) {
-    std::memcpy(this->block_header_buf, other.block_header_buf, sizeof(this->block_header_buf));
-    other.data = nullptr;
-}
-
-FLACDecoder::HeaderParseState& FLACDecoder::HeaderParseState::operator=(
-    HeaderParseState&& other) noexcept {
-    if (this != &other) {
-        if (this->data) {
-            FLAC_FREE(this->data);
-        }
-        this->data = other.data;
-        this->length = other.length;
-        this->bytes_read = other.bytes_read;
-        std::memcpy(this->block_header_buf, other.block_header_buf, sizeof(this->block_header_buf));
-        this->type = other.type;
-        this->block_header_len = other.block_header_len;
-        this->in_progress = other.in_progress;
-        this->last_block = other.last_block;
-        this->streaminfo_seen = other.streaminfo_seen;
-        other.data = nullptr;
-    }
-    return *this;
-}
-
-// ============================================================================
 // Lifecycle
 // ============================================================================
 
 FLACDecoder::FLACDecoder() = default;
 
 FLACDecoder::~FLACDecoder() {
-    this->free_buffers();
-    if (this->max_metadata_sizes_) {
-        FLAC_FREE(this->max_metadata_sizes_);
-        this->max_metadata_sizes_ = nullptr;
-    }
+    this->free_sample_buffers();
 }
 
 void FLACDecoder::reset() {
-    // Free dynamic allocations, keeping the working sample buffers for the next stream
-    this->free_stream_buffers();
+    // The working sample buffers are kept for the next stream
 
     // Reset container detection and Ogg state
     this->container_type_ = ContainerType::UNKNOWN;
@@ -168,6 +62,7 @@ void FLACDecoder::reset() {
     this->candidate_bytes_left_ = 0;
     this->search_allocation_failed_ = false;
 #ifndef MICRO_FLAC_DISABLE_OGG
+    this->ogg_demuxer_.reset();
     this->ogg_bos_processed_ = false;
     this->ogg_bos_prefix_consumed_ = 0;
     this->ogg_eos_seen_ = false;
@@ -178,6 +73,7 @@ void FLACDecoder::reset() {
 
     // Reset stream info (new stream may have different parameters)
     this->stream_info_ = FLACStreamInfo{};
+    this->metadata_.reset();
 
     // Reset current frame properties
     this->curr_frame_block_size_ = 0;
@@ -208,11 +104,10 @@ void FLACDecoder::reset() {
     this->lpc_ = LpcState{};
     this->residual_ = ResidualState{};
     this->rice_ = RiceState{};
-    this->header_parse_ = HeaderParseState{};
 
-    // NOTE: enable_crc_check_, enable_format_change_, max_metadata_sizes_ and
-    // sync_search_limit_ are intentionally NOT reset here; they represent user configuration
-    // that should persist across resets.
+    // NOTE: enable_crc_check_, enable_format_change_, sync_search_limit_ and the metadata size
+    // limits are intentionally NOT reset here; they represent user configuration that should
+    // persist across resets.
 }
 
 // ============================================================================
@@ -277,6 +172,7 @@ FLACDecoderResult FLACDecoder::decode_impl(const uint8_t* input, size_t input_le
         } else if (this->detect_buffer_[0] == 'f' && this->detect_buffer_[1] == 'L' &&
                    this->detect_buffer_[2] == 'a' && this->detect_buffer_[3] == 'C') {
             this->container_type_ = ContainerType::NATIVE_FLAC;
+            this->metadata_.skip_marker();
         } else {
             // No marker: a native stream with no metadata, decoded from its first frame. A
             // stream that is neither fails the search in find_first_frame().
@@ -330,48 +226,9 @@ FLACDecoderResult FLACDecoder::decode_impl(const uint8_t* input, size_t input_le
 }
 
 // ============================================================================
-// Configuration Methods
+// Metadata Access
 // ============================================================================
 
-void FLACDecoder::set_max_metadata_size(FLACMetadataType type, uint32_t max_size) {
-    // Use array indexing for faster access (types 0-6 map directly, others use index 7)
-    size_t index = (static_cast<size_t>(type) < METADATA_SIZE_LIMITS_COUNT - 1)
-                       ? static_cast<size_t>(type)
-                       : METADATA_SIZE_LIMITS_COUNT - 1;
-    if (!this->max_metadata_sizes_) {
-        if (max_size == 0) {
-            return;
-        }
-        this->max_metadata_sizes_ =
-            static_cast<uint32_t*>(FLAC_MALLOC(METADATA_SIZE_LIMITS_COUNT * sizeof(uint32_t)));
-        if (!this->max_metadata_sizes_) {
-            return;
-        }
-        std::memset(this->max_metadata_sizes_, 0, METADATA_SIZE_LIMITS_COUNT * sizeof(uint32_t));
-    }
-    this->max_metadata_sizes_[index] = max_size;
-}
-
-// Public API accessor mirroring set_max_metadata_size(); no in-tree caller needs to read
-// the limit back, but library consumers do.
-// cppcheck-suppress unusedFunction
-uint32_t FLACDecoder::get_max_metadata_size(FLACMetadataType type) const {
-    // Use array indexing for faster access (types 0-6 map directly, others use index 7)
-    size_t index = (static_cast<size_t>(type) < METADATA_SIZE_LIMITS_COUNT - 1)
-                       ? static_cast<size_t>(type)
-                       : METADATA_SIZE_LIMITS_COUNT - 1;
-    return this->max_metadata_sizes_ ? this->max_metadata_sizes_[index] : 0;
-}
-
-const std::vector<FLACMetadataBlock>& FLACDecoder::get_metadata_blocks() const {
-    static const std::vector<FLACMetadataBlock> EMPTY_METADATA_BLOCKS;
-    return this->metadata_blocks_ ? *this->metadata_blocks_ : EMPTY_METADATA_BLOCKS;
-}
-
-// Public API convenience accessor (single-match lookup by type) alongside
-// get_metadata_blocks(); no in-tree caller needs a single-type lookup, but library
-// consumers do (e.g. fetching FLAC_METADATA_TYPE_PICTURE).
-// cppcheck-suppress unusedFunction
 const FLACMetadataBlock* FLACDecoder::get_metadata_block(FLACMetadataType type) const {
     for (const auto& block : this->get_metadata_blocks()) {
         if (block.type == type) {
@@ -398,41 +255,16 @@ FLACDecoderResult FLACDecoder::decode_native(const uint8_t* input, size_t input_
                                           output_32bit);
         }
 
-        // First call for native FLAC: feed detect_buffer_ (4 "fLaC" magic bytes) to read_header.
-        // For Ogg FLAC, detect_buffer_len_ is 0 (magic comes from packet body), so skip this.
-        // read_header accumulates STREAMINFO bytes incrementally, so no pre-buffering needed.
-        if (!this->detect_buffer_fed_) {
-            this->detect_buffer_fed_ = true;
-
-            if (this->detect_buffer_len_ > 0) {
-                size_t header_consumed = 0;
-                auto result = this->read_header(this->detect_buffer_, this->detect_buffer_len_,
-                                                header_consumed);
-
-                if (result == FLAC_DECODER_SUCCESS) {
-                    this->decode_phase_ = DecodePhase::AUDIO;
-                    return FLAC_DECODER_HEADER_READY;
-                }
-                if (result < 0) {
-                    return this->set_fatal_error(result);
-                }
-                // NEED_MORE_DATA: fall through to process user input
-                if (bytes_consumed >= input_len) {
-                    return FLAC_DECODER_NEED_MORE_DATA;
-                }
-            }
-        }
-
-        // Feed remaining input to read_header for additional metadata blocks
-        size_t header_consumed = 0;
-        auto result =
-            this->read_header(input + bytes_consumed, input_len - bytes_consumed, header_consumed);
-        bytes_consumed += header_consumed;
-
+        const FLACDecoderResult result =
+            this->metadata_.read(input, input_len, bytes_consumed, this->stream_info_);
         if (result == FLAC_DECODER_NEED_MORE_DATA) {
-            return FLAC_DECODER_NEED_MORE_DATA;
+            return result;
         }
         if (result == FLAC_DECODER_SUCCESS) {
+            // Header fields coded as "see STREAMINFO" refer to these, whatever format changes
+            // follow
+            this->streaminfo_sample_rate_ = this->stream_info_.sample_rate();
+            this->streaminfo_bits_per_sample_ = this->stream_info_.bits_per_sample();
             this->decode_phase_ = DecodePhase::AUDIO;
             return FLAC_DECODER_HEADER_READY;
         }
@@ -671,7 +503,6 @@ FLACDecoderResult FLACDecoder::decode_ogg(const uint8_t* input, size_t input_len
         auto state =
             this->ogg_demuxer_->get_next_data(this->detect_buffer_, this->detect_buffer_len_);
         this->detect_buffer_len_ = 0;
-        // detect_buffer_fed_ stays false for decode_native reuse
 
         if (state.result != micro_ogg::OGG_NEED_MORE_DATA && state.result != micro_ogg::OGG_OK) {
             return this->set_fatal_error(FLAC_DECODER_ERROR_OGG_DEMUX);
@@ -812,215 +643,6 @@ bool FLACDecoder::drop_unfinished_frame() {
     return true;
 }
 #endif  // MICRO_FLAC_DISABLE_OGG
-
-// ============================================================================
-// Header Parsing
-// ============================================================================
-
-FLAC_COLD_SECTION FLACDecoderResult FLACDecoder::read_header(const uint8_t* buffer,
-                                                             size_t buffer_length,
-                                                             size_t& bytes_consumed) {
-    static_assert(FLACStreamInfo::RAW_SIZE == STREAMINFO_SIZE, "STREAMINFO size mismatch");
-
-    size_t pos = 0;
-    size_t remaining = buffer_length;
-    bytes_consumed = 0;
-
-    if (!this->header_parse_.in_progress) {
-        if (this->metadata_blocks_) {
-            this->metadata_blocks_->clear();
-        }
-        if (this->header_parse_.data) {
-            FLAC_FREE(this->header_parse_.data);
-            this->header_parse_.data = nullptr;
-        }
-
-        // Accumulate 'fLaC' magic bytes (streaming-safe).
-        // block_header_buf/block_header_len track progress across calls.
-        // in_progress stays false until magic is complete, so re-entry
-        // continues accumulation (the clear/free above are harmless no-ops).
-        while (this->header_parse_.block_header_len < sizeof(MAGIC_BYTES) && remaining > 0) {
-            if (buffer[pos] != MAGIC_BYTES[this->header_parse_.block_header_len]) {
-                this->header_parse_.block_header_len = 0;
-                return FLAC_DECODER_ERROR_BAD_MAGIC_NUMBER;
-            }
-            this->header_parse_.block_header_len++;
-            pos++;
-            remaining--;
-        }
-        if (this->header_parse_.block_header_len < sizeof(MAGIC_BYTES)) {
-            bytes_consumed = pos;
-            return FLAC_DECODER_NEED_MORE_DATA;
-        }
-        // Magic complete; reset block_header_len for metadata block header use
-        this->header_parse_.block_header_len = 0;
-        this->header_parse_.in_progress = true;
-    }
-
-    while (!this->header_parse_.last_block || (this->header_parse_.length > 0)) {
-        if (remaining == 0) {
-            this->header_parse_.in_progress = true;
-            bytes_consumed = pos;
-            return FLAC_DECODER_NEED_MORE_DATA;
-        }
-
-        if (this->header_parse_.length == 0) {
-            // Accumulate metadata block header bytes (4 bytes: 1-bit last + 7-bit type + 24-bit
-            // length). This allows byte-by-byte streaming without requiring 4 bytes at once.
-            while (this->header_parse_.block_header_len < 4 && remaining > 0) {
-                this->header_parse_.block_header_buf[this->header_parse_.block_header_len++] =
-                    buffer[pos++];
-                remaining--;
-            }
-            if (this->header_parse_.block_header_len < 4) {
-                this->header_parse_.in_progress = true;
-                bytes_consumed = pos;
-                return FLAC_DECODER_NEED_MORE_DATA;
-            }
-
-            const uint8_t* bh = this->header_parse_.block_header_buf;
-            this->header_parse_.last_block = (bh[0] & 0x80) != 0;
-            this->header_parse_.type = bh[0] & 0x7F;  // NOLINT(readability-magic-numbers)
-            this->header_parse_.length =
-                (static_cast<uint32_t>(bh[1]) << 16) | (static_cast<uint32_t>(bh[2]) << 8) | bh[3];
-            this->header_parse_.block_header_len = 0;
-            this->header_parse_.bytes_read = 0;
-
-            // RFC 9639 forbids type 127, whose header byte is 0xFF with the last-block flag set:
-            // reading audio as a block header (after a wrong block length) typically lands
-            // here, and skipping its length would swallow the stream
-            if (this->header_parse_.type == FLAC_METADATA_TYPE_INVALID) {
-                bytes_consumed = pos;
-                return FLAC_DECODER_ERROR_BAD_HEADER;
-            }
-
-            // RFC 9639 §8.2: STREAMINFO is the first metadata block and appears only once
-            const bool is_streaminfo = this->header_parse_.type == FLAC_METADATA_TYPE_STREAMINFO;
-            if (is_streaminfo == this->header_parse_.streaminfo_seen) {
-                bytes_consumed = pos;
-                return FLAC_DECODER_ERROR_BAD_HEADER;
-            }
-            this->header_parse_.streaminfo_seen = true;
-        }
-
-        // Determine if we should skip this metadata block due to size limits
-        // Use array indexing for faster lookup (types 0-6 map directly, others use index 7)
-        bool should_skip = false;
-        if (this->header_parse_.type != FLAC_METADATA_TYPE_STREAMINFO) {
-            size_t size_index = (this->header_parse_.type < METADATA_SIZE_LIMITS_COUNT - 1)
-                                    ? this->header_parse_.type
-                                    : METADATA_SIZE_LIMITS_COUNT - 1;
-            uint32_t max_size =
-                this->max_metadata_sizes_ ? this->max_metadata_sizes_[size_index] : 0;
-
-            // Skip blocks that exceed the caller's size limit. Also skip zero-length
-            // blocks: they carry no payload, so storing one would push a
-            // FLACMetadataBlock whose data pointer is null (and reach a
-            // memcpy(nullptr, _, 0) below). The skip branch resets the parse state
-            // without allocating or storing anything.
-            if (this->header_parse_.length == 0 || this->header_parse_.length > max_size) {
-                should_skip = true;
-            }
-        }
-
-        if (this->header_parse_.type == FLAC_METADATA_TYPE_STREAMINFO) {
-            // FLAC spec mandates STREAMINFO is exactly 34 bytes
-            if (this->header_parse_.length != FLACStreamInfo::RAW_SIZE) {
-                bytes_consumed = pos;
-                return FLAC_DECODER_ERROR_BAD_HEADER;
-            }
-
-            // Copy STREAMINFO bytes into stream_info_.raw_, streaming-safe.
-            uint32_t needed = FLACStreamInfo::RAW_SIZE - this->header_parse_.bytes_read;
-            uint32_t avail = (remaining < needed) ? static_cast<uint32_t>(remaining) : needed;
-            std::memcpy(this->stream_info_.raw_ + this->header_parse_.bytes_read, buffer + pos,
-                        avail);
-            this->header_parse_.bytes_read += avail;
-            pos += avail;
-            remaining -= avail;
-
-            if (this->header_parse_.bytes_read < FLACStreamInfo::RAW_SIZE) {
-                this->header_parse_.in_progress = true;
-                bytes_consumed = pos;
-                return FLAC_DECODER_NEED_MORE_DATA;
-            }
-
-            this->header_parse_.length = 0;
-            this->header_parse_.bytes_read = 0;
-        } else if (should_skip) {
-            uint32_t bytes_to_skip =
-                std::min(this->header_parse_.length - this->header_parse_.bytes_read,
-                         static_cast<uint32_t>(remaining));
-
-            // Skip bytes in batch by advancing buffer position directly
-            pos += bytes_to_skip;
-            remaining -= bytes_to_skip;
-            this->header_parse_.bytes_read += bytes_to_skip;
-
-            if (this->header_parse_.bytes_read == this->header_parse_.length) {
-                this->header_parse_.length = 0;
-                this->header_parse_.bytes_read = 0;
-            }
-        } else {
-            // Allocate data buffer once when block parsing starts
-            if (!this->header_parse_.data && this->header_parse_.length > 0) {
-                this->header_parse_.data =
-                    static_cast<uint8_t*>(FLAC_MALLOC(this->header_parse_.length));
-                if (!this->header_parse_.data) {
-                    bytes_consumed = pos;
-                    return FLAC_DECODER_ERROR_MEMORY_ALLOCATION;
-                }
-            }
-
-            uint32_t bytes_to_read =
-                std::min(this->header_parse_.length - this->header_parse_.bytes_read,
-                         static_cast<uint32_t>(remaining));
-
-            // Use batch memcpy into the pre-allocated buffer
-            std::memcpy(this->header_parse_.data + this->header_parse_.bytes_read, buffer + pos,
-                        bytes_to_read);
-            pos += bytes_to_read;
-            remaining -= bytes_to_read;
-            this->header_parse_.bytes_read += bytes_to_read;
-
-            if (this->header_parse_.bytes_read == this->header_parse_.length) {
-                if (!this->metadata_blocks_) {
-                    this->metadata_blocks_ = std::make_unique<std::vector<FLACMetadataBlock>>();
-                }
-                // Grow vector before transferring ownership so that if emplace_back
-                // fails, header_parse_ still owns the data and its destructor cleans up.
-                this->metadata_blocks_->emplace_back();
-                auto& block = this->metadata_blocks_->back();
-                block.type = static_cast<FLACMetadataType>(this->header_parse_.type);
-                block.length = this->header_parse_.length;
-                block.data = this->header_parse_.data;  // Transfer ownership
-                this->header_parse_.data = nullptr;
-
-                this->header_parse_.length = 0;
-                this->header_parse_.bytes_read = 0;
-            }
-        }
-    }
-
-    if ((this->stream_info_.sample_rate() == 0) || (this->stream_info_.max_block_size() == 0)) {
-        bytes_consumed = pos;
-        return FLAC_DECODER_ERROR_BAD_HEADER;
-    }
-
-    if ((this->stream_info_.min_block_size() < 16) ||
-        (this->stream_info_.min_block_size() > this->stream_info_.max_block_size()) ||
-        (this->stream_info_.max_block_size() > UINT16_MAX)) {
-        bytes_consumed = pos;
-        return FLAC_DECODER_ERROR_BAD_BLOCK_SIZE;
-    }
-
-    // Header fields coded as "see STREAMINFO" refer to these, whatever format changes follow
-    this->streaminfo_sample_rate_ = this->stream_info_.sample_rate();
-    this->streaminfo_bits_per_sample_ = this->stream_info_.bits_per_sample();
-
-    bytes_consumed = pos;
-    return FLAC_DECODER_SUCCESS;
-}
 
 FLAC_HOT FLACDecoderResult FLACDecoder::decode_frame(const uint8_t* buffer, size_t buffer_length,
                                                      uint8_t* output_buffer, size_t output_size,
@@ -2060,11 +1682,6 @@ void FLACDecoder::set_buffer(const uint8_t* buf, size_t len, bool reset_bits) {
     }
 }
 
-void FLACDecoder::free_buffers() {
-    this->free_sample_buffers();
-    this->free_stream_buffers();
-}
-
 void FLACDecoder::free_sample_buffers() {
     this->free_frame_buffer();
     this->free_slice_buffer();
@@ -2084,22 +1701,6 @@ void FLACDecoder::free_slice_buffer() {
         this->slice_buffer_ = nullptr;
     }
     this->slice_buffer_capacity_ = 0;
-}
-
-void FLACDecoder::free_stream_buffers() {
-#ifndef MICRO_FLAC_DISABLE_OGG
-    // Clean up Ogg demuxer
-    this->ogg_demuxer_.reset();
-#endif
-
-    // Clear metadata blocks (destructors free each block's data via FLAC_FREE)
-    this->metadata_blocks_.reset();
-
-    // Free header parse buffer
-    if (this->header_parse_.data) {
-        FLAC_FREE(this->header_parse_.data);
-        this->header_parse_.data = nullptr;
-    }
 }
 
 }  // namespace micro_flac

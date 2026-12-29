@@ -480,7 +480,9 @@ public:
 
     /// @brief Get all decoded metadata blocks
     /// @return Vector of all metadata blocks parsed from the file
-    const std::vector<FLACMetadataBlock>& get_metadata_blocks() const;
+    const std::vector<FLACMetadataBlock>& get_metadata_blocks() const {
+        return this->metadata_.get_blocks();
+    }
 
     /// @brief Get the first metadata block matching a given type
     ///
@@ -501,17 +503,21 @@ public:
     /// than the specified size will be skipped to save memory. Set to 0 to skip that
     /// metadata type entirely.
     ///
-    /// @note Must be called before the first call to decode(). Has no effect once
-    ///       header parsing has begun.
+    /// @note Call it before the first call to decode(): a later change applies only to the
+    ///       blocks whose header has not been read yet.
     ///
     /// @param type The metadata type (e.g., FLAC_METADATA_TYPE_VORBIS_COMMENT)
     /// @param max_size Maximum size in bytes (0 = skip this type)
-    void set_max_metadata_size(FLACMetadataType type, uint32_t max_size);
+    void set_max_metadata_size(FLACMetadataType type, uint32_t max_size) {
+        this->metadata_.set_max_size(type, max_size);
+    }
 
     /// @brief Get current maximum metadata block size for a specific type
     /// @param type The metadata type
     /// @return Maximum size in bytes (0 = this type is skipped)
-    uint32_t get_max_metadata_size(FLACMetadataType type) const;
+    uint32_t get_max_metadata_size(FLACMetadataType type) const {
+        return this->metadata_.get_max_size(type);
+    }
 
     /// @brief Enable or disable CRC checking
     ///
@@ -644,23 +650,56 @@ private:
     // Private Structs
     // ========================================
 
-    struct HeaderParseState {
-        uint8_t* data{nullptr};         // Accumulated data for current block (FLAC_MALLOC'd)
-        uint32_t length{0};             // Total length of current metadata block
-        uint32_t bytes_read{0};         // Bytes read so far for current block
-        uint8_t block_header_buf[4]{};  // Accumulator for partial metadata block headers
-        uint8_t type{0};                // Type of current metadata block being read
-        uint8_t block_header_len{0};    // Bytes accumulated in block_header_buf (0-4)
-        bool in_progress{false};        // In middle of reading header
-        bool last_block{false};         // Current metadata block is the last one
-        bool streaminfo_seen{false};    // STREAMINFO block header has been read
+    /// @brief Reads the metadata in front of a stream's first frame, in input chunks of any size:
+    /// the "fLaC" marker, STREAMINFO, and the other blocks, storing those within their type's limit
+    class MetadataReader {
+    public:
+        MetadataReader() = default;
+        ~MetadataReader();
+        MetadataReader(const MetadataReader&) = delete;
+        MetadataReader& operator=(const MetadataReader&) = delete;
 
-        ~HeaderParseState();
-        HeaderParseState() = default;
-        HeaderParseState(HeaderParseState&& other) noexcept;
-        HeaderParseState& operator=(HeaderParseState&& other) noexcept;
-        HeaderParseState(const HeaderParseState&) = delete;
-        HeaderParseState& operator=(const HeaderParseState&) = delete;
+        /// @brief Get ready for a new stream: drops the stored blocks and keeps the limits
+        void reset();
+
+        /// @brief Start at the first block's header: the caller has read the marker
+        void skip_marker() {
+            this->marker_length_ = MARKER_SIZE;
+        }
+
+        /// @brief Read on from where the last call stopped
+        /// @param[out] consumed Bytes read, in every case
+        /// @param[in,out] stream_info Filled from STREAMINFO: valid at FLAC_DECODER_SUCCESS
+        /// @return FLAC_DECODER_SUCCESS after the last block, FLAC_DECODER_NEED_MORE_DATA, or an
+        ///         error
+        FLACDecoderResult read(const uint8_t* buffer, size_t buffer_length, size_t& consumed,
+                               FLACStreamInfo& stream_info);
+
+        void set_max_size(FLACMetadataType type, uint32_t max_size);
+        uint32_t get_max_size(FLACMetadataType type) const;
+        const std::vector<FLACMetadataBlock>& get_blocks() const;
+
+    private:
+        /// @brief Check a block's header and decide whether to store the block
+        FLACDecoderResult start_block();
+
+        static constexpr uint8_t MARKER_SIZE = 4;        // "fLaC"
+        static constexpr uint8_t BLOCK_HEADER_SIZE = 4;  // last-block flag, type, length
+        static constexpr size_t LIMITS_COUNT = 8;        // Types 0-6, then one for all others
+
+        FLACMetadataBlock block_;  // The current block: no data unless it is being stored, and
+                                   // length 0 between blocks
+        uint32_t block_bytes_read_{0};
+        uint8_t block_header_[BLOCK_HEADER_SIZE]{};
+        uint8_t block_header_length_{0};  // Bytes read into block_header_
+        uint8_t marker_length_{0};        // Bytes of the marker read
+        bool last_block_{false};          // The current block is the last one
+        bool streaminfo_seen_{false};
+
+        std::unique_ptr<std::vector<FLACMetadataBlock>> blocks_;
+        // Allocated by the first nonzero limit: a decoder that stores no metadata, the default,
+        // is 28 bytes smaller for it
+        uint32_t* max_sizes_{nullptr};
     };
 
     struct FrameState {
@@ -773,9 +812,6 @@ private:
     bool drop_unfinished_frame();
 #endif
 
-    FLACDecoderResult read_header(const uint8_t* buffer, size_t buffer_length,
-                                  size_t& bytes_consumed);
-
     FLACDecoderResult decode_frame(const uint8_t* buffer, size_t buffer_length,
                                    uint8_t* output_buffer, size_t output_size,
                                    uint32_t* num_samples, bool output_32bit);
@@ -887,13 +923,6 @@ private:
     /// @param reset_bits Whether to reset bit buffer state (default true)
     void set_buffer(const uint8_t* buf, size_t len, bool reset_bits = true);
 
-    /// @brief Free every allocated buffer (called by destructor)
-    void free_buffers();
-
-    /// @brief Free the buffers a stream's container and metadata use, keeping the working sample
-    /// buffers (called by reset())
-    void free_stream_buffers();
-
     /// @brief Make the working sample buffers large enough for the frame whose header was just read
     /// @return false if an allocation failed
     bool reserve_sample_buffers();
@@ -982,13 +1011,12 @@ private:
     // Stream properties (from STREAMINFO)
     FLACStreamInfo stream_info_{};
 
-    // Buffer for container detection. Holds up to 4 "fLaC"/"OggS" magic bytes during detection.
-    // For native FLAC, those 4 bytes are fed directly to read_header(), which accumulates
-    // the rest of the header incrementally without needing further buffering here.
+    // The stream's first 4 bytes: they tell its container, and with no marker the first-frame
+    // search starts in them
     static constexpr uint8_t DETECT_BUFFER_SIZE = 4;
     uint8_t detect_buffer_[DETECT_BUFFER_SIZE]{};
     uint8_t detect_buffer_len_{0};
-    bool detect_buffer_fed_{false};  // Whether detect_buffer_ has been fed to read_header()
+    bool detect_buffer_fed_{false};  // find_first_frame() has scanned detect_buffer_
 
 #ifndef MICRO_FLAC_DISABLE_OGG
     // Ogg state
@@ -1001,19 +1029,8 @@ private:
     size_t ogg_unread_bytes_{0};      // Extra bytes the demuxer has passed but the caller holds
 #endif
 
-    // Metadata storage
-    std::unique_ptr<std::vector<FLACMetadataBlock>> metadata_blocks_;
-
-    // Maximum size limits for each metadata type, indexed by FLACMetadataType enum value (0-6)
-    // Index 7 is used for unknown/other types (types > 6)
-    static constexpr size_t METADATA_SIZE_LIMITS_COUNT = 8;  // Types 0-6 plus unknown (index 7)
-    // Lazily allocated on first set_max_metadata_size() call. A default-constructed decoder
-    // stores no metadata (all size limits start at zero), so keeping this off the decoder
-    // object saves 28 bytes per instance unless the feature is opted into.
-    uint32_t* max_metadata_sizes_{nullptr};
-
-    // Header parsing state
-    HeaderParseState header_parse_{};
+    // Metadata: the header's reader, the stored blocks and their size limits
+    MetadataReader metadata_;
 
     // Streaming decode state machine
     FrameState frame_{};

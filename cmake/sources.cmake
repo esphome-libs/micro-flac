@@ -16,6 +16,7 @@ function(flac_get_sources SOURCE_DIR)
         ${SOURCE_DIR}/src/flac_decoder.cpp
         ${SOURCE_DIR}/src/decorrelation.cpp
         ${SOURCE_DIR}/src/lpc.cpp
+        ${SOURCE_DIR}/src/metadata.cpp
         # Encoder
         ${SOURCE_DIR}/src/flac_encoder.cpp
         ${SOURCE_DIR}/src/lpc_analysis.cpp
