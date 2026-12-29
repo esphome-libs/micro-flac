@@ -39,6 +39,8 @@
 //   8. A first packet that isn't the FLAC mapping's, and a page that isn't one, return a fatal
 //      error, which every later call repeats. The mapping's minor version and packet count may
 //      hold anything.
+//   9. The stream ends where the page with the end-of-stream flag does, whatever follows it:
+//      padding, another page, or a chained stream, which decodes after a reset().
 //
 // Exits 0 on success; prints each failure and exits 1 otherwise.
 
@@ -471,7 +473,8 @@ void test_stop_before_extra_bytes(size_t chunk_size, bool eos) {
     const auto decode_first_frame = [&]() {
         pos = 0;
         FLACDecoderResult result = micro_flac::FLAC_DECODER_NEED_MORE_DATA;
-        while (pos < bad.bytes.size() && result > micro_flac::FLAC_DECODER_SUCCESS) {
+        while (pos < bad.bytes.size() && (result == micro_flac::FLAC_DECODER_NEED_MORE_DATA ||
+                                          result == micro_flac::FLAC_DECODER_HEADER_READY)) {
             result = decode_chunk();
         }
         EXPECT(pos == bad.frame_ends[0], "frame ends at %zu, not %zu (chunk %zu)", pos,
@@ -511,6 +514,55 @@ void test_reset_between_containers(const RunConfig& cfg) {
     }
 }
 
+// `stream` ends with a page that has the end-of-stream flag
+void test_data_after_last_page(const SyntheticStream& stream, const std::vector<size_t>& frames,
+                               const std::vector<ExpectedError>& errors, const RunConfig& cfg) {
+    const size_t last_page_end = stream.bytes.size();
+    Bytes page;  // As if the stream went on
+    append_ogg_packet(page, 0, 3, make_frame(2, STEREO_16_44K, 0, BLOCK_SIZE));
+    const SyntheticStream chained =
+        build_ogg(make_packets({STEREO_16_44K, STEREO_16_44K, STEREO_16_44K}), {1, true});
+    for (const Bytes& after : {Bytes(1, 0x00), Bytes(64, 0x00), page, chained.bytes}) {
+        SyntheticStream longer = stream;
+        longer.bytes.insert(longer.bytes.end(), after.begin(), after.end());
+        const DecodeRun run =
+            expect_decode(longer, frames, errors, true, "data after the last page", cfg);
+        EXPECT(run.end_of_stream && run.end_position == last_page_end,
+               "%zu bytes after the last page: end %d at %zu, not %zu (chunk %zu)", after.size(),
+               run.end_of_stream, run.end_position, last_page_end, cfg.chunk_size);
+    }
+
+    // The end stays the result, and a reset() decodes the chained stream from where it is
+    SyntheticStream both = stream;
+    both.bytes.insert(both.bytes.end(), chained.bytes.begin(), chained.bytes.end());
+    FLACDecoder decoder;
+    const size_t position = run_decoder(decoder, both, cfg).end_position;
+    Bytes output(static_cast<size_t>(BLOCK_SIZE) * 4);
+    size_t bytes_consumed = 1;
+    size_t samples_decoded = 1;
+    const FLACDecoderResult result =
+        decoder.decode(both.bytes.data() + position, both.bytes.size() - position, output.data(),
+                       output.size(), bytes_consumed, samples_decoded);
+    EXPECT(result == micro_flac::FLAC_DECODER_END_OF_STREAM && bytes_consumed == 0 &&
+               samples_decoded == 0,
+           "%d after the end, %zu bytes consumed (chunk %zu)", static_cast<int>(result),
+           bytes_consumed, cfg.chunk_size);
+    decoder.reset();
+    SyntheticStream rest = chained;
+    rest.bytes.assign(both.bytes.begin() + static_cast<std::ptrdiff_t>(position), both.bytes.end());
+    expect_frames(run_decoder(decoder, rest, cfg), chained, all_frames(chained), cfg);
+}
+
+void test_data_after_last_page(const RunConfig& cfg) {
+    std::vector<Packet> packets = make_packets({STEREO_16_44K, STEREO_16_44K});
+    test_data_after_last_page(build_ogg(packets, {2, true}), {0, 1}, {}, cfg);
+    packets.back().extra = Bytes(5, 0x00);
+    test_data_after_last_page(build_ogg(packets, {2, true}), {0, 1}, {{EXTRA_BYTES, 2}}, cfg);
+    // The last page holds only the empty segment that ends the frame's packet
+    test_data_after_last_page(
+        build_empty_last_page(make_verbatim_frame(0, LONG_FRAME_SAMPLES), true), {0}, {}, cfg);
+}
+
 }  // namespace
 #endif  // MICRO_FLAC_DISABLE_OGG
 
@@ -538,6 +590,7 @@ int main() {
                 test_continued_packet(cfg);
                 test_empty_packet(cfg);
                 test_fatal_errors(cfg);
+                test_data_after_last_page(cfg);
                 test_reset_between_containers(cfg);
             }
         }

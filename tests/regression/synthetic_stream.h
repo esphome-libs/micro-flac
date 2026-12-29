@@ -271,6 +271,7 @@ struct DecodeRun {
     size_t too_small_returns = 0;
     bool kept_totals_on_change = true;  // Every change kept STREAMINFO's total and MD5
     bool end_of_stream = false;         // The loop itself got END_OF_STREAM
+    size_t end_position = 0;            // Stream position after the last call
 };
 
 inline int32_t read_sample(const std::vector<uint8_t>& output, size_t index, uint32_t bps) {
@@ -373,6 +374,7 @@ inline DecodeRun run_decoder(FLACDecoder& decoder, const SyntheticStream& stream
                "NEED_MORE_DATA with %zu of %zu bytes consumed (chunk %zu, frames %u)",
                bytes_consumed, len, cfg.chunk_size, cfg.output_frames);
         pos += bytes_consumed;
+        run.end_position = pos;
 
         if (result == micro_flac::FLAC_DECODER_HEADER_READY) {
             // A stream with no STREAMINFO holds its first frame, which ends here; one with

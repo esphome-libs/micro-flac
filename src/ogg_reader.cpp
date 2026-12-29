@@ -48,15 +48,12 @@ FLACDecoderResult OggReader::read(const uint8_t* input, size_t input_length, siz
 
     // Each turn makes progress, by consuming input or by ending a packet with an empty segment, so
     // the turns are bounded by the input's length, however many tiny pages it holds
-    while (true) {
+    while (!this->last_page_) {
         const micro_ogg::OggDemuxState state =
             this->demuxer_.get_next_data(input + consumed, input_length - consumed);
         consumed += state.bytes_consumed;
 
         if (state.result == micro_ogg::OGG_NEED_MORE_DATA) {
-            if (this->last_page_) {
-                return FLAC_DECODER_END_OF_STREAM;
-            }
             // More input available (e.g., the next page's header), or a page header that used up
             // the input: its page may hold only the empty segment that ends a packet
             if (consumed < input_length || state.bytes_consumed != 0) {
@@ -67,9 +64,7 @@ FLACDecoderResult OggReader::read(const uint8_t* input, size_t input_length, siz
         if (state.result != micro_ogg::OGG_OK) {
             return FLAC_DECODER_ERROR_OGG_DEMUX;
         }
-        if (state.packet.is_eos && state.packet.is_last_on_page) {
-            this->last_page_ = true;
-        }
+        this->last_page_ = state.packet.is_eos && state.packet.is_last_on_page;
 
         chunk = {state.packet.data, state.packet.length, state.packet.is_end_of_packet};
         if (chunk.length == 0) {
@@ -100,6 +95,7 @@ FLACDecoderResult OggReader::read(const uint8_t* input, size_t input_length, siz
             return FLAC_DECODER_SUCCESS;
         }
     }
+    return FLAC_DECODER_END_OF_STREAM;
 }
 
 void OggReader::skip_packet(const Chunk& chunk, size_t unread, bool error_reported) {

@@ -311,7 +311,7 @@ FLACDecoderResult FLACDecoder::decode_ogg(const uint8_t* input, size_t input_len
             return this->set_fatal_error(result);
         }
         if (result != FLAC_DECODER_SUCCESS) {
-            return result;  // No more data, or skipped bytes
+            return result;  // No more data, the stream's end, or skipped bytes
         }
 
         size_t used = 0;
