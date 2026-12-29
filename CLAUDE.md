@@ -43,6 +43,9 @@ idf.py -B build/esp32s3_24bit -DSDKCONFIG=build/esp32s3_24bit/sdkconfig -DBENCHM
 # microFLAC's warning set (as CI builds): opt-in, since ESP-IDF's bare -Werror would make it fatal for consumers
 idf.py -B build/esp32s3 -DSDKCONFIG=build/esp32s3/sdkconfig -DMICRO_FLAC_STRICT_WARNINGS=ON set-target esp32s3 build
 
+# The library's flash and static RAM in a built firmware (CI adds it, and the change from main, to each benchmark job's summary)
+python ../../script/library_size.py build/esp32s3/decode_benchmark.map
+
 # ESP32-P4 chips before revision 3.0 (such as the early eval boards) need their own image; see the benchmark READMEs
 idf.py -B build/esp32p4_rev1 -DSDKCONFIG=build/esp32p4_rev1/sdkconfig -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.esp32p4_rev1" set-target esp32p4 build
 ```
