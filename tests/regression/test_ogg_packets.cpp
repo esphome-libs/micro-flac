@@ -121,7 +121,6 @@ void expect_decode(const SyntheticStream& stream, const std::vector<size_t>& fra
     FLACDecoder decoder;
     decoder.set_format_change_enabled(true);
     const DecodeRun run = run_decoder(decoder, stream, cfg);
-    EXPECT(!run.invariant_violated, "decode contract violated");
     expect_frames(run, stream, frames, cfg);
     EXPECT(run.errors.size() == errors.size(), "%zu errors, expected %zu", run.errors.size(),
            errors.size());
@@ -345,7 +344,6 @@ void expect_fatal(const SyntheticStream& damaged, const SyntheticStream& good,
                   const RunConfig& cfg) {
     FLACDecoder decoder;
     const DecodeRun run = run_decoder(decoder, damaged, cfg);
-    EXPECT(!run.invariant_violated, "decode contract violated (%s)", name);
     expect_frames(run, damaged, frames, cfg);
     if (run.errors.empty()) {
         EXPECT(false, "no error (%s, chunk %zu)", name, cfg.chunk_size);

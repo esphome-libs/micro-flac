@@ -270,8 +270,7 @@ struct DecodeRun {
     std::vector<Format> change_formats;
     size_t too_small_returns = 0;
     bool kept_totals_on_change = true;  // Every change kept STREAMINFO's total and MD5
-    bool invariant_violated = false;
-    bool end_of_stream = false;  // The loop itself got END_OF_STREAM
+    bool end_of_stream = false;         // The loop itself got END_OF_STREAM
 };
 
 inline int32_t read_sample(const std::vector<uint8_t>& output, size_t index, uint32_t bps) {
@@ -316,7 +315,8 @@ inline uint32_t held_frame_samples(const SyntheticStream& stream, size_t pos) {
 // whose first interleaved frame no longer fits the old buffer, first retry with the old buffer
 // (expecting OUTPUT_TOO_SMALL), then resize. A whole-block buffer is sized at HEADER_READY and
 // only grows at a format change, so a longer block later is output across several calls; a
-// small one is resized to the new format.
+// small one is resized to the new format. A call that breaks the contract counts as a failure
+// here, so callers check only what they expect of the stream.
 inline DecodeRun run_decoder(FLACDecoder& decoder, const SyntheticStream& stream,
                              const RunConfig& cfg) {
     DecodeRun run;
@@ -358,10 +358,9 @@ inline DecodeRun run_decoder(FLACDecoder& decoder, const SyntheticStream& stream
                 : decoder.decode(input, len, capacity == 0 ? nullptr : output.data(), capacity,
                                  bytes_consumed, samples_decoded);
 
+        EXPECT(bytes_consumed <= len, "%zu bytes consumed of %zu, result %d (chunk %zu, frames %u)",
+               bytes_consumed, len, static_cast<int>(result), cfg.chunk_size, cfg.output_frames);
         if (bytes_consumed > len) {
-            std::printf("FAIL: bytes_consumed %zu exceeds input length %zu (result %d)\n",
-                        bytes_consumed, len, static_cast<int>(result));
-            run.invariant_violated = true;
             return run;
         }
         stalled_calls = (bytes_consumed == 0 && samples_decoded == 0 &&
@@ -370,11 +369,9 @@ inline DecodeRun run_decoder(FLACDecoder& decoder, const SyntheticStream& stream
                          result != micro_flac::FLAC_DECODER_ERROR_OUTPUT_TOO_SMALL)
                             ? stalled_calls + 1
                             : 0;
-        if (result == micro_flac::FLAC_DECODER_NEED_MORE_DATA && bytes_consumed != len) {
-            std::printf("FAIL: NEED_MORE_DATA with %zu of %zu bytes consumed\n", bytes_consumed,
-                        len);
-            run.invariant_violated = true;
-        }
+        EXPECT(result != micro_flac::FLAC_DECODER_NEED_MORE_DATA || bytes_consumed == len,
+               "NEED_MORE_DATA with %zu of %zu bytes consumed (chunk %zu, frames %u)",
+               bytes_consumed, len, cfg.chunk_size, cfg.output_frames);
         pos += bytes_consumed;
 
         if (result == micro_flac::FLAC_DECODER_HEADER_READY) {
@@ -382,11 +379,9 @@ inline DecodeRun run_decoder(FLACDecoder& decoder, const SyntheticStream& stream
             // STREAMINFO holds none (no frame ends where its metadata does)
             const uint32_t pending = decoder.get_pending_samples();
             const uint32_t held = held_frame_samples(stream, pos);
-            if (samples_decoded != 0 || pending != held) {
-                std::printf("FAIL: HEADER_READY output %zu samples, %u pending (frame: %u)\n",
-                            samples_decoded, pending, held);
-                run.invariant_violated = true;
-            }
+            EXPECT(samples_decoded == 0 && pending == held,
+                   "HEADER_READY output %zu samples, %u pending, frame %u (chunk %zu, frames %u)",
+                   samples_decoded, pending, held, cfg.chunk_size, cfg.output_frames);
             run.header_ready_positions.push_back(pos);
             run.header_ready_info = decoder.get_stream_info();
             draining_held = held != 0;
@@ -394,12 +389,11 @@ inline DecodeRun run_decoder(FLACDecoder& decoder, const SyntheticStream& stream
         } else if (result == micro_flac::FLAC_DECODER_STREAM_INFO_CHANGED) {
             const FLACStreamInfo& info = decoder.get_stream_info();
             // The whole new-format frame is pending and none of it was output
-            if (samples_decoded != 0 ||
-                decoder.get_pending_samples() != held_frame_samples(stream, pos)) {
-                std::printf("FAIL: STREAM_INFO_CHANGED output %zu samples, %u pending\n",
-                            samples_decoded, decoder.get_pending_samples());
-                run.invariant_violated = true;
-            }
+            EXPECT(samples_decoded == 0 &&
+                       decoder.get_pending_samples() == held_frame_samples(stream, pos),
+                   "STREAM_INFO_CHANGED output %zu samples, %u pending (chunk %zu, frames %u)",
+                   samples_decoded, decoder.get_pending_samples(), cfg.chunk_size,
+                   cfg.output_frames);
             run.change_positions.push_back(pos);
             run.change_formats.push_back(format_of(info));
             run.kept_totals_on_change =
@@ -412,16 +406,15 @@ inline DecodeRun run_decoder(FLACDecoder& decoder, const SyntheticStream& stream
             resize = true;
         } else if (result == micro_flac::FLAC_DECODER_ERROR_OUTPUT_TOO_SMALL) {
             ++run.too_small_returns;
-            if (bytes_consumed != 0 || decoder.get_pending_samples() == 0) {
-                std::printf("FAIL: OUTPUT_TOO_SMALL consumed input or dropped the held frame\n");
-                run.invariant_violated = true;
-            }
+            EXPECT(
+                bytes_consumed == 0 && decoder.get_pending_samples() != 0,
+                "OUTPUT_TOO_SMALL consumed input or dropped the held frame (chunk %zu, frames %u)",
+                cfg.chunk_size, cfg.output_frames);
             resize = true;
         } else if (result == micro_flac::FLAC_DECODER_SUCCESS && samples_decoded > 0) {
-            if (draining_held && bytes_consumed != 0) {
-                std::printf("FAIL: outputting the held frame consumed %zu bytes\n", bytes_consumed);
-                run.invariant_violated = true;
-            }
+            EXPECT(!draining_held || bytes_consumed == 0,
+                   "outputting the held frame consumed %zu bytes (chunk %zu, frames %u)",
+                   bytes_consumed, cfg.chunk_size, cfg.output_frames);
             const Format format = format_of(decoder.get_stream_info());
             if (current.channels.empty()) {
                 current = DecodedFrame{format, std::vector<std::vector<int32_t>>(format.channels)};
@@ -445,11 +438,9 @@ inline DecodeRun run_decoder(FLACDecoder& decoder, const SyntheticStream& stream
             break;
         } else if (result < 0) {
             // A frame's samples are all output before anything after it is read
-            if (!current.channels.empty()) {
-                std::printf("FAIL: error %d in the middle of a frame's output\n",
-                            static_cast<int>(result));
-                run.invariant_violated = true;
-            }
+            EXPECT(current.channels.empty(),
+                   "error %d in the middle of a frame's output (chunk %zu, frames %u)",
+                   static_cast<int>(result), cfg.chunk_size, cfg.output_frames);
             run.errors.push_back(result);
             run.error_frames.push_back(run.frames.size());
             run.error_positions.push_back(pos);
