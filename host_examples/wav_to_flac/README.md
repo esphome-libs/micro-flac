@@ -42,13 +42,14 @@ cmake --build build
 ## Usage
 
 ```bash
-./build/wav_to_flac [--block-size N] [--lpc] [--lpc-order N] [--lpc-stereo-search] [--lpc-windows N] [--partition-order N] [--no-wasted-bits] <input.wav> <output.flac>
+./build/wav_to_flac [-0 ... -8] [--block-size N] [--lpc] [--lpc-order N] [--lpc-stereo-search] [--lpc-windows N] [--partition-order N] [--no-wasted-bits] <input.wav> <output.flac>
 ```
 
 ### Flags
 
 | Flag | Description |
 | ---- | ----------- |
+| `-0` ... `-8` | Compression level, a preset for the options below (see [Compression Levels](#compression-levels)). Options after it adjust it; without one, the library's defaults apply |
 | `--block-size N` | Samples per channel in every frame but the last, 16-65535 (default: 4096) |
 | `--lpc` | Also try linear prediction (LPC) on every subframe, at the default maximum order of 8 |
 | `--lpc-order N` | Highest LPC order tried, 1-12. Implies `--lpc` |
@@ -62,9 +63,39 @@ cmake --build build
 ```bash
 ./build/wav_to_flac song.wav song.flac
 ./build/wav_to_flac --lpc song.wav song.flac   # about 7-9% smaller on typical music
-./build/wav_to_flac --lpc-stereo-search --partition-order 6 song.wav song.flac   # within 0.01% of flac -5
-./build/wav_to_flac --lpc-order 12 --lpc-stereo-search --lpc-windows 2 --partition-order 6 song.wav song.flac   # about flac -8's size
+./build/wav_to_flac -5 song.wav song.flac      # what flac does by default
+./build/wav_to_flac -5 --partition-order 6 song.wav song.flac   # level 5, adjusted
 ```
+
+### Compression Levels
+
+The levels take the LPC order, window subdivisions and Rice partition order of reference `flac`'s `-0` to `-8`. Two things differ. Every level picks the best of the four stereo channel assignments, where `flac` considers fewer at 0, 1, 3 and 4; and every level keeps blocks of 4096 samples, where `flac` uses 1152 at 0 to 2. That makes levels 0, 1 and 2 the same here.
+
+| Level | Equivalent options |
+| ----- | ------------------ |
+| 0, 1, 2 | `--partition-order 3` |
+| 3 | `--lpc-order 6 --partition-order 4` |
+| 4 | `--lpc-order 8 --partition-order 4` |
+| 5 | `--lpc-order 8 --lpc-stereo-search --partition-order 5` |
+| 6 | `--lpc-order 8 --lpc-stereo-search --lpc-windows 2 --partition-order 6` |
+| 7 | `--lpc-order 12 --lpc-stereo-search --lpc-windows 2 --partition-order 6` |
+| 8 | `--lpc-order 12 --lpc-stereo-search --lpc-windows 3 --partition-order 6` |
+
+Size relative to the WAV file and CPU time, MD5 included, for two minutes each of 18 music tracks (12 at 16 bits, 6 at 24) on an Apple M1 Max, against `flac` 1.5.0 at the same level:
+
+| Level | 16-bit | `flac` | 24-bit | `flac` |
+| ----- | ------ | ------ | ------ | ------ |
+| 0 | 57.51%, 1.0 s | 59.35%, 1.5 s | 63.85%, 1.4 s | 64.82%, 1.9 s |
+| 1 | 57.51%, 1.0 s | 57.84%, 1.6 s | 63.85%, 1.4 s | 64.14%, 1.9 s |
+| 2 | 57.51%, 1.0 s | 57.65%, 1.9 s | 63.85%, 1.4 s | 64.01%, 2.3 s |
+| 3 | 54.66%, 1.3 s | 56.31%, 1.7 s | 59.21%, 1.9 s | 59.85%, 2.1 s |
+| 4 | 54.46%, 1.3 s | 54.67%, 1.8 s | 57.97%, 2.0 s | 58.02%, 2.2 s |
+| 5 | 54.37%, 1.5 s | 54.41%, 2.5 s | 57.90%, 2.2 s | 57.91%, 2.8 s |
+| 6 | 54.28%, 2.2 s | 54.33%, 3.3 s | 57.85%, 3.2 s | 57.86%, 3.8 s |
+| 7 | 54.10%, 2.4 s | 54.15%, 3.4 s | 56.77%, 3.5 s | 56.81%, 4.3 s |
+| 8 | 54.08%, 3.2 s | 54.12%, 5.2 s | 56.70%, 4.8 s | 56.69%, 7.3 s |
+
+The library has no levels: a program sets the matching `FLACEncoderOptions` fields itself.
 
 WAV data is already in the encoder's packed byte layout, so the program reads one block at a time straight into `encode()` and passes the short remainder to `finish()`. It then seeks back and rewrites the stream header, so STREAMINFO carries the total sample count, the frame size range and the MD5 signature. The library leaves the MD5 to its caller; the program computes it with the `md5.h` it shares with `flac_to_wav`. It prints encode stats and, for stereo input, how many frames used each channel assignment.
 

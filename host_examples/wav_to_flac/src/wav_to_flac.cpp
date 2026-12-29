@@ -256,12 +256,40 @@ struct Args {
     const char* output_file = nullptr;
 };
 
+// What reference flac's -0 to -8 set: LPC order (0 is off), window subdivisions and Rice partition
+// order. The stereo search stands in for its full stereo choice. The rest cannot follow flac: a
+// frame always takes the best of the four channel assignments, where flac's lower levels skip
+// some, and every level keeps the block size, where -0 to -2 use 1152 (larger for no speed here).
+struct Level {
+    uint8_t lpc_order;
+    bool lpc_stereo_search;
+    uint8_t lpc_window_subdivisions;
+    uint8_t max_rice_partition_order;
+};
+constexpr Level LEVELS[] = {
+    {0, false, 1, 3}, {0, false, 1, 3}, {0, false, 1, 3}, {6, false, 1, 4}, {8, false, 1, 4},
+    {8, true, 1, 5},  {8, true, 2, 6},  {12, true, 2, 6}, {12, true, 3, 6},
+};
+constexpr char MAX_LEVEL_DIGIT = '0' + (sizeof(LEVELS) / sizeof(LEVELS[0])) - 1;
+
+// Replaces every option a level sets, whatever came before it
+void apply_level(const Level& level, Args& args) {
+    args.lpc = level.lpc_order != 0;
+    args.max_lpc_order = args.lpc ? level.lpc_order : FLACEncoderOptions{}.max_lpc_order;
+    args.lpc_stereo_search = level.lpc_stereo_search;
+    args.lpc_window_subdivisions = level.lpc_window_subdivisions;
+    args.max_rice_partition_order = level.max_rice_partition_order;
+}
+
 // Returns true on success, false on error (error messages already printed)
 bool parse_args(int argc, const char* const argv[], Args& args) {
     int arg_idx = 1;
     while (arg_idx < argc) {
         const char* arg = argv[arg_idx];
-        if (std::strcmp(arg, "--block-size") == 0) {
+        if (arg[0] == '-' && arg[1] >= '0' && arg[1] <= MAX_LEVEL_DIGIT && arg[2] == '\0') {
+            apply_level(LEVELS[arg[1] - '0'], args);
+            arg_idx += 1;
+        } else if (std::strcmp(arg, "--block-size") == 0) {
             if (arg_idx + 1 >= argc) {
                 std::fprintf(stderr, "Error: --block-size requires a value\n");
                 return false;
@@ -342,11 +370,12 @@ bool parse_args(int argc, const char* const argv[], Args& args) {
     }
 
     if (argc - arg_idx != 2) {
-        std::fprintf(stderr,
-                     "Usage: %s [--block-size N] [--lpc] [--lpc-order N] [--lpc-stereo-search] "
-                     "[--lpc-windows N] [--partition-order N] [--no-wasted-bits] <input.wav> "
-                     "<output.flac>\n",
-                     argv[0]);
+        std::fprintf(
+            stderr,
+            "Usage: %s [-0 ... -8] [--block-size N] [--lpc] [--lpc-order N] [--lpc-stereo-search] "
+            "[--lpc-windows N] [--partition-order N] [--no-wasted-bits] <input.wav> "
+            "<output.flac>\n",
+            argv[0]);
         return false;
     }
 
