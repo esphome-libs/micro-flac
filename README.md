@@ -292,6 +292,26 @@ Every call returns `FLACEncoderResult`: non-negative values are success/informat
 
 `get_max_output_bytes()` is a hard upper bound on `bytes_written`: the size of the header or frame any call produces. A call may also change the rest of the `output_size_bytes` it was given, so only the first `bytes_written` bytes are meaningful. A call with a frame to write checks the output size first and returns `FLAC_ENCODER_ERROR_OUTPUT_BUFFER_TOO_SMALL` without touching `output` if it is smaller. The bound holds for every input because a FIXED or LPC subframe is written only when it is provably smaller than VERBATIM.
 
+### Library Version
+
+`micro_flac/version.h`, which both the decoder's and the encoder's header include, gives the library's version for checks at compile time:
+
+| Macro | Description |
+| ----- | ----------- |
+| `MICRO_FLAC_VERSION` | String, such as `"0.6.0"` |
+| `MICRO_FLAC_VERSION_MAJOR`, `_MINOR`, `_PATCH` | The three numbers |
+| `MICRO_FLAC_VERSION_NUM` | The version as one number, to compare with `MICRO_FLAC_VERSION_VAL(major, minor, patch)`, whose parts must each be below 256 |
+
+Releases before 0.6.0 define none of these. To support them too, put the comparison inside an `#ifdef` of its own. Joining the two with `defined(...) &&` does not compile there, as `MICRO_FLAC_VERSION_VAL` is missing too.
+
+```cpp
+#ifdef MICRO_FLAC_VERSION_NUM
+#if MICRO_FLAC_VERSION_NUM >= MICRO_FLAC_VERSION_VAL(0, 7, 0)
+// 0.7.0 or later
+#endif
+#endif
+```
+
 ## Configuration
 
 Configure via ESP-IDF menuconfig (`Component config → microFLAC`) or compile flags. Host CMake builds take the same feature switches as options (`-DMICRO_FLAC_ENABLE_OGG=OFF`, `-DMICRO_FLAC_ENCODER_ENABLE_LPC=OFF`, `-DMICRO_FLAC_ENCODER_ENABLE_LPC_WINDOW_SEARCH=OFF`, `-DMICRO_FLAC_ENCODER_ENABLE_RICE_PARTITIONS=OFF`, `-DMICRO_FLAC_ENABLE_X86_AVX2=OFF`).

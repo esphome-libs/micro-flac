@@ -22,6 +22,7 @@
 #pragma once
 
 #include "micro_flac/pcm_format.h"
+#include "micro_flac/version.h"  // IWYU pragma: export
 
 #include <cstddef>
 #include <cstdint>

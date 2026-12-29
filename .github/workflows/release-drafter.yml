@@ -37,6 +37,12 @@ jobs:
           sed -i "s/\"version\": .*/\"version\": \"${{ steps.drafter.outputs.resolved_version }}\",/g" library.json
           sed -i "s/version: .*/version: \"${{ steps.drafter.outputs.resolved_version }}\"/g" idf_component.yml
           sed -i "s/project(micro_flac VERSION .* LANGUAGES/project(micro_flac VERSION ${{ steps.drafter.outputs.resolved_version }} LANGUAGES/g" CMakeLists.txt
+          IFS=. read -r major minor patch <<< "${{ steps.drafter.outputs.resolved_version }}"
+          sed -i -E \
+            -e "s/^(#define MICRO_FLAC_VERSION_MAJOR) .*/\1 $major/" \
+            -e "s/^(#define MICRO_FLAC_VERSION_MINOR) .*/\1 $minor/" \
+            -e "s/^(#define MICRO_FLAC_VERSION_PATCH) .*/\1 $patch/" \
+            include/micro_flac/version.h
 
       - name: Commit changes
         run: |
