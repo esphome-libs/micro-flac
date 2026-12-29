@@ -130,7 +130,7 @@ The other cases on the same module, built with `-DBENCHMARK_SECONDS=10` (the cli
   8ch 24b LPC-8 4096      20805.50          1.0x       1.697      1.767x
 ```
 
-Compiling the LPC window search in, as this benchmark does, slows the S3's 16-bit LPC-8 cases by 0.5-3% even where they don't use it; `CONFIG_MICRO_FLAC_ENCODER_ENABLE_LPC_WINDOW_SEARCH=n` measures ESP-IDF's default configuration, and the "w2" and "w3" cases then run without the search.
+This benchmark compiles the LPC window search in, which shifts the S3's LPC cases by up to about 3% either way even where they don't use it: the extra code changes where the hot loops land in the instruction cache. `CONFIG_MICRO_FLAC_ENCODER_ENABLE_LPC_WINDOW_SEARCH=n` measures ESP-IDF's default configuration, and the "w2" and "w3" cases then run without the search.
 
 LPC above 16 bits and the 32-bit cases have no kernels: only their Rice coding, and at 24 bits the fixed predictors, are faster. The 8-channel 24-bit case at block size 4096 is slow because its 98 KB block of input no longer fits the 64 KB data cache and every channel walks the whole block in PSRAM.
 
