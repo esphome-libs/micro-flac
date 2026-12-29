@@ -394,6 +394,8 @@ On a host the encoder can trade time for size as reference `flac -8` does. Two m
 | `lpc_window_subdivisions` 3 | 54.08% | 3.2 s | 5.0 s | 56.70% | 4.8 s | 8.8 s |
 | `flac -8` | 54.12% | 5.0 s | 9.4 s | 56.69% | 7.2 s | 15.1 s |
 
+`wav_to_flac` also takes `flac`'s levels `-0` to `-8`; [its README](host_examples/wav_to_flac/README.md#compression-levels) compares the two at each.
+
 On x86-64 the encoder's loops run in AVX2 where the processor has it, as in the i5 columns above. The same tracks on the i5 with and without those kernels:
 
 | Settings | 16-bit AVX2 | 16-bit C++ | 24-bit AVX2 | 24-bit C++ |

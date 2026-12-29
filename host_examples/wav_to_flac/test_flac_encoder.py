@@ -21,6 +21,8 @@ WAV sources and block-size configurations, then verifies each encoded file:
      (RFC 9639 SS9.2.7.3), recomputed from the source samples with each
      subframe's predictor from `flac -a` (skipped with a note if the flac CLI
      is missing). Decoders wrap, so no round trip catches a breach.
+  8. A compression level (-0 to -8) writes the same bytes as the options it
+     stands for.
 
 The stereo-estimation sanity check (L == R input must compress far better
 than forced independent coding) lives in test_encoder_config, which can reach
@@ -71,6 +73,24 @@ DECODED_DIR = RESULTS_DIR / "decoded"
 SAMPLE_RATE = 44100
 DEFAULT_ENCODER_BLOCK_SIZE = 4096  # wav_to_flac's default --block-size
 DEFAULT_BLOCK_SIZES = [16, 192, 256, 1000, 4096, 4608]
+
+# The options each of wav_to_flac's compression levels stands for, as its README lists them
+LEVEL_OPTIONS = {
+    "-0": "--block-size 1152 --partition-order 3",
+    "-1": "--block-size 1152 --partition-order 3",
+    "-2": "--block-size 1152 --partition-order 3",
+    "-3": "--lpc-order 6 --partition-order 4",
+    "-4": "--lpc-order 8 --partition-order 4",
+    "-5": "--lpc-order 8 --lpc-stereo-search --partition-order 5",
+    "-6": "--lpc-order 8 --lpc-stereo-search --lpc-windows 2 --partition-order 6",
+    "-7": "--lpc-order 12 --lpc-stereo-search --lpc-windows 2 --partition-order 6",
+    "-8": "--lpc-order 12 --lpc-stereo-search --lpc-windows 3 --partition-order 6",
+    # Options after a level adjust it, and a level replaces the ones before it
+    "-8 --lpc-windows 1 --partition-order 2":
+        "--lpc-order 12 --lpc-stereo-search --partition-order 2",
+    "--block-size 192 --lpc-order 12 --lpc-stereo-search --lpc-windows 3 -2":
+        "--block-size 1152 --partition-order 3",
+}
 
 RNG_SEED = 20260721  # fixed, for reproducibility across runs
 
@@ -791,10 +811,11 @@ def check_residual_limit(flac_path, source):
     return None
 
 
-def run_case(source, extra_args, tag, block_size=None):
+def run_case(source, extra_args, tag, block_size=None, same_as=None):
     """Encode `source` with wav_to_flac using `extra_args`, then run every
     applicable check against the result. `block_size` is the literal
-    --block-size value passed, or None when wav_to_flac's default was used."""
+    --block-size value passed, or None when wav_to_flac's default was used.
+    `same_as` are options that must encode to the same bytes, or None."""
     name = f"{source.name}__{tag}"
     result = CaseResult(name, source.name)
     result.args_desc = " ".join(extra_args) if extra_args else "(default)"
@@ -887,6 +908,13 @@ def run_case(source, extra_args, tag, block_size=None):
 
     # Aggregate
     problems = []
+    # Check 8: a compression level against its options
+    if same_as is not None:
+        same_path = ENCODED_DIR / f"{safe_name(name)}_same.flac"
+        cmd = f'"{WAV_TO_FLAC}" {" ".join(same_as)} "{source.wav_path}" "{same_path}"'
+        ok, _, _ = run_command(cmd, timeout=180)
+        if not ok or same_path.read_bytes() != flac_path.read_bytes():
+            problems.append(f"output differs from {' '.join(same_as)}")
     if not result.our_pcm_match:
         problems.append("our-decoder PCM mismatch")
     elif not result.our_md5_ok:
@@ -1178,8 +1206,8 @@ def main():
     def section(title):
         events.append(("print", f"\n{'=' * 40}\n{title}\n{'=' * 40}"))
 
-    def case(indent, label, source, case_args, tag, block_size):
-        events.append(("case", indent, label, source, case_args, tag, block_size))
+    def case(indent, label, source, case_args, tag, block_size, same_as=None):
+        events.append(("case", indent, label, source, case_args, tag, block_size, same_as))
 
     section("BLOCK-SIZE MATRIX")
     for source in all_matrix_sources:
@@ -1247,6 +1275,18 @@ def main():
             case("  ", f"{source.name} ({source.channels}ch, {source.bits}-bit)"
                  " --lpc-stereo-search --partition-order 6", source, depth_args, "part_bs4096", 4096)
 
+    # ------------------------------------------------------------------
+    # Compression levels (-0 to -8)
+    # ------------------------------------------------------------------
+    section("COMPRESSION LEVELS")
+    # Every option of every level changes this file's output; most of the others miss one
+    telling = [source for source in real_sources if "all_fixed_orders" in source.name]
+    for source in telling or synthetic_sources:
+        for level_args, options in LEVEL_OPTIONS.items():
+            case("  ", f"{source.name} {level_args}", source, level_args.split(),
+                 "level" + "".join(level_args.split()), 1152 if "1152" in options else 4096,
+                 options.split())
+
     cases = [event for event in events if event[0] == "case"]
     # run_case() names its files after the source and tag: running at once, two cases
     # sharing a name would overwrite each other's
@@ -1255,7 +1295,8 @@ def main():
     if duplicates:
         print(f"Error: cases share output names: {', '.join(duplicates)}")
         return 1
-    results = run_parallel(lambda c: run_case(c[3], c[4], c[5], block_size=c[6]), cases,
+    results = run_parallel(lambda c: run_case(c[3], c[4], c[5], block_size=c[6], same_as=c[7]),
+                           cases,
                            path_of=lambda c: c[3].wav_path)
     all_results = []
     for event in events:
