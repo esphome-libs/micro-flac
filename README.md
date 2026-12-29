@@ -407,7 +407,7 @@ On x86-64 the encoder's loops run in AVX2 where the processor has it, as in the 
 
 | Allocation | Size | Notes |
 | ---------- | ---- | ----- |
-| Decoder object | ~340 bytes | Stack or heap |
+| Decoder object | ~340 bytes | Stack or heap. A task that only runs `decode()` peaks at about 1.1 KB of stack on the ESP32 and 1.4 KB on the ESP32-S3, including the task's own 0.3-0.5 KB (measured in QEMU over the conformance files, with chunked, small-buffer and damaged input) |
 | Decoder frame buffer | `max_block_size × channels × bytes_per_sample` | 16 KB for 16-bit stereo in blocks of 4096. Placed by the memory preference; kept across `reset()`, reallocated only when a later stream needs more |
 | Decoder working buffer | Up to 2.1 KB; 4.3 KB for 32-bit joint stereo | Prefers internal RAM, falls back to PSRAM; "PSRAM only" and "Internal RAM only" apply to it too |
 | Metadata blocks | Variable | Configurable per type |
@@ -417,6 +417,8 @@ On x86-64 the encoder's loops run in AVX2 where the processor has it, as in the 
 | Encoder input | One block (`get_input_block_bytes()`) | The caller's buffer, unpacked a chunk at a time |
 
 **PSRAM is recommended** for the decoder's block samples buffer to conserve internal RAM.
+
+**Flash:** with the default options, a firmware that only decodes links about 32 KB of the library on the ESP32 and ESP32-S3 and 36 KB on the ESP32-P4. One that decodes and encodes links about 88 KB on the ESP32-S3 and 97 KB on the ESP32-P4.
 
 ## Testing
 

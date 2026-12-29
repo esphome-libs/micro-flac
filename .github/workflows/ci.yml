@@ -447,6 +447,8 @@ jobs:
       # Relative to the workspace, so the cache action and the build agree on it: inside a job
       # container, github.workspace names the host's path rather than the container's.
       CCACHE_REL_DIR: .ccache
+      # The library's size in the last main build, kept in the same cache entry
+      SIZE_REL_DIR: .library-size
       # Keyed on the full build name: variants of one target (_24bit, _rev1) configure ESP-IDF
       # differently, so they keep their own entries.
       CCACHE_KEY_PREFIX: ccache-idf-${{ matrix.idf }}-${{ matrix.example }}-${{ matrix.build }}-
@@ -466,7 +468,9 @@ jobs:
       - name: Restore ccache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ${{ env.CCACHE_REL_DIR }}
+          path: |
+            ${{ env.CCACHE_REL_DIR }}
+            ${{ env.SIZE_REL_DIR }}
           key: ${{ env.CCACHE_KEY_PREFIX }}${{ github.sha }}
           restore-keys: ${{ env.CCACHE_KEY_PREFIX }}
 
@@ -475,6 +479,7 @@ jobs:
         env:
           EXAMPLE: ${{ matrix.example }}
           BUILD: ${{ matrix.build }}
+          SIZE_TITLE: Library size, ${{ matrix.example }}, ${{ matrix.build }}, ESP-IDF ${{ matrix.idf }}
         run: |
           export CCACHE_DIR="${PWD}/${CCACHE_REL_DIR}"
           . "$IDF_PATH/export.sh"
@@ -484,6 +489,12 @@ jobs:
           if [[ "$BUILD" == *_24bit* ]]; then extra+=(-DBENCHMARK_INCLUDE_24BIT=ON); fi
           if [[ "$BUILD" == *_rev1* ]]; then extra+=("-DSDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.defaults.esp32p4_rev1"); fi
           idf.py -B "build/$BUILD" -DSDKCONFIG="build/$BUILD/sdkconfig" -DMICRO_FLAC_STRICT_WARNINGS=ON "${extra[@]}" set-target "${BUILD%%_*}" build
+          # Adds the library's flash size, and the change from main, to the job summary. The test
+          # apps link code no consumer does, so their sizes say nothing.
+          if [[ "$EXAMPLE" == *_benchmark ]]; then
+            python ../../script/library_size.py "build/$BUILD/$EXAMPLE.map" --title "$SIZE_TITLE" \
+              --baseline "../../${SIZE_REL_DIR}/size.json"
+          fi
           ccache --show-stats
           # ccache refreshes an entry's timestamp on every hit, so this drops what the build no
           # longer uses, keeping the saved entry from growing with each ESP-IDF or source change.
@@ -493,7 +504,9 @@ jobs:
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ${{ env.CCACHE_REL_DIR }}
+          path: |
+            ${{ env.CCACHE_REL_DIR }}
+            ${{ env.SIZE_REL_DIR }}
           key: ${{ env.CCACHE_KEY_PREFIX }}${{ github.sha }}
 
   # Single aggregating status for branch protection: require only "CI success" instead of every job.

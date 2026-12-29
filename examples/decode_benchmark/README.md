@@ -168,7 +168,7 @@ Performance varies based on:
 - CPU frequency: 240 MHz
 - Watchdogs disabled (for accurate timing)
 - PSRAM enabled (for boards with PSRAM)
-- Main task stack: 8KB
+- Main task stack: 10KB
 - Log level: WARN (reduced overhead)
 
 ### ESP32 flash and PSRAM clocks

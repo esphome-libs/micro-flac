@@ -21,6 +21,15 @@ fi
 
 cd "$ROOT_DIR"
 
+# Skip every directory git ignores: build output and local development folders.
+# Without the ./, a name would also match directories above the checkout.
+IGNORED=()
+while IFS= read -r -d '' path; do
+    if [[ "$path" == */ ]]; then
+        IGNORED+=(-i "./${path%/}")
+    fi
+done < <(git ls-files -z --others --ignored --exclude-standard --directory)
+
 # Suppressions:
 #   lib/micro-ogg-demuxer -- submodule, not linted here (matches clang-tidy exclusions)
 #   useStlAlgorithm -- raw loops are often clearer; stylistic nag
@@ -42,20 +51,7 @@ cppcheck \
     --suppress='*:lib/micro-ogg-demuxer/*' \
     --suppress=useStlAlgorithm \
     --suppress='functionStatic:include/micro_flac/*' \
-    -i build \
-    -i host_examples/flac_to_wav/build \
-    -i host_examples/wav_to_flac/build \
-    -i tests/regression/build \
-    -i tests/encoder/build \
-    -i tests/fuzz/build-libfuzzer \
-    -i tests/fuzz/build-standalone \
-    -i tests/fuzz/build-cov \
-    -i examples/decode_benchmark/.pio \
-    -i examples/encode_benchmark/.pio \
-    -i examples/test_lpc_asm/.pio \
-    -i examples/decode_benchmark/build \
-    -i examples/encode_benchmark/build \
-    -i examples/test_lpc_asm/build \
+    "${IGNORED[@]}" \
     -I include \
     -I src \
     -I lib/micro-ogg-demuxer/include \
