@@ -614,7 +614,7 @@ private:
     enum class ContainerType : uint8_t { UNKNOWN, NATIVE_FLAC, OGG_FLAC };
 
     /// @brief Decode phase state machine
-    enum class DecodePhase : uint8_t { DETECT_CONTAINER, HEADER, AUDIO, DONE, ERROR };
+    enum class DecodePhase : uint8_t { DETECT_CONTAINER, HEADER, AUDIO, ERROR };
 
     /// @brief Decode stage for incremental streaming state machine
     enum class FrameDecodeStage : uint8_t {
@@ -791,6 +791,10 @@ private:
 
     /// @brief Process frame header phase (accumulation, parsing, and initial decode attempt)
     FLACDecoderResult decode_frame_header_phase(const uint8_t* buffer, size_t buffer_length);
+
+    /// @brief Give up on the current frame header: record the call's consumed bytes, reset the
+    /// frame state and return `result`
+    FLACDecoderResult reject_frame_header(size_t consumed, FLACDecoderResult result);
 
     /// @brief Process subframe decode phase (resume from previous call)
     FLACDecoderResult decode_frame_subframe_phase(const uint8_t* buffer, size_t buffer_length);
