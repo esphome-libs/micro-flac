@@ -22,10 +22,9 @@
 //      bytes_consumed lands exactly at the next frame's first byte, so a
 //      caller following the documented recovery contract (advance by
 //      bytes_consumed, retry) loses only the corrupted frame. An error in
-//      a subframe reports the bytes up to the failing one, and at most the
-//      bit reader's read-ahead past it. Regression test for subframe and
-//      footer errors that left the frame header's bytes out of
-//      bytes_consumed.
+//      a subframe reports the bytes up to the failing one, whatever the
+//      input chunks. Regression test for subframe and footer errors that
+//      left the frame header's bytes out of bytes_consumed.
 //   3. Frames with a malformed coded frame number (invalid 0xFF leading
 //      byte, invalid continuation byte, or the 7-byte sample-number form
 //      inside a fixed-block-size stream) must be rejected even though their
@@ -331,9 +330,8 @@ void test_subframe_error_position(size_t chunk_size) {
            run.errors.empty() ? 0 : static_cast<int>(run.errors[0]), chunk_size);
     if (!run.errors.empty()) {
         const size_t pos = run.error_resume_positions[0];
-        EXPECT(pos >= failing_end && pos < failing_end + sizeof(micro_flac::bit_buffer_t),
-               "error at %zu, the failing byte ends at %zu (chunk %zu)", pos, failing_end,
-               chunk_size);
+        EXPECT(pos == failing_end, "error at %zu, the failing byte ends at %zu (chunk %zu)", pos,
+               failing_end, chunk_size);
     }
 }
 

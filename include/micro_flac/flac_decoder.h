@@ -386,8 +386,8 @@ public:
     ///       bytes_consumed at the end of that header, and the resync that follows steps
     ///       through the frame's remaining bytes 5 at a time, so it can step over the next
     ///       frame's start and lose that frame too. So can an error found in a subframe, which
-    ///       leaves bytes_consumed up to a few bytes past the one that shows it. A CRC-16
-    ///       mismatch leaves it at the next frame. In Ogg FLAC, the
+    ///       leaves bytes_consumed right after the byte that shows it. A CRC-16 mismatch leaves
+    ///       it at the next frame. In Ogg FLAC, the
     ///       following calls skip the rest of a failed frame's packet and decode the next one, so
     ///       advance by bytes_consumed and no further. Bytes after the frame in its packet are an
     ///       error too: the frame is output first, whole, then one call returns
@@ -780,12 +780,9 @@ private:
         /// @return false if the input ends first
         bool read_crc16(uint16_t& crc);
 
-        /// @brief Bytes of the input read so far, a partly read one included
+        /// @brief Bytes of the input read so far, a partly read one included but not the bytes
+        ///        that the bit reader has loaded ahead
         size_t get_bytes_read() const;
-        /// @brief The same with the bytes the bit reader has loaded ahead
-        size_t get_bytes_loaded() const {
-            return this->buffer_index_;
-        }
 
     private:
         /// @brief Substage within subframe decoding

@@ -406,11 +406,8 @@ FLAC_HOT FLACDecoderResult FLACDecoder::decode_frame(const uint8_t* buffer, size
             return ret;
         }
         if (ret != FLAC_DECODER_SUCCESS) {
-            // A failed candidate in the first-frame search: resume right after the byte
-            // where it failed, not after the read-ahead that the chunking decided
-            bytes_consumed += (this->decode_phase_ == DecodePhase::HEADER)
-                                  ? this->subframes_.get_bytes_read()
-                                  : this->subframes_.get_bytes_loaded();
+            // Resume right after the byte where it failed, whatever the input chunking
+            bytes_consumed += this->subframes_.get_bytes_read();
             return this->fail_frame(ret);
         }
 
