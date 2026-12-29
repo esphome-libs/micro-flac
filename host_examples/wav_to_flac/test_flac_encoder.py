@@ -76,9 +76,9 @@ DEFAULT_BLOCK_SIZES = [16, 192, 256, 1000, 4096, 4608]
 
 # The options each of wav_to_flac's compression levels stands for, as its README lists them
 LEVEL_OPTIONS = {
-    "-0": "--partition-order 3",
-    "-1": "--partition-order 3",
-    "-2": "--partition-order 3",
+    "-0": "--block-size 1152 --partition-order 3",
+    "-1": "--block-size 1152 --partition-order 3",
+    "-2": "--block-size 1152 --partition-order 3",
     "-3": "--lpc-order 6 --partition-order 4",
     "-4": "--lpc-order 8 --partition-order 4",
     "-5": "--lpc-order 8 --lpc-stereo-search --partition-order 5",
@@ -88,7 +88,8 @@ LEVEL_OPTIONS = {
     # Options after a level adjust it, and a level replaces the ones before it
     "-8 --lpc-windows 1 --partition-order 2":
         "--lpc-order 12 --lpc-stereo-search --partition-order 2",
-    "--lpc-order 12 --lpc-stereo-search --lpc-windows 3 -2": "--partition-order 3",
+    "--block-size 192 --lpc-order 12 --lpc-stereo-search --lpc-windows 3 -2":
+        "--block-size 1152 --partition-order 3",
 }
 
 RNG_SEED = 20260721  # fixed, for reproducibility across runs
@@ -1283,7 +1284,8 @@ def main():
     for source in telling or synthetic_sources:
         for level_args, options in LEVEL_OPTIONS.items():
             case("  ", f"{source.name} {level_args}", source, level_args.split(),
-                 "level" + "".join(level_args.split()), None, options.split())
+                 "level" + "".join(level_args.split()), 1152 if "1152" in options else 4096,
+                 options.split())
 
     cases = [event for event in events if event[0] == "case"]
     # run_case() names its files after the source and tag: running at once, two cases

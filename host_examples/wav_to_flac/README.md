@@ -69,11 +69,11 @@ cmake --build build
 
 ### Compression Levels
 
-The levels take the LPC order, window subdivisions and Rice partition order of reference `flac`'s `-0` to `-8`. Two things differ. Every level picks the best of the four stereo channel assignments, where `flac` considers fewer at 0, 1, 3 and 4; and every level keeps blocks of 4096 samples, where `flac` uses 1152 at 0 to 2. That makes levels 0, 1 and 2 the same here.
+The levels take the block size, LPC order, window subdivisions and Rice partition order of reference `flac`'s `-0` to `-8`. Only the stereo handling differs: every level picks the best of the four channel assignments, where `flac` considers fewer at 0, 1, 3 and 4. Nothing else separates `flac`'s levels 0, 1 and 2, so they are the same here.
 
 | Level | Equivalent options |
 | ----- | ------------------ |
-| 0, 1, 2 | `--partition-order 3` |
+| 0, 1, 2 | `--block-size 1152 --partition-order 3` |
 | 3 | `--lpc-order 6 --partition-order 4` |
 | 4 | `--lpc-order 8 --partition-order 4` |
 | 5 | `--lpc-order 8 --lpc-stereo-search --partition-order 5` |
@@ -85,9 +85,9 @@ Size relative to the WAV file and CPU time, MD5 included, for two minutes each o
 
 | Level | 16-bit | `flac` | 24-bit | `flac` |
 | ----- | ------ | ------ | ------ | ------ |
-| 0 | 57.51%, 1.0 s | 59.35%, 1.5 s | 63.85%, 1.4 s | 64.82%, 1.9 s |
-| 1 | 57.51%, 1.0 s | 57.84%, 1.6 s | 63.85%, 1.4 s | 64.14%, 1.9 s |
-| 2 | 57.51%, 1.0 s | 57.65%, 1.9 s | 63.85%, 1.4 s | 64.01%, 2.3 s |
+| 0 | 57.62%, 1.0 s | 59.35%, 1.5 s | 64.00%, 1.5 s | 64.82%, 1.9 s |
+| 1 | 57.62%, 1.0 s | 57.84%, 1.6 s | 64.00%, 1.5 s | 64.14%, 1.9 s |
+| 2 | 57.62%, 1.0 s | 57.65%, 1.9 s | 64.00%, 1.5 s | 64.01%, 2.3 s |
 | 3 | 54.66%, 1.3 s | 56.31%, 1.7 s | 59.21%, 1.9 s | 59.85%, 2.1 s |
 | 4 | 54.46%, 1.3 s | 54.67%, 1.8 s | 57.97%, 2.0 s | 58.02%, 2.2 s |
 | 5 | 54.37%, 1.5 s | 54.41%, 2.5 s | 57.90%, 2.2 s | 57.91%, 2.8 s |

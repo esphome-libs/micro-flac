@@ -256,24 +256,26 @@ struct Args {
     const char* output_file = nullptr;
 };
 
-// What reference flac's -0 to -8 set: LPC order (0 is off), window subdivisions and Rice partition
-// order. The stereo search stands in for its full stereo choice. The rest cannot follow flac: a
-// frame always takes the best of the four channel assignments, where flac's lower levels skip
-// some, and every level keeps the block size, where -0 to -2 use 1152 (larger for no speed here).
+// What reference flac's -0 to -8 set: block size, LPC order (0 is off), window subdivisions and
+// Rice partition order. The stereo search stands in for its full stereo choice; the levels where
+// flac skips some channel assignments cannot be followed, since a frame always takes the best one.
 struct Level {
+    uint32_t block_size;
     uint8_t lpc_order;
     bool lpc_stereo_search;
     uint8_t lpc_window_subdivisions;
     uint8_t max_rice_partition_order;
 };
 constexpr Level LEVELS[] = {
-    {0, false, 1, 3}, {0, false, 1, 3}, {0, false, 1, 3}, {6, false, 1, 4}, {8, false, 1, 4},
-    {8, true, 1, 5},  {8, true, 2, 6},  {12, true, 2, 6}, {12, true, 3, 6},
+    {1152, 0, false, 1, 3}, {1152, 0, false, 1, 3}, {1152, 0, false, 1, 3},
+    {4096, 6, false, 1, 4}, {4096, 8, false, 1, 4}, {4096, 8, true, 1, 5},
+    {4096, 8, true, 2, 6},  {4096, 12, true, 2, 6}, {4096, 12, true, 3, 6},
 };
 constexpr char MAX_LEVEL_DIGIT = '0' + (sizeof(LEVELS) / sizeof(LEVELS[0])) - 1;
 
 // Replaces every option a level sets, whatever came before it
 void apply_level(const Level& level, Args& args) {
+    args.block_size = level.block_size;
     args.lpc = level.lpc_order != 0;
     args.max_lpc_order = args.lpc ? level.lpc_order : FLACEncoderOptions{}.max_lpc_order;
     args.lpc_stereo_search = level.lpc_stereo_search;
