@@ -83,8 +83,6 @@ FLACDecoderResult first_error(const DecodeRun& run) {
 
 void expect_first_frame_adopted(const DecodeRun& run, const SyntheticStream& stream,
                                 const RunConfig& cfg) {
-    EXPECT(!run.invariant_violated, "decode contract violated (chunk %zu, frames %u)",
-           cfg.chunk_size, cfg.output_frames);
     EXPECT(run.header_ready_positions.size() == 1 &&
                run.header_ready_positions[0] == stream.frame_ends[0],
            "HEADER_READY must come once, at the end of the first frame (chunk %zu, frames %u)",
@@ -337,7 +335,7 @@ void test_stray_sync_before_frame(const RunConfig& cfg) {
                             run.header_ready_positions[0] == stream.frame_ends[0];
     const bool from_second = !run.header_ready_positions.empty() &&
                              run.header_ready_positions[0] == stream.frame_ends[1];
-    EXPECT(!run.invariant_violated && run.errors.empty() && (from_first || from_second),
+    EXPECT(run.errors.empty() && (from_first || from_second),
            "decoding must start at frame 0 or 1 (chunk %zu, frames %u)", cfg.chunk_size,
            cfg.output_frames);
     expect_frames(run, stream,

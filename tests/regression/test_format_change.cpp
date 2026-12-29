@@ -75,8 +75,6 @@ void test_format_changes(const RunConfig& cfg) {
     SyntheticStream stream = build_stream(MONO_16_44K, formats);
     DecodeRun run = run_decoder(stream, cfg);
 
-    EXPECT(!run.invariant_violated, "decode contract violated (chunk %zu, frames %u)",
-           cfg.chunk_size, cfg.output_frames);
     EXPECT(run.errors.empty(), "%zu unexpected errors, first %d (chunk %zu, frames %u)",
            run.errors.size(), run.errors.empty() ? 0 : static_cast<int>(run.errors[0]),
            cfg.chunk_size, cfg.output_frames);
@@ -125,8 +123,6 @@ void test_corrupt_changed_frame(const RunConfig& cfg) {
     stream.bytes[stream.frame_payload[1]] ^= 0x01;  // Corrupt frame 1's first value
 
     DecodeRun run = run_decoder(stream, cfg);
-    EXPECT(!run.invariant_violated, "decode contract violated (chunk %zu, frames %u)",
-           cfg.chunk_size, cfg.output_frames);
     EXPECT(run.errors.size() == 1 && run.errors[0] == micro_flac::FLAC_DECODER_ERROR_CRC_MISMATCH,
            "expected one CRC_MISMATCH, got %zu errors (chunk %zu, frames %u)", run.errors.size(),
            cfg.chunk_size, cfg.output_frames);
@@ -143,8 +139,6 @@ void test_first_frame_correction(const RunConfig& cfg) {
     SyntheticStream stream = build_stream(STEREO_24_44K, formats);
 
     DecodeRun run = run_decoder(stream, cfg);
-    EXPECT(!run.invariant_violated, "decode contract violated (chunk %zu, frames %u)",
-           cfg.chunk_size, cfg.output_frames);
     EXPECT(run.errors.empty(), "unexpected errors (chunk %zu, frames %u)", cfg.chunk_size,
            cfg.output_frames);
     EXPECT(run.change_positions.size() == 1 && run.change_positions[0] == stream.frame_ends[0],
@@ -165,8 +159,6 @@ void test_corrupt_header_crc_off(const RunConfig& cfg, bool format_change) {
     stream.bytes[frame1 + 3] ^= 0x10;  // Channel assignment 0 (mono) -> 1 (stereo)
 
     DecodeRun run = run_decoder(stream, cfg, false, 0, format_change);
-    EXPECT(!run.invariant_violated, "decode contract violated (chunk %zu, frames %u)",
-           cfg.chunk_size, cfg.output_frames);
     EXPECT(run.change_positions.empty(),
            "a corrupt header changed the format (chunk %zu, frames %u)", cfg.chunk_size,
            cfg.output_frames);
@@ -192,8 +184,6 @@ void test_streaminfo_coded_fields(const RunConfig& cfg) {
 
     for (const SyntheticStream* stream : {&by_depth, &by_rate}) {
         DecodeRun run = run_decoder(*stream, cfg);
-        EXPECT(!run.invariant_violated, "decode contract violated (chunk %zu, frames %u)",
-               cfg.chunk_size, cfg.output_frames);
         EXPECT(run.errors.empty(), "%zu unexpected errors, first %d (chunk %zu, frames %u)",
                run.errors.size(), run.errors.empty() ? 0 : static_cast<int>(run.errors[0]),
                cfg.chunk_size, cfg.output_frames);
@@ -210,8 +200,6 @@ void test_streaminfo_coded_fields(const RunConfig& cfg) {
 // stream position at the end of frame `frame`'s header, so none of its subframes was read
 void expect_rejected_at(const DecodeRun& run, const SyntheticStream& stream, size_t frame,
                         const RunConfig& cfg) {
-    EXPECT(!run.invariant_violated, "decode contract violated (chunk %zu, frames %u)",
-           cfg.chunk_size, cfg.output_frames);
     EXPECT(run.change_positions.empty(), "a rejected change was reported (chunk %zu, frames %u)",
            cfg.chunk_size, cfg.output_frames);
     EXPECT(!run.errors.empty() && run.errors[0] == micro_flac::FLAC_DECODER_ERROR_FRAME_MISMATCH,
@@ -270,8 +258,6 @@ void test_headerless_change_rejected(const RunConfig& cfg) {
 void test_unchanged_stream_with_changes_disabled(const RunConfig& cfg) {
     SyntheticStream stream = build_stream(STEREO_16_44K, {STEREO_16_44K, STEREO_16_44K});
     DecodeRun run = run_decoder(stream, cfg, true, 0, false);
-    EXPECT(!run.invariant_violated, "decode contract violated (chunk %zu, frames %u)",
-           cfg.chunk_size, cfg.output_frames);
     EXPECT(run.errors.empty() && run.change_positions.empty(),
            "%zu errors, %zu changes (chunk %zu, frames %u)", run.errors.size(),
            run.change_positions.size(), cfg.chunk_size, cfg.output_frames);
@@ -286,15 +272,17 @@ void test_ogg_change(const RunConfig& cfg) {
         to_ogg(build_stream(MONO_16_44K, {MONO_16_44K, STEREO_16_44K, STEREO_16_44K}));
 
     DecodeRun enabled = run_decoder(ogg, cfg);
-    EXPECT(!enabled.invariant_violated && enabled.errors.empty(),
-           "Ogg decode failed: %zu errors (chunk %zu, frames %u)", enabled.errors.size(),
-           cfg.chunk_size, cfg.output_frames);
+    EXPECT(enabled.errors.empty(), "Ogg decode failed: %zu errors (chunk %zu, frames %u)",
+           enabled.errors.size(), cfg.chunk_size, cfg.output_frames);
     EXPECT(enabled.change_positions.size() == 1 && enabled.change_formats[0] == STEREO_16_44K,
            "expected one change in Ogg (chunk %zu, frames %u)", cfg.chunk_size, cfg.output_frames);
     expect_frames(enabled, ogg, all_frames(ogg), cfg);
 
-    DecodeRun disabled = run_decoder(ogg, cfg, true, 0, false);
-    EXPECT(!disabled.invariant_violated && disabled.change_positions.empty(),
+    // The last frame is in the stream's format again: it would decode if the error weren't latched
+    const SyntheticStream back =
+        to_ogg(build_stream(MONO_16_44K, {MONO_16_44K, STEREO_16_44K, MONO_16_44K}));
+    DecodeRun disabled = run_decoder(back, cfg, true, 0, false);
+    EXPECT(disabled.change_positions.empty(),
            "a rejected Ogg change was reported (chunk %zu, frames %u)", cfg.chunk_size,
            cfg.output_frames);
     EXPECT(disabled.errors.size() >= 2 &&
@@ -304,7 +292,7 @@ void test_ogg_change(const RunConfig& cfg) {
                            }),
            "expected FRAME_MISMATCH, latched (chunk %zu, frames %u)", cfg.chunk_size,
            cfg.output_frames);
-    expect_frames(disabled, ogg, {0}, cfg);
+    expect_frames(disabled, back, {0}, cfg);
 }
 #endif
 

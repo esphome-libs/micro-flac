@@ -41,13 +41,11 @@
 #endif
 #endif
 
-#ifndef MICRO_FLAC_DISABLE_OGG
-namespace micro_ogg {
-class OggDemuxer;
-}
-#endif
-
 namespace micro_flac {
+
+#ifndef MICRO_FLAC_DISABLE_OGG
+class OggReader;
+#endif
 
 // ============================================================================
 // Bit Buffer Configuration
@@ -619,9 +617,6 @@ private:
     // Private Types
     // ========================================
 
-    /// @brief Container type for auto-detection
-    enum class ContainerType : uint8_t { UNKNOWN, NATIVE_FLAC, OGG_FLAC };
-
     /// @brief Decode phase state machine
     enum class DecodePhase : uint8_t { DETECT_CONTAINER, HEADER, AUDIO, ERROR };
 
@@ -806,10 +801,6 @@ private:
     FLACDecoderResult decode_ogg(const uint8_t* input, size_t input_len, uint8_t* output,
                                  size_t output_size, size_t& bytes_consumed,
                                  size_t& samples_decoded, bool output_32bit);
-
-    /// @brief At the end of an Ogg packet, drop a frame that hasn't finished decoding
-    /// @return Whether there was one
-    bool drop_unfinished_frame();
 #endif
 
     FLACDecoderResult decode_frame(const uint8_t* buffer, size_t buffer_length,
@@ -1004,7 +995,6 @@ private:
     bool search_allocation_failed_{false};  // A candidate's sample buffers couldn't be allocated
 
     // Container detection state
-    ContainerType container_type_{ContainerType::UNKNOWN};
     DecodePhase decode_phase_{DecodePhase::DETECT_CONTAINER};
     FLACDecoderResult latched_error_{FLAC_DECODER_SUCCESS};  // Stored error for ERROR phase
 
@@ -1019,14 +1009,7 @@ private:
     bool detect_buffer_fed_{false};  // find_first_frame() has scanned detect_buffer_
 
 #ifndef MICRO_FLAC_DISABLE_OGG
-    // Ogg state
-    std::unique_ptr<micro_ogg::OggDemuxer> ogg_demuxer_;
-    uint8_t ogg_bos_prefix_consumed_{0};  // 0-9 tracks BOS prefix validation progress
-    bool ogg_bos_processed_{false};
-    bool ogg_eos_seen_{false};        // EOS flag from demuxer
-    bool ogg_frame_done_{false};      // Skip the rest of the packet: its frame decoded or failed
-    bool ogg_extra_reported_{false};  // The packet's error has been returned
-    size_t ogg_unread_bytes_{0};      // Extra bytes the demuxer has passed but the caller holds
+    std::unique_ptr<OggReader> ogg_reader_;  // Only an Ogg stream has one
 #endif
 
     // Metadata: the header's reader, the stored blocks and their size limits

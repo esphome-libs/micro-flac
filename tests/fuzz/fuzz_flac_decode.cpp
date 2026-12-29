@@ -109,8 +109,8 @@ static uint32_t ctrl_to_meta_size(uint8_t b) {
 
 // One streaming pass: feed `payload` to `decoder` in control-byte-sized chunks,
 // asserting the Tier 1 oracle on every decode. Factored out so it can run twice
-// across a reset() to cover the re-stream path (block buffer free+realloc, Ogg
-// demuxer free+realloc, second HEADER_READY) that a single pass misses.
+// across a reset() to cover the re-stream path (sample buffers kept, Ogg reader
+// free+realloc, second HEADER_READY) that a single pass misses.
 // `out8`/`out32` grow once HEADER_READY sizes them and are reused across passes.
 //
 // cfg-derived knobs:
@@ -368,8 +368,8 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
 
     if (replay) {
         // Replay the same payload across a reset() to drive the re-stream path. CRC
-        // and metadata configuration are preserved across reset(); the block buffer
-        // and any Ogg demuxer are freed and re-allocated. Decoding format changes
+        // and metadata configuration and the sample buffers are kept across reset(); any
+        // Ogg reader is freed and re-allocated. Decoding format changes
         // (off by default, rejected with FRAME_MISMATCH) drives that path on the same
         // inputs.
         decoder.reset();
