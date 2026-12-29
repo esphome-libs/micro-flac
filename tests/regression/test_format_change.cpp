@@ -293,7 +293,10 @@ void test_ogg_change(const RunConfig& cfg) {
            "expected one change in Ogg (chunk %zu, frames %u)", cfg.chunk_size, cfg.output_frames);
     expect_frames(enabled, ogg, all_frames(ogg), cfg);
 
-    DecodeRun disabled = run_decoder(ogg, cfg, true, 0, false);
+    // The last frame is in the stream's format again: it would decode if the error weren't latched
+    const SyntheticStream back =
+        to_ogg(build_stream(MONO_16_44K, {MONO_16_44K, STEREO_16_44K, MONO_16_44K}));
+    DecodeRun disabled = run_decoder(back, cfg, true, 0, false);
     EXPECT(!disabled.invariant_violated && disabled.change_positions.empty(),
            "a rejected Ogg change was reported (chunk %zu, frames %u)", cfg.chunk_size,
            cfg.output_frames);
@@ -304,7 +307,7 @@ void test_ogg_change(const RunConfig& cfg) {
                            }),
            "expected FRAME_MISMATCH, latched (chunk %zu, frames %u)", cfg.chunk_size,
            cfg.output_frames);
-    expect_frames(disabled, ogg, {0}, cfg);
+    expect_frames(disabled, back, {0}, cfg);
 }
 #endif
 

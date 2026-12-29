@@ -370,6 +370,11 @@ inline DecodeRun run_decoder(FLACDecoder& decoder, const SyntheticStream& stream
                          result != micro_flac::FLAC_DECODER_ERROR_OUTPUT_TOO_SMALL)
                             ? stalled_calls + 1
                             : 0;
+        if (result == micro_flac::FLAC_DECODER_NEED_MORE_DATA && bytes_consumed != len) {
+            std::printf("FAIL: NEED_MORE_DATA with %zu of %zu bytes consumed\n", bytes_consumed,
+                        len);
+            run.invariant_violated = true;
+        }
         pos += bytes_consumed;
 
         if (result == micro_flac::FLAC_DECODER_HEADER_READY) {

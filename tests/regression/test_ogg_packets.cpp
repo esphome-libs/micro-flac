@@ -31,9 +31,12 @@
 //      next packet's frame is not read as the rest of it. That holds for the last packet, and
 //      for one whose end only the next page's empty segment marks.
 //   5. A valid 255-byte packet, whose end only the next page's empty segment marks, is not
-//      mistaken for one with extra bytes.
+//      mistaken for one with extra bytes. Empty packets are stepped over.
 //   6. With no input, a call before the extra bytes are read again asks for more data.
-//   7. reset() forgets the rest of a packet.
+//   7. reset() forgets the rest of a packet, and that the stream was Ogg.
+//   8. A first packet that isn't the FLAC mapping's, and a page that isn't one, return a fatal
+//      error, which every later call repeats. The mapping's minor version and packet count may
+//      hold anything.
 //
 // Exits 0 on success; prints each failure and exits 1 otherwise.
 
@@ -283,6 +286,22 @@ SyntheticStream build_empty_last_page(const Bytes& frame, bool eos) {
     return stream;
 }
 
+// Empty packets, at a page's end and alone on a page
+void test_empty_packet(const RunConfig& cfg) {
+    SyntheticStream stream;
+    append_ogg_header(stream.bytes, build_stream(STEREO_16_44K, {}));
+    for (size_t i = 0; i < 2; ++i) {
+        const Bytes frame = make_frame(i, STEREO_16_44K, 0, BLOCK_SIZE);
+        const uint32_t sequence = static_cast<uint32_t>((2 * i) + 1);
+        append_ogg_page(stream.bytes, 0, sequence, {static_cast<uint8_t>(frame.size()), 0}, frame);
+        stream.frame_ends.push_back(stream.bytes.size());
+        append_ogg_page(stream.bytes, 0, sequence + 1, {0}, {});
+        stream.formats.push_back(STEREO_16_44K);
+        stream.block_sizes.push_back(BLOCK_SIZE);
+    }
+    expect_decode(stream, {0, 1}, {}, false, "empty packet", cfg);
+}
+
 void test_continued_packet(const RunConfig& cfg) {
     const Bytes frame = make_verbatim_frame(0, LONG_FRAME_SAMPLES);
     expect_decode(build_continued_packet(frame, 0), {0, 1}, {}, false, "valid 255-byte packet",
@@ -319,12 +338,64 @@ void test_continued_packet(const RunConfig& cfg) {
     }
 }
 
-// Stop right after a frame whose extra bytes are still to come
-void test_stop_before_extra_bytes(size_t chunk_size) {
+// The frames of `damaged` before the error decode, then nothing does, not even the undamaged bytes
+// of `good` from there on: some errors would repeat by themselves on the damaged ones
+void expect_fatal(const SyntheticStream& damaged, const SyntheticStream& good,
+                  const std::vector<size_t>& frames, FLACDecoderResult error, const char* name,
+                  const RunConfig& cfg) {
+    FLACDecoder decoder;
+    const DecodeRun run = run_decoder(decoder, damaged, cfg);
+    EXPECT(!run.invariant_violated, "decode contract violated (%s)", name);
+    expect_frames(run, damaged, frames, cfg);
+    if (run.errors.empty()) {
+        EXPECT(false, "no error (%s, chunk %zu)", name, cfg.chunk_size);
+        return;
+    }
+    EXPECT(std::all_of(run.errors.begin(), run.errors.end(),
+                       [error](FLACDecoderResult result) { return result == error; }),
+           "expected only %d (%s, chunk %zu)", static_cast<int>(error), name, cfg.chunk_size);
+
+    const size_t pos = run.error_positions[0];
+    Bytes output(static_cast<size_t>(BLOCK_SIZE) * 4);
+    size_t bytes_consumed = 1;
+    size_t samples_decoded = 1;
+    const FLACDecoderResult result =
+        decoder.decode(good.bytes.data() + pos, good.bytes.size() - pos, output.data(),
+                       output.size(), bytes_consumed, samples_decoded);
+    EXPECT(result == error && bytes_consumed == 0 && samples_decoded == 0,
+           "%d after a fatal error (%s, chunk %zu)", static_cast<int>(result), name,
+           cfg.chunk_size);
+}
+
+void test_fatal_errors(const RunConfig& cfg) {
+    const SyntheticStream good =
+        build_ogg(make_packets({STEREO_16_44K, STEREO_16_44K, STEREO_16_44K}), {1, false});
+    constexpr size_t PREFIX = 28;  // Where the first packet starts: after a page header, lacing
+    for (size_t i = 0; i < 9; ++i) {
+        SyntheticStream stream = good;
+        stream.bytes[PREFIX + i] ^= 0x10;
+        if (i < 6) {
+            expect_fatal(stream, good, {}, micro_flac::FLAC_DECODER_ERROR_OGG_BAD_HEADER,
+                         "wrong mapping prefix", cfg);
+        } else {
+            expect_decode(stream, {0, 1, 2}, {}, false, "minor version or packet count", cfg);
+        }
+    }
+
+    SyntheticStream stream = good;
+    stream.bytes[good.frame_ends[0]] ^= 0x01;  // The second frame's page: not "OggS"
+    expect_fatal(stream, good, {0}, micro_flac::FLAC_DECODER_ERROR_OGG_DEMUX, "no page", cfg);
+}
+
+// Stop right after a frame whose extra bytes are still to come, on the last page or not
+void test_stop_before_extra_bytes(size_t chunk_size, bool eos) {
     std::vector<Packet> packets = make_packets({STEREO_16_44K, STEREO_16_44K});
     const SyntheticStream good = build_ogg(packets, {1, false});
     packets[0].extra = Bytes(5, 0x00);
-    const SyntheticStream bad = build_ogg(packets, {1, false});
+    if (eos) {
+        packets.pop_back();
+    }
+    const SyntheticStream bad = build_ogg(packets, {1, eos});
 
     FLACDecoder decoder;
     Bytes output(static_cast<size_t>(BLOCK_SIZE) * 4);
@@ -367,6 +438,20 @@ void test_stop_before_extra_bytes(size_t chunk_size) {
     expect_frames(run, good, all_frames(good), cfg);
 }
 
+// One decoder, reset between an Ogg stream and a native one, both ways
+void test_reset_between_containers(const RunConfig& cfg) {
+    const SyntheticStream native = build_stream(STEREO_16_44K, {STEREO_16_44K, STEREO_16_44K});
+    const SyntheticStream ogg = to_ogg(native);
+    FLACDecoder decoder;
+    for (const SyntheticStream* stream : {&ogg, &native, &ogg}) {
+        const DecodeRun run = run_decoder(decoder, *stream, cfg);
+        EXPECT(run.errors.empty(), "error %d after reset() (chunk %zu)",
+               static_cast<int>(run.errors[0]), cfg.chunk_size);
+        expect_frames(run, *stream, all_frames(*stream), cfg);
+        decoder.reset();
+    }
+}
+
 }  // namespace
 #endif  // MICRO_FLAC_DISABLE_OGG
 
@@ -387,9 +472,13 @@ int main() {
                     }
                 }
                 test_continued_packet(cfg);
+                test_empty_packet(cfg);
+                test_fatal_errors(cfg);
+                test_reset_between_containers(cfg);
             }
         }
-        test_stop_before_extra_bytes(chunk_size);
+        test_stop_before_extra_bytes(chunk_size, false);
+        test_stop_before_extra_bytes(chunk_size, true);
     }
 #endif
 
