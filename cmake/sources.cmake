@@ -15,6 +15,7 @@ function(flac_get_sources SOURCE_DIR)
         # Decoder
         ${SOURCE_DIR}/src/flac_decoder.cpp
         ${SOURCE_DIR}/src/decorrelation.cpp
+        ${SOURCE_DIR}/src/first_frame_search.cpp
         ${SOURCE_DIR}/src/lpc.cpp
         ${SOURCE_DIR}/src/metadata.cpp
         ${SOURCE_DIR}/src/ogg_reader.cpp
