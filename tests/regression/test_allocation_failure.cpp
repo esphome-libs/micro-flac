@@ -103,7 +103,7 @@ void test_first_frame_search() {
     junk.bytes = candidate;
     junk.bytes.resize(candidate.size() + 100, 0x00);
     decoder.reset();
-    decoder.free_sample_buffers();
+    decoder.subframes_.free_buffers();
     g_allocations_before_failure = 0;
     const DecodeRun failed = run_decoder(decoder, junk, CFG);
     EXPECT(!failed.errors.empty() && failed.errors[0] == NO_MEMORY,
