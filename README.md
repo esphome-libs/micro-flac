@@ -300,7 +300,7 @@ Every call returns `FLACEncoderResult`: non-negative values are success/informat
 | ----- | ----------- |
 | `MICRO_FLAC_VERSION` | String, such as `"0.6.0"` |
 | `MICRO_FLAC_VERSION_MAJOR`, `_MINOR`, `_PATCH` | The three numbers |
-| `MICRO_FLAC_VERSION_NUM` | The version as one number, to compare with `MICRO_FLAC_VERSION_VAL(major, minor, patch)` |
+| `MICRO_FLAC_VERSION_NUM` | The version as one number, to compare with `MICRO_FLAC_VERSION_VAL(major, minor, patch)`, whose parts must each be below 256 |
 
 Releases before 0.6.0 define none of these. To support them too, put the comparison inside an `#ifdef` of its own. Joining the two with `defined(...) &&` does not compile there, as `MICRO_FLAC_VERSION_VAL` is missing too.
 

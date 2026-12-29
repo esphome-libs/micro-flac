@@ -25,7 +25,7 @@
 #define MICRO_FLAC_VERSION_MINOR 6
 #define MICRO_FLAC_VERSION_PATCH 0
 
-/// A version as one number that compares in order, also in #if
+/// A version as one number that compares in order, also in #if. Each part must be below 256.
 #define MICRO_FLAC_VERSION_VAL(major, minor, patch) (((major) << 16) | ((minor) << 8) | (patch))
 
 /// This version as one number
