@@ -39,6 +39,10 @@ target_link_libraries(test_headerless PRIVATE micro_flac)
 target_include_directories(test_headerless PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../src)
 add_test(NAME headerless COMMAND test_headerless)
 
+add_executable(test_metadata test_metadata.cpp)
+target_link_libraries(test_metadata PRIVATE micro_flac)
+add_test(NAME metadata COMMAND test_metadata)
+
 add_executable(test_ogg_packets test_ogg_packets.cpp)
 target_link_libraries(test_ogg_packets PRIVATE micro_flac)
 target_include_directories(test_ogg_packets PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../src)
