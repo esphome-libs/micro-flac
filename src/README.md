@@ -57,13 +57,12 @@ The decoder uses a multi-level state machine that makes all parsing resumable ac
 ### Top-Level Phases (`DecodePhase`)
 
 ```text
-DETECT_CONTAINER ──→ HEADER ──→ AUDIO ──→ DONE
+DETECT_CONTAINER ──→ HEADER ──→ AUDIO
 ```
 
 - **DETECT_CONTAINER**: Accumulates the first 4 bytes to identify `"fLaC"` (native FLAC) or `"OggS"` (Ogg FLAC), then delegates to the appropriate decode path. Any other bytes start a native stream with no STREAMINFO (`headerless_`)
 - **HEADER**: Parses STREAMINFO and other metadata blocks, or for a stream with no STREAMINFO finds and decodes its first frame (`find_first_frame()`). Returns `HEADER_READY` when complete
-- **AUDIO**: Decodes frames until end of stream
-- **DONE**: Terminal state, always returns `END_OF_STREAM`
+- **AUDIO**: Decodes frames until the input ends
 
 ### Container Paths
 
