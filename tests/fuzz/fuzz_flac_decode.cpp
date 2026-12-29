@@ -256,7 +256,7 @@ static void run_decode_pass(FLACDecoder& decoder, const std::vector<uint8_t>& pa
             }
             // A frame error in a native stream consumes something, so that a caller which only
             // advances by bytes_consumed goes on. Ogg's fatal ones repeat without.
-            if (consumed == 0 && chunk_size > 0 && payload[0] != 'O' &&
+            if (consumed == 0 && chunk_size > 0 && std::memcmp(payload.data(), "OggS", 4) != 0 &&
                 result != micro_flac::FLAC_DECODER_ERROR_OUTPUT_TOO_SMALL) {
                 std::abort();
             }
