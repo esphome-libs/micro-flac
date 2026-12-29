@@ -158,7 +158,7 @@ int16_t* decode_test_audio(uint32_t& out_sample_rate, uint32_t& out_channels,
 // enough frames for a stable per-frame timing distribution and to amortize
 // any one-time warmup cost (cache fills, etc.) over the total.
 #ifdef BENCHMARK_PASSES
-constexpr uint32_t NUM_PASSES = BENCHMARK_PASSES;
+constexpr uint32_t NUM_PASSES{BENCHMARK_PASSES};  // Braces reject a negative count
 #else
 constexpr uint32_t NUM_PASSES = 8;
 #endif
