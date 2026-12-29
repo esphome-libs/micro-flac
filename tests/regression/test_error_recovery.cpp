@@ -21,9 +21,11 @@
 //   2. A corrupted frame body must surface exactly one CRC_MISMATCH whose
 //      bytes_consumed lands exactly at the next frame's first byte, so a
 //      caller following the documented recovery contract (advance by
-//      bytes_consumed, retry) loses only the corrupted frame. Regression
-//      test for the missing buffer_index_ re-basing on decode_frame's
-//      subframe/footer error paths.
+//      bytes_consumed, retry) loses only the corrupted frame. An error in
+//      a subframe reports the bytes up to the failing one, and at most the
+//      bit reader's read-ahead past it. Regression test for subframe and
+//      footer errors that left the frame header's bytes out of
+//      bytes_consumed.
 //   3. Frames with a malformed coded frame number (invalid 0xFF leading
 //      byte, invalid continuation byte, or the 7-byte sample-number form
 //      inside a fixed-block-size stream) must be rejected even though their
@@ -48,6 +50,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -313,6 +316,27 @@ void test_crc_error_recovery(size_t chunk_size) {
            chunk_size);
 }
 
+void test_subframe_error_position(size_t chunk_size) {
+    SyntheticStream stream = build_stream(CodedNumberVariant::VALID);
+    // After frame 2's 6-byte header: FIXED order 1, its warm-up sample, a reserved residual method
+    const uint8_t subframe[] = {0x12, 0x00, 0x00, 0xC0};
+    uint8_t* const frame = stream.bytes.data() + stream.frame_offsets[2];
+    std::copy(std::begin(subframe), std::end(subframe), frame + 6);
+    const size_t failing_end = stream.frame_offsets[2] + 6 + sizeof(subframe);
+
+    const DecodeRun run = run_decoder(stream.bytes, chunk_size);
+    EXPECT(!run.errors.empty() &&
+               run.errors[0] == micro_flac::FLAC_DECODER_ERROR_RESERVED_RESIDUAL_CODING_METHOD,
+           "%zu errors, first %d (chunk %zu)", run.errors.size(),
+           run.errors.empty() ? 0 : static_cast<int>(run.errors[0]), chunk_size);
+    if (!run.errors.empty()) {
+        const size_t pos = run.error_resume_positions[0];
+        EXPECT(pos >= failing_end && pos < failing_end + sizeof(micro_flac::bit_buffer_t),
+               "error at %zu, the failing byte ends at %zu (chunk %zu)", pos, failing_end,
+               chunk_size);
+    }
+}
+
 void test_malformed_coded_number(CodedNumberVariant variant, const char* name) {
     SyntheticStream stream = build_stream(variant);
     DecodeRun run = run_decoder(stream.bytes, stream.bytes.size());
@@ -426,6 +450,9 @@ int main() {
     test_crc_error_recovery(SIZE_MAX);
     test_crc_error_recovery(7);
     test_crc_error_recovery(1);
+    for (size_t chunk_size : {SIZE_MAX, size_t{7}, size_t{5}, size_t{1}}) {
+        test_subframe_error_position(chunk_size);
+    }
 
     test_malformed_coded_number(CodedNumberVariant::INVALID_LEAD_FF, "lead_0xFF");
     test_malformed_coded_number(CodedNumberVariant::INVALID_CONTINUATION, "bad_continuation");
