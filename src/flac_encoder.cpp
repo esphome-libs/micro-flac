@@ -619,7 +619,7 @@ FLAC_COLD_SECTION FLAC_NOINLINE void analyze_stereo64(const PackedSignal& base,
     }
     const uint32_t count = estimate_stereo ? 4 : 2;
     for (uint32_t i = 0; i < count; i++) {
-        const uint32_t bps = (i == static_cast<uint32_t>(SignalId::SIDE)) ? base.bps + 1 : base.bps;
+        const uint32_t bps = (i == signal_index(SignalId::SIDE)) ? base.bps + 1 : base.bps;
         analyses[i] = finish_analysis64(scans[i], base.n, bps, find_wasted, wasted[i]);
     }
 }
@@ -1092,12 +1092,6 @@ FLAC_NOINLINE void write_subframe(BitWriterLocal& bw, const PackedSignal& signal
 
 #ifndef MICRO_FLAC_ENCODER_DISABLE_LPC
 
-// The chosen subframes' LPC designs, in wire order, where LPC beats FIXED
-struct StereoLpc {
-    LpcCandidate candidate[2];
-    bool use[2];
-};
-
 // choose_stereo_assignment() from each candidate's better estimate, FIXED or LPC
 const StereoAssignment& choose_stereo_assignment_with_lpc(const ChannelAnalysis (&analyses)[4],
                                                           const LpcCandidate (&designs)[4],
@@ -1124,16 +1118,17 @@ FLAC_NOINLINE bool price_lpc_alone(const PackedSignal& signal, const SubframeSet
 void design_stereo_candidates(LpcStereoAutocorrelation& st, const ChannelAnalysis (&analyses)[4],
                               uint32_t bps, uint32_t precision, LpcCandidate (&designs)[4],
                               bool (&designed)[4]) {
-    for (uint32_t i = 0; i < 4; i++) {
-        if (i == signal_index(SignalId::MID)) {
-            // Mid's and side's autocorrelations replace left's and right's
-            lpc_stereo_autocorrelation_finish(st, st.left, st.right);
-        }
-        const LpcAutocorrelation& ac = ((i % 2) == 0) ? st.left : st.right;
-        const uint32_t signal_bps = (i == signal_index(SignalId::SIDE)) ? bps + 1 : bps;
+    const auto design = [&](SignalId id, const LpcAutocorrelation& ac, uint32_t signal_bps) {
+        const uint32_t i = signal_index(id);
         designed[i] =
             !analyses[i].is_constant && lpc_design(ac, signal_bps, precision, designs[i].predictor);
-    }
+    };
+    design(SignalId::LEFT, st.left, bps);
+    design(SignalId::RIGHT, st.right, bps);
+    // Mid's and side's autocorrelations replace left's and right's
+    lpc_stereo_autocorrelation_finish(st, st.left, st.right);
+    design(SignalId::MID, st.left, bps);
+    design(SignalId::SIDE, st.right, bps + 1);
 }
 
 // The stereo search's walk 1, for all four candidates at once, unpacking
@@ -1163,12 +1158,15 @@ FLAC_NOINLINE void design_stereo(const PackedSignal& base, const ChannelAnalysis
 // The stereo search: one walk designs all four candidates, then each is
 // priced. Candidates are designed one by one instead of jointly when the
 // joint sums could overflow (a long wide block) or when any candidate has
-// wasted bits (`wasted` is indexed by SignalId).
+// wasted bits (`wasted` is indexed by SignalId). Where LPC beats FIXED for one
+// of the assignment's two subframes, `chosen` points at its design, copied to
+// `storage`; both are in wire order.
 FLAC_NOINLINE const StereoAssignment& search_stereo_lpc(const PackedSignal& base,
                                                         const ChannelAnalysis (&analyses)[4],
                                                         const SubframeSettings& settings,
                                                         const uint32_t (&wasted)[4],
-                                                        StereoLpc& out) {
+                                                        LpcCandidate (&storage)[2],
+                                                        const LpcCandidate* (&chosen)[2]) {
     LpcCandidate designs[4];
     bool designed[4] = {false, false, false, false};
     const uint32_t n = base.n;
@@ -1204,9 +1202,9 @@ FLAC_NOINLINE const StereoAssignment& search_stereo_lpc(const PackedSignal& base
         choose_stereo_assignment_with_lpc(analyses, designs, designed);
     for (uint32_t k = 0; k < 2; k++) {
         const uint32_t i = signal_index(assignment.signals[k]);
-        out.use[k] = designed[i] && designs[i].estimated_bits < analyses[i].estimated_bits;
-        if (out.use[k]) {
-            out.candidate[k] = designs[i];
+        if (designed[i] && designs[i].estimated_bits < analyses[i].estimated_bits) {
+            storage[k] = designs[i];
+            chosen[k] = &storage[k];
         }
     }
     return assignment;
@@ -1336,12 +1334,13 @@ FLAC_COLD_SECTION FLAC_NOINLINE void search_lpc_windows(const PackedSignal& sign
 
 // Pass B for a stereo frame's two subframes. `analyses` and `wasted` are
 // indexed by SignalId, `designs` (write_subframe()'s `designed`) in wire order.
-FLAC_NOINLINE void write_stereo_subframes(BitWriterLocal& bw, const PackedSignal& base,
-                                          const StereoAssignment& assignment,
-                                          const ChannelAnalysis (&analyses)[4],
-                                          const uint32_t (&wasted)[4],
-                                          const SubframeSettings& settings,
-                                          const LpcCandidate* const (&designs)[2]) {
+// Inline: a stack frame of its own would sit under every stereo subframe.
+FLAC_ALWAYS_INLINE void write_stereo_subframes(BitWriterLocal& bw, const PackedSignal& base,
+                                               const StereoAssignment& assignment,
+                                               const ChannelAnalysis (&analyses)[4],
+                                               const uint32_t (&wasted)[4],
+                                               const SubframeSettings& settings,
+                                               const LpcCandidate* const (&designs)[2]) {
     for (uint32_t k = 0; k < 2; k++) {
         const SignalId id = assignment.signals[k];
         const PackedSignal signal = stereo_signal(base, id, wasted);
@@ -1864,15 +1863,13 @@ FLACEncoderResult FLACEncoder::encode_frame(const uint8_t* input, uint32_t num_s
     const LpcCandidate* designs[2] = {nullptr, nullptr};
 #ifndef MICRO_FLAC_ENCODER_DISABLE_LPC
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init) -- read only after the search sets it
-    StereoLpc searched;
+    LpcCandidate searched[2];
 #endif
     if (estimate_stereo) {
 #ifndef MICRO_FLAC_ENCODER_DISABLE_LPC
         if (this->lpc_stereo_search_) {
-            assignment = &search_stereo_lpc(base, analyses, settings, wasted, searched);
+            assignment = &search_stereo_lpc(base, analyses, settings, wasted, searched, designs);
             settings.lpc_max_order = 0;  // Pass B designs no LPC of its own
-            designs[0] = searched.use[0] ? &searched.candidate[0] : nullptr;
-            designs[1] = searched.use[1] ? &searched.candidate[1] : nullptr;
         } else
 #endif
         {

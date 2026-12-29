@@ -21,6 +21,7 @@
 #include "lpc_window.h"
 #include "x86/avx2_kernels.h"  // IWYU pragma: keep (contents only visible on x86-64 builds)
 
+#include <cassert>
 #include <cstring>
 
 namespace micro_flac {
@@ -619,10 +620,11 @@ void pie_autocorrelation_piece(LpcAutocorrelation& ac, const int32_t* x, uint32_
 // Autocorrelation
 // ============================================================================
 
-// bps <= LPC_MAX_SUBFRAME_BPS. Up to 17 bits, window_piece()'s int32 bounds
-// hold; deeper signals take the wide path.
+// bps <= LPC_MAX_SUBFRAME_BPS
 void lpc_autocorrelation_begin(LpcAutocorrelation& ac, uint32_t n, uint32_t lags, uint32_t bps,
                                bool wide) {
+    // window_piece()'s int32 bounds hold no further
+    assert(wide || bps <= LPC_NARROW_MAX_SUBFRAME_BPS);
     for (int64_t& s : ac.sum) {
         s = 0;
     }

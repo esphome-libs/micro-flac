@@ -141,7 +141,7 @@ constexpr uint32_t signal_index(SignalId id) {
 }
 
 // Pass A's verdict on one signal. Largest members first, so it packs to 16
-// bytes: it is copied through the stereo planner on the hot function's stack.
+// bytes: encode_frame() keeps four on its stack.
 struct ChannelAnalysis {
     uint64_t estimated_bits{0};  // Estimated subframe size, capped at VERBATIM's
                                  // (see fixed_subframe_bits_bound())
@@ -251,7 +251,7 @@ struct PackedSignal {
     uint32_t bytes;  // Bytes per packed sample (1-4)
     uint32_t num_channels;
     uint32_t channel;  // The channel read when num_channels != 2
-    SignalId sig;      // The candidate derived when num_channels == 2
+    SignalId sig;      // The candidate derived when num_channels == 2, else LEFT
     int32_t* buf;      // chunk_; unpack() fills its first chunk_len samples, and the
                        // stereo search's joint walk unpacks right into the second
     uint32_t chunk_len;
