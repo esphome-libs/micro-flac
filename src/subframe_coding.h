@@ -135,6 +135,11 @@ FLAC_ALWAYS_INLINE uint64_t estimate_rice(uint64_t abs_sum, uint32_t count, uint
 // four and writes the two its channel assignment needs.
 enum class SignalId : uint8_t { LEFT, RIGHT, MID, SIDE };
 
+// A stereo candidate's place in the arrays that hold all four
+constexpr uint32_t signal_index(SignalId id) {
+    return static_cast<uint32_t>(id);
+}
+
 // Pass A's verdict on one signal. Largest members first, so it packs to 16
 // bytes: it is copied through the stereo planner on the hot function's stack.
 struct ChannelAnalysis {
@@ -256,6 +261,12 @@ struct PackedSignal {
         return this->wasted;
     }
 
+    // The depth its subframe is coded at: side is a bit deeper than the
+    // stream (RFC 9639 SS9.1.3), and wasted bits are not coded
+    FLAC_ALWAYS_INLINE uint32_t subframe_bps() const {
+        return this->bps + ((this->sig == SignalId::SIDE) ? 1U : 0U) - this->wasted;
+    }
+
     // Unpack samples [start, start + m) into chunk_ and return them. Defined
     // here so the linker keeps flac_encoder.cpp's copy beside its callers:
     // moved to subframe_coding.cpp, it cost 24-bit encodes 0.2-0.3% on the
@@ -346,6 +357,15 @@ struct PackedSignal {
         }
     }
 };
+
+// Stereo candidate `id` of the frame `base` reads. `wasted` is indexed by SignalId.
+FLAC_ALWAYS_INLINE PackedSignal stereo_signal(const PackedSignal& base, SignalId id,
+                                              const uint32_t (&wasted)[4]) {
+    PackedSignal signal = base;
+    signal.sig = id;
+    signal.wasted = wasted[signal_index(id)];
+    return signal;
+}
 
 // Hand `signal`'s order-`order` residuals to `sink`, chunk by chunk.
 template <typename Sink>
