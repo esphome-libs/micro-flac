@@ -85,15 +85,17 @@ Size relative to the WAV file and CPU time, MD5 included, for two minutes each o
 
 | Level | 16-bit | `flac` | 24-bit | `flac` |
 | ----- | ------ | ------ | ------ | ------ |
-| 0 | 57.62%, 1.0 s | 59.35%, 1.5 s | 64.00%, 1.5 s | 64.82%, 1.9 s |
-| 1 | 57.62%, 1.0 s | 57.84%, 1.6 s | 64.00%, 1.5 s | 64.14%, 1.9 s |
+| 0 | 57.62%\*, 1.0 s | 59.35%, 1.5 s | 64.00%\*, 1.5 s | 64.82%, 1.9 s |
+| 1 | 57.62%\*, 1.0 s | 57.84%, 1.6 s | 64.00%\*, 1.5 s | 64.14%, 1.9 s |
 | 2 | 57.62%, 1.0 s | 57.65%, 1.9 s | 64.00%, 1.5 s | 64.01%, 2.3 s |
-| 3 | 54.66%, 1.3 s | 56.31%, 1.7 s | 59.21%, 1.9 s | 59.85%, 2.1 s |
-| 4 | 54.46%, 1.3 s | 54.67%, 1.8 s | 57.97%, 2.0 s | 58.02%, 2.2 s |
+| 3 | 54.66%\*, 1.3 s | 56.31%, 1.7 s | 59.21%\*, 1.9 s | 59.85%, 2.1 s |
+| 4 | 54.46%\*, 1.3 s | 54.67%, 1.8 s | 57.97%\*, 2.0 s | 58.02%, 2.2 s |
 | 5 | 54.37%, 1.5 s | 54.41%, 2.5 s | 57.90%, 2.2 s | 57.91%, 2.8 s |
 | 6 | 54.28%, 2.2 s | 54.33%, 3.3 s | 57.85%, 3.2 s | 57.86%, 3.8 s |
 | 7 | 54.10%, 2.4 s | 54.15%, 3.4 s | 56.77%, 3.5 s | 56.81%, 4.3 s |
 | 8 | 54.08%, 3.2 s | 54.12%, 5.2 s | 56.70%, 4.8 s | 56.69%, 7.3 s |
+
+\* Not a like-for-like size: `flac` saves time at this level by considering fewer channel assignments, and `wav_to_flac` does not. Its levels 0 and 1 are really level 2.
 
 The library has no levels: a program sets the matching `FLACEncoderOptions` fields itself.
 
