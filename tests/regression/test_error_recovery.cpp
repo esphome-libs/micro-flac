@@ -44,6 +44,8 @@
 //      if they look like a frame's start: the search for the next frame tries
 //      every byte. In one call it reports one SYNC_NOT_FOUND, whose
 //      bytes_consumed ends at the next frame.
+//   8. discard_pending_samples() drops the rest of a partly output frame, but
+//      not a frame that is still being read.
 //
 // Exits 0 on success; prints each failure and exits 1 otherwise.
 
@@ -457,6 +459,26 @@ void test_reset_to_larger_blocks() {
     }
 }
 
+void test_discard_pending_samples() {
+    const SyntheticStream stream = build_stream(CodedNumberVariant::VALID);
+    FLACDecoder decoder;
+    std::vector<int32_t> samples;
+    for (const uint8_t& byte : stream.bytes) {
+        int32_t sample = 0;
+        size_t bytes_consumed = 0;
+        size_t samples_decoded = 0;
+        const FLACDecoderResult result =
+            decoder.decode(&byte, 1, &sample, 1, bytes_consumed, samples_decoded);
+        EXPECT(result >= 0 && bytes_consumed == 1, "result=%d consumed=%zu",
+               static_cast<int>(result), bytes_consumed);
+        samples.insert(samples.end(), samples_decoded, sample / 65536);
+        decoder.discard_pending_samples();
+        EXPECT(decoder.get_pending_samples() == 0, "samples still pending");
+    }
+    EXPECT(samples == std::vector<int32_t>(std::begin(FRAME_VALUES), std::end(FRAME_VALUES)),
+           "expected one sample of each frame, got %zu", samples.size());
+}
+
 // Inserts a metadata block of the given type and length (all-zero body) after STREAMINFO,
 // which is then no longer the last block. The inserted block carries the last-block flag, so
 // its header's first byte is 0x80 | type.
@@ -552,6 +574,7 @@ int main() {
     test_malformed_coded_number(CodedNumberVariant::SEVEN_BYTE_FORM, "7byte_in_fixed");
 
     test_reset_to_larger_blocks();
+    test_discard_pending_samples();
     for (size_t chunk_size : {SIZE_MAX, size_t{7}, size_t{1}}) {
         test_ff_in_header(chunk_size);
         test_junk_without_crc(chunk_size);
