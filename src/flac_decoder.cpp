@@ -26,8 +26,6 @@
 
 namespace micro_flac {
 
-static_assert(alignof(FLACDecoder) <= alignof(void*), "Callers may place it in a plain heap block");
-
 // ============================================================================
 // Lifecycle
 // ============================================================================

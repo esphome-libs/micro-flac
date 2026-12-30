@@ -952,7 +952,7 @@ private:
     };
 
     /// @brief A position in samples per channel, in 32-bit halves: a uint64_t member would raise
-    /// the decoder's alignment to 8 bytes on 32-bit targets, more than ESP-IDF's heap guarantees
+    /// the decoder's alignment to 8 bytes on 32-bit targets, which sendspin-cpp 0.10.0 rejects
     class Position {
     public:
         uint64_t get() const {
