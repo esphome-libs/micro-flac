@@ -26,6 +26,8 @@
 
 namespace micro_flac {
 
+static_assert(alignof(FLACDecoder) <= alignof(void*), "Callers may place it in a plain heap block");
+
 // ============================================================================
 // Lifecycle
 // ============================================================================
@@ -57,6 +59,7 @@ void FLACDecoder::reset() {
 
     // Reset the current frame and its pending output
     this->reset_frame_state();
+    this->position_ = Position{};
 
     // NOTE: enable_crc_check_, enable_format_change_, the sync search limit and the metadata
     // size limits are intentionally NOT reset here; they represent user configuration that should
@@ -429,6 +432,7 @@ FLAC_HOT FLACDecoderResult FLACDecoder::decode_frame(const uint8_t* buffer, size
     // Output phase: output what fits; decode_impl() drains the rest on later calls
     if (this->frame_.stage == FrameDecodeStage::IDLE) {
         const SubframeDecoder::Block& block = this->subframes_.get_block();
+        this->position_ = this->frame_.position;
         if (FLAC_UNLIKELY(this->frame_.longer_block)) {
             // A stream with no STREAMINFO: the longest block that decoded is the maximum
             this->stream_info_.set_block_sizes(this->stream_info_.min_block_size(), block.size);
@@ -466,6 +470,7 @@ uint32_t FLACDecoder::output_block(uint8_t* output, size_t output_size, uint32_t
 
     this->pending_output_offset_ = first + frames;
     this->pending_output_frames_ = count - frames;
+    this->position_.set(this->position_.get() + frames);
     return frames;
 }
 
@@ -483,6 +488,19 @@ FLAC_COLD_SECTION FLAC_NOINLINE FLACDecoderResult
 FLACDecoder::fail_frame(FLACDecoderResult result) {
     this->reset_frame_state();
     return result;
+}
+
+// Position of a frame's first sample, in samples per channel
+static uint64_t get_frame_position(const FrameHeaderInfo& header, const FLACStreamInfo& stream,
+                                   bool headerless) {
+    const uint32_t max_block_size = stream.max_block_size();
+    // Before the blocking strategy bit existed, only STREAMINFO said that a stream's block sizes
+    // vary. Without one, they differ only because the first frame decoded was a shorter last one.
+    if (header.variable_block_size || (!headerless && stream.min_block_size() != max_block_size)) {
+        return header.coded_number;
+    }
+    // The longest block so far, this frame's included, is the best guess with no STREAMINFO
+    return header.coded_number * std::max(max_block_size, header.block_size);
 }
 
 FLAC_HOT FLACDecoderResult FLACDecoder::decode_frame_header_phase(const uint8_t* buffer,
@@ -542,6 +560,8 @@ FLAC_HOT FLACDecoderResult FLACDecoder::decode_frame_header_phase(const uint8_t*
     }
 
     this->frame_.sample_rate = header_info.sample_rate;
+    this->frame_.position.set(
+        get_frame_position(header_info, this->stream_info_, this->headerless_));
 
     // No STREAMINFO bounds a headerless stream's blocks: a longer one raises max_block_size()
     // once it has decoded (decode_frame's output phase), up to the 16 bits the field holds

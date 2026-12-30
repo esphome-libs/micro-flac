@@ -148,10 +148,10 @@ FLACDecoderResult parse_frame_header(const uint8_t* header, uint8_t header_len,
 
     // Reserved bit (header[3] & 0x01) not checked; some encoders don't respect it
 
-    // 9.1.5 Coded number (UTF-8 like variable length code) - value skipped, seeking
-    // not supported. The extra fields' positions come from the shared layout;
-    // header_len was derived from the same layout by compute_frame_header_length,
-    // so a mismatch means the caller handed us a differently-sized buffer.
+    // 9.1.5 Coded number (UTF-8 like variable length code). The extra fields'
+    // positions come from the shared layout; header_len was derived from the same
+    // layout by compute_frame_header_length, so a mismatch means the caller handed
+    // us a differently-sized buffer.
     FrameHeaderLayout layout = compute_layout(header);
     if (layout.utf8_len == 0 || layout_total_length(layout) != header_len) {
         return FLAC_DECODER_ERROR_BAD_HEADER;
@@ -160,14 +160,21 @@ FLACDecoderResult parse_frame_header(const uint8_t* header, uint8_t header_len,
     // Index of the extra fields, just past the coded number
     uint8_t extra_idx = static_cast<uint8_t>(4 + layout.utf8_len);
 
-    // The coded number's value is unused (no seeking), but its continuation bytes
-    // (header[5] through the byte before the extra fields) must still match the
-    // 10xxxxxx pattern (RFC 9639 Table 18) for the header to be well formed.
+    // The leading byte holds the number's top bits below its length prefix, and each
+    // continuation byte, which must match 10xxxxxx, 6 more (RFC 9639 Table 18)
+    // NOLINTBEGIN(readability-magic-numbers)
+    info.coded_number = header[4];
+    if (layout.utf8_len > 1) {
+        info.coded_number &= 0x7FU >> layout.utf8_len;
+    }
     for (uint8_t i = 5; i < extra_idx; i++) {
-        if ((header[i] & 0xC0) != 0x80) {  // NOLINT(readability-magic-numbers)
+        if ((header[i] & 0xC0) != 0x80) {
             return FLAC_DECODER_ERROR_BAD_HEADER;
         }
+        info.coded_number = (info.coded_number << 6) | (header[i] & 0x3F);
     }
+    // NOLINTEND(readability-magic-numbers)
+    info.variable_block_size = (header[1] & 0x01) != 0;
 
     // 9.1.6 Uncommon block size
     if (block_size_code == BLOCK_SIZE_CODE_8BIT) {

@@ -188,6 +188,7 @@ cmake -B build && cmake --build build
 | `get_stream_info()` | Get stream info struct (sample rate, channels, bit depth, etc.) after HEADER_READY. Use `get_stream_info().is_valid()` to check if parsed. |
 | `get_output_buffer_size_samples()` | Get the recommended output buffer size in samples (max_block_size * num_channels), which takes a whole frame per call |
 | `get_pending_samples()` | Get the decoded interleaved samples not yet output (nonzero only with a buffer smaller than a frame) |
+| `get_position()` | Get the position in the stream, in samples per channel, of the next sample `decode()` will output. Read from the frames, so it stays right where some are lost |
 | `reset()` | Reset decoder state for decoding a new stream (preserves configuration) |
 | `set_crc_check_enabled(bool)` | Enable/disable CRC validation |
 | `set_format_change_enabled(bool)` | Decode mid-stream format changes (`FLAC_DECODER_STREAM_INFO_CHANGED`), or reject them with `FLAC_DECODER_ERROR_FRAME_MISMATCH` before allocating for them (default). See [Mid-Stream Format Changes](#mid-stream-format-changes) |
@@ -409,7 +410,7 @@ On x86-64 the encoder's loops run in AVX2 where the processor has it, as in the 
 
 | Allocation | Size | Notes |
 | ---------- | ---- | ----- |
-| Decoder object | ~340 bytes | Stack or heap. A task that only runs `decode()` peaks at about 1.1 KB of stack on the ESP32 and 1.4 KB on the ESP32-S3, including the task's own 0.3-0.5 KB (measured in QEMU over the conformance files, with chunked, small-buffer and damaged input) |
+| Decoder object | ~350 bytes | Stack or heap. A task that only runs `decode()` peaks at about 1.1 KB of stack on the ESP32 and 1.4 KB on the ESP32-S3, including the task's own 0.3-0.5 KB (measured in QEMU over the conformance files, with chunked, small-buffer and damaged input) |
 | Decoder frame buffer | `max_block_size × channels × bytes_per_sample` | 16 KB for 16-bit stereo in blocks of 4096. Placed by the memory preference; kept across `reset()`, reallocated only when a later stream needs more |
 | Decoder working buffer | Up to 2.1 KB; 4.3 KB for 32-bit joint stereo | Prefers internal RAM, falls back to PSRAM; "PSRAM only" and "Internal RAM only" apply to it too |
 | Metadata blocks | Variable | Configurable per type |
@@ -545,7 +546,7 @@ Override `FLAC_MALLOC` and `FLAC_FREE` at compile time (`-DFLAC_MALLOC=my_custom
 
 ## Known Limitations
 
-- **No seeking support**: Decoder is designed for streaming, not random access
+- **No seeking support**: Decoder is designed for streaming, not random access. In native FLAC, a caller can move the input itself: `get_position()` then tells where decoding resumed
 - **No automatic MD5 validation**: The MD5 signature is extracted from STREAMINFO and accessible via `get_stream_info().md5_signature()`, but not automatically validated during decoding
 - **No LPC above 24 bits**: 25-32 bit streams use the fixed predictors only (`lpc` is ignored there). A fixed order whose residuals would reach 2^31, the limit RFC 9639 §9.2.7.3 sets, is never used; with none left, the subframe is VERBATIM. Full-scale 32-bit audio therefore compresses less than reference `flac`, whose LPC can still predict it
 - **Encoder uses a fixed block size**: Every frame but the last is `block_size` samples; there is no variable-blocksize mode

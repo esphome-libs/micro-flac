@@ -33,11 +33,13 @@ namespace micro_flac {
 
 /// @brief Parsed frame header fields
 struct FrameHeaderInfo {
+    uint64_t coded_number{0};  // The frame's number, or its first sample's (variable_block_size)
     uint32_t block_size{0};
     uint32_t channel_assignment{0};
     uint32_t num_channels{0};  // From channel_assignment: 1-8 independent, or 2 for joint stereo
     uint32_t bits_per_sample{0};
     uint32_t sample_rate{0};
+    bool variable_block_size{false};  // The blocking strategy bit
 };
 
 /// @brief Compute the exact frame header length from the first 5 accumulated bytes

@@ -65,6 +65,11 @@ target_link_libraries(test_pcm_packing PRIVATE micro_flac)
 target_include_directories(test_pcm_packing PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../src)
 add_test(NAME pcm_packing COMMAND test_pcm_packing)
 
+add_executable(test_position test_position.cpp)
+target_link_libraries(test_position PRIVATE micro_flac)
+target_include_directories(test_position PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../src)
+add_test(NAME position COMMAND test_position)
+
 add_executable(test_rice_window test_rice_window.cpp)
 target_link_libraries(test_rice_window PRIVATE micro_flac)
 target_include_directories(test_rice_window PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../src)

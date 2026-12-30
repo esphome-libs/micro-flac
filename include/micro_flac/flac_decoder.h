@@ -474,6 +474,27 @@ public:
         return this->pending_output_frames_ * this->stream_info_.num_channels();
     }
 
+    /// @brief Get the position in the stream of the next sample decode() will output
+    ///
+    /// In samples per channel, like total_samples_per_channel(); 0 before the first frame. After
+    /// a call that output samples, its first one was at get_position() - samples_decoded /
+    /// num_channels().
+    ///
+    /// Each frame's header gives its position, so the position stays right where frames are lost
+    /// and follows the stream's own numbering where that starts over. It is out of date after an
+    /// error, or once the input continues from another place in the stream, until the next frame
+    /// decodes. With CRC checking off, a damaged header can give a wrong position.
+    ///
+    /// @note In a stream with a fixed block size and no STREAMINFO, the position is right only once
+    ///       a full block has decoded: the first frame may be a shorter last one.
+    ///
+    /// @return Position in samples per channel
+    // Public API accessor; no in-tree library caller needs it, but consumers do.
+    // cppcheck-suppress unusedFunction
+    uint64_t get_position() const {
+        return this->position_.get();
+    }
+
     // ========================================
     // Metadata Access
     // ========================================
@@ -930,8 +951,26 @@ private:
         LpcState lpc_{};
     };
 
+    /// @brief A position in samples per channel, in 32-bit halves: a uint64_t member would raise
+    /// the decoder's alignment to 8 bytes on 32-bit targets, more than ESP-IDF's heap guarantees
+    class Position {
+    public:
+        uint64_t get() const {
+            return (static_cast<uint64_t>(this->high_) << 32) | this->low_;
+        }
+        void set(uint64_t value) {
+            this->high_ = static_cast<uint32_t>(value >> 32);
+            this->low_ = static_cast<uint32_t>(value);
+        }
+
+    private:
+        uint32_t high_{0};
+        uint32_t low_{0};
+    };
+
     struct FrameState {
         uint8_t header_buffer[16]{};  // Internal buffer for frame header accumulation
+        Position position{};          // Of the frame's first sample
         uint32_t sample_rate{0};
         uint16_t running_crc16{0};  // Running CRC-16 accumulated across decode_frame calls
         FrameDecodeStage stage{FrameDecodeStage::IDLE};  // Current decode stage
@@ -1043,6 +1082,7 @@ private:
     uint32_t streaminfo_bits_per_sample_{0};
     uint32_t pending_output_offset_{0};  // Next of the decoded block's frames to output
     uint32_t pending_output_frames_{0};  // Decoded frames not yet output
+    Position position_{};                // See get_position()
 
     // Decoder flags
     bool enable_crc_check_{true};       // Flag to enable/disable CRC validation
