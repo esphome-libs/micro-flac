@@ -474,6 +474,14 @@ public:
         return this->pending_output_frames_ * this->stream_info_.num_channels();
     }
 
+    /// @brief Drop the decoded samples still waiting to be output
+    ///
+    /// Gives up what is left of the frame, which is all of it if none was output yet. The next
+    /// decode() call goes on with the input after it. Does nothing when no samples are pending.
+    void discard_pending_samples() {
+        this->pending_output_frames_ = 0;
+    }
+
     // ========================================
     // Metadata Access
     // ========================================

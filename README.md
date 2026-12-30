@@ -188,6 +188,7 @@ cmake -B build && cmake --build build
 | `get_stream_info()` | Get stream info struct (sample rate, channels, bit depth, etc.) after HEADER_READY. Use `get_stream_info().is_valid()` to check if parsed. |
 | `get_output_buffer_size_samples()` | Get the recommended output buffer size in samples (max_block_size * num_channels), which takes a whole frame per call |
 | `get_pending_samples()` | Get the decoded interleaved samples not yet output (nonzero only with a buffer smaller than a frame) |
+| `discard_pending_samples()` | Drop the pending samples, so the next `decode()` call goes on with the input after their frame |
 | `reset()` | Reset decoder state for decoding a new stream (preserves configuration) |
 | `set_crc_check_enabled(bool)` | Enable/disable CRC validation |
 | `set_format_change_enabled(bool)` | Decode mid-stream format changes (`FLAC_DECODER_STREAM_INFO_CHANGED`), or reject them with `FLAC_DECODER_ERROR_FRAME_MISMATCH` before allocating for them (default). See [Mid-Stream Format Changes](#mid-stream-format-changes) |
