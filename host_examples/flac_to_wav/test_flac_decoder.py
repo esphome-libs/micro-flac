@@ -1508,11 +1508,11 @@ def main():
     else:
         FLAC_TO_WAV = DEFAULT_FLAC_TO_WAV
 
-    if args.categories:
+    if args.categories is not None:
         categories = [s.strip() for s in args.categories.split(",")]
         unknown = [c for c in categories if c not in TEST_CATEGORIES]
         if unknown:
-            parser.error(f"unknown categories: {', '.join(unknown)}")
+            parser.error(f"unknown categories: {', '.join(map(repr, unknown))}")
     else:
         categories = TEST_CATEGORIES
 
