@@ -55,6 +55,10 @@ add_executable(test_encoder_config test_encoder_config.cpp)
 target_link_libraries(test_encoder_config PRIVATE micro_flac)
 target_include_directories(test_encoder_config PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../src)
 target_compile_options(test_encoder_config PRIVATE -fno-access-control -O2 ${TEST_WARNINGS})
+if(ENABLE_SANITIZERS)
+    # Counts the encoder's allocations with ASan's malloc hooks
+    target_compile_definitions(test_encoder_config PRIVATE TEST_COUNT_ALLOCATIONS)
+endif()
 
 add_executable(test_crc test_crc.cpp)
 target_link_libraries(test_crc PRIVATE micro_flac)

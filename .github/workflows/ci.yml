@@ -157,7 +157,7 @@ jobs:
       matrix:
         include:
           - name: FLAC decode
-            args: --mode normal --format flac
+            args: --mode normal --format flac --categories subset,uncommon,faulty
           - name: FLAC streaming (1 byte)
             args: --mode streaming --format flac --chunk-sizes 1
           - name: FLAC streaming (37 bytes)
