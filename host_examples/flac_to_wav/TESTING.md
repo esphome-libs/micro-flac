@@ -112,16 +112,16 @@ The four files whose format changes have no MD5, and ffmpeg's single WAV resampl
 
 Files 10 and 11 have no `fLaC` marker, STREAMINFO or MD5; their decodes are compared with ffmpeg's, sample rate and channel count included. The script passes `--sync-search-limit` on every native decode, which file 11 needs to skip its leading data. It also checks the default without the option: file 10 decodes the same, file 11 is rejected (error -16), and input with no FLAC stream at all fails rather than producing an empty WAV.
 
-Every mode runs the categories `--categories` selects (all three by default; CI runs `subset,uncommon`). Streaming and partial output leave out faulty files, which have no valid decode to compare with. The Ogg passes take the subset files when `subset` is selected and the four format-change files when `uncommon` is (ffmpeg stream copies, one frame per packet).
+Every mode runs the categories `--categories` selects (all three by default; CI runs `subset,uncommon`, and `faulty` too in its native normal decode). Streaming and partial output leave out faulty files, which have no valid decode to compare with. The Ogg passes take the subset files when `subset` is selected and the four format-change files when `uncommon` is (ffmpeg stream copies, one frame per packet).
 
 ### 3. faulty (11 files)
 
 Files with invalid data or corruption
 
-- Expected to fail gracefully if unable to decode
-- Some files may be accepted if the error is in metadata we don't validate
+- `FAULTY_REJECTIONS` in the script lists the six files the decoder rejects, each with its error code. A listed file that decodes, or fails any other way (a crash, a timeout, another code), is a failure, and so is any other file that doesn't decode. Update the list when the decoder changes on purpose
+- The other five decode: their errors are in metadata the decoder doesn't rely on
 - Files 03 and 04 state the wrong bit depth or channel count in STREAMINFO. The decoder reports the frames' format at the first frame and decodes them; both pass MD5 verification
-- File 11's Vorbis comment block declares the wrong length, so the decoder reads audio bytes as the next metadata block header. That header has the forbidden type 127, and the decoder rejects the file (`Error code: -1`, a bad header). ffmpeg exits successfully but decodes no audio, which the script counts as a failure too, so the file is an expected rejection
+- File 11's Vorbis comment block declares the wrong length, so the decoder reads audio bytes as the next metadata block header. That header has the forbidden type 127, and the decoder rejects the file (`Error code: -1`, a bad header)
 
 ## Interpreting Test Results
 
@@ -152,20 +152,22 @@ Files with invalid data or corruption
 
 ### Other Results
 
-#### FAIL - Decoder failed but ffmpeg succeeded
+#### PASS - Rejected with error code N, as expected
 
-- Our decoder rejected the file
+- A faulty file that `FAULTY_REJECTIONS` lists, rejected with the code listed there
+
+#### FAIL - Error code N, expected a decode
+
+- Our decoder rejected a file it should decode
 - May indicate missing feature support or decoder bug
-- Needs investigation
 
-#### EXPECTED - Both decoders failed
+#### FAIL - Crash or sanitizer report, or no error code
 
-- Both our decoder and ffmpeg rejected the file (an ffmpeg run that exits successfully with no audio counts as a rejection)
-- Correct behavior for invalid files
+- The decoder crashed or timed out instead of rejecting the file
 
-#### UNKNOWN - No MD5 available and ffmpeg failed
+#### FAIL - No MD5 available and ffmpeg failed
 
-- Cannot validate output
+- Nothing to validate the output against
 - Manual inspection needed
 
 ## Troubleshooting Tests
@@ -223,10 +225,10 @@ sudo apt-get install flac
 
 As of the latest run, the decoder achieves:
 
-- **81/86 tests passing (94%)**
+- **86/86 tests passing (100%)**
 - **All 64 subset files pass** (100%) - all with MD5 verification
 - **All 11 uncommon files pass**, including the four with mid-stream format changes and the two with no STREAMINFO (10 starts at a frame; 11 needs `--sync-search-limit`, which the script passes on every native decode)
-- **6/11 faulty files pass**; the other 5 are rejected, as ffmpeg rejects them (no test fails)
+- **All 11 faulty files pass**: 5 decode with MD5 verification, and 6 are rejected with their expected error codes
 
 ## Ogg FLAC Test File Generation
 

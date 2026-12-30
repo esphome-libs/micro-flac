@@ -7,6 +7,7 @@ Tests the microFLAC decoder against ffmpeg for bit-perfect output
 import argparse
 import glob
 import os
+import re
 import sys
 import subprocess
 import hashlib
@@ -37,9 +38,16 @@ PARTIAL_COMBO_OUTPUT_FRAMES = 7
 # Test categories
 TEST_CATEGORIES = ["subset", "uncommon", "faulty"]
 
+# The faulty files the decoder rejects, by the number their names start with, and the error
+# code of each. It must decode every other file.
+FAULTY_REJECTIONS = {"01": -10, "06": -1, "07": -1, "08": -1, "09": -10, "11": -1}
+
 # Worker threads for the per-file tests (--jobs). Threads suffice: each test mostly waits on a
 # flac_to_wav or ffmpeg subprocess, and every file writes its own output paths.
 JOBS = os.cpu_count() or 1
+
+# What run_command() puts before the stderr of a command that a signal killed
+CRASH_MARKER = "Crashed with exit status"
 
 class TestResult:
     def __init__(self, filename, category):
@@ -67,7 +75,11 @@ def run_command(cmd, timeout=30):
             text=True,
             timeout=timeout
         )
-        return result.returncode == 0, result.stdout, result.stderr
+        stderr = result.stderr
+        # Killed by a signal: negative, or 128 + the signal's number from the shell
+        if result.returncode < 0 or 128 < result.returncode < 160:
+            stderr = f"{CRASH_MARKER} {result.returncode}\n{stderr}"
+        return result.returncode == 0, result.stdout, stderr
     except subprocess.TimeoutExpired:
         return False, "", "Command timed out"
     except Exception as e:
@@ -417,7 +429,7 @@ def check_headerless_default(flac_file, reference_wav):
             return "decodes differently without --sync-search-limit"
     elif ok:
         return "decoded without --sync-search-limit despite data before its first frame"
-    elif has_sanitizer_report(stdout, stderr) or "Error code: -16" not in stderr + stdout:
+    elif has_crash_report(stdout, stderr) or "Error code: -16" not in stderr + stdout:
         return f"unexpected error without --sync-search-limit: {stderr.strip()[:80]}"
 
     # Input with no frame that ends within the limit holds no stream: an error, not an empty
@@ -428,7 +440,7 @@ def check_headerless_default(flac_file, reference_wav):
                                      f'"{not_flac.with_suffix(".wav")}"')
     if ok:
         return "flac_to_wav accepted input with no FLAC stream"
-    if (has_sanitizer_report(stdout, stderr)
+    if (has_crash_report(stdout, stderr)
             or "The input ended before a FLAC stream was found" not in stderr):
         return f"unexpected failure on input with no FLAC stream: {(stderr or stdout).strip()[:80]}"
     return None
@@ -490,6 +502,23 @@ def extract_md5_verification_from_output(stdout):
             return None, None, None
 
     return expected, computed, passed
+
+def check_rejection(flac_file, category, success, stdout, stderr):
+    """Check a decode that failed, or that FAULTY_REJECTIONS says must fail: only the file's own
+    error code will do, not a crash or a timeout. Returns (passed, message), or None for a
+    decode that rightly succeeded."""
+    expected = FAULTY_REJECTIONS.get(Path(flac_file).name[:2]) if category == "faulty" else None
+    if success:
+        return None if expected is None else (False, "FAIL - Decoded a file it should reject")
+    if has_crash_report(stdout, stderr):
+        return False, f"FAIL - Crash or sanitizer report: {stderr.strip()[:80]}"
+    match = re.search(r"Error code: (-?\d+)", f"{stdout}\n{stderr}")
+    if match is None:
+        return False, f"FAIL - No error code: {(stderr or stdout).strip()[:80]}"
+    if int(match[1]) != expected:
+        return False, f"FAIL - Error code {match[1]}, expected {expected or 'a decode'}"
+    return True, f"PASS - Rejected with error code {expected}, as expected"
+
 
 def test_streaming_file(flac_file, chunk_size, category="subset", expect_format_changes=False):
     """Test a single FLAC file using streaming decode with given chunk size. With
@@ -562,7 +591,11 @@ def test_single_file(flac_file, category):
     segments = parse_segment_lines(stdout) if success else []
     if not success:
         result.our_decode_error = stderr.strip() if stderr else stdout.strip()
-    elif segments:
+    rejection = check_rejection(flac_file, category, success, stdout, stderr)
+    if rejection is not None:
+        result.test_passed, result.comparison_result = rejection
+        return result
+    if segments:
         # The format changed mid-stream: no single reference WAV exists
         work_dir = RESULTS_DIR / category / "segments"
         result.test_passed, result.comparison_result = compare_segments_with_ffmpeg(
@@ -592,7 +625,7 @@ def test_single_file(flac_file, category):
     codec_arg = get_ffmpeg_codec_for_bit_depth(bit_depth)
     cmd = f'ffmpeg -i "{flac_file}" {codec_arg} -f wav -y "{ffmpeg_output}" 2>&1'
     success, stdout, stderr = run_command(cmd)
-    # ffmpeg exits 0 with an empty WAV when it finds no audio (faulty file 11): that's no decode
+    # ffmpeg exits 0 with an empty WAV when it finds no audio: that's no decode
     if success and extract_pcm_from_wav(ffmpeg_output) == b"":
         success = False
         stdout += "\nffmpeg decoded no audio"
@@ -602,82 +635,70 @@ def test_single_file(flac_file, category):
         ffmpeg_output.unlink(missing_ok=True)  # Not a reference for ffmpeg_reference()
 
     # Determine test result based on MD5 verification (primary)
-    if result.our_decode_status == "success":
-        if result.md5_match is True:
-            # MD5 verification passed - this is definitive proof of correct decode
-            result.test_passed = True
-            result.comparison_result = "PASS - MD5 verified"
-        elif result.md5_match is False:
-            # MD5 verification failed - decode is incorrect
-            result.test_passed = False
-            result.comparison_result = "FAIL - MD5 mismatch"
-        elif result.md5_match is None:
-            # No MD5 in file - fall back to ffmpeg comparison
-            if result.ffmpeg_decode_status == "success":
-                our_pcm = extract_pcm_from_wav(our_output)
-                ffmpeg_pcm = extract_pcm_from_wav(ffmpeg_output)
-
-                if our_pcm is not None and ffmpeg_pcm is not None:
-                    result.ffmpeg_md5 = compute_md5(ffmpeg_pcm)
-                    if our_pcm == ffmpeg_pcm:
-                        result.pcm_match = True
-                        result.test_passed = True
-                        result.comparison_result = "PASS - Matches ffmpeg (no MD5 in file)"
-                    else:
-                        result.pcm_match = False
-                        result.test_passed = False
-                        result.comparison_result = f"FAIL - PCM mismatch with ffmpeg (our: {len(our_pcm)} bytes, ffmpeg: {len(ffmpeg_pcm)} bytes)"
-                else:
-                    result.test_passed = None
-                    result.comparison_result = "ERROR - Could not extract PCM data"
-            else:
-                # Our decoder succeeded but no MD5 and ffmpeg failed
-                result.test_passed = None
-                result.comparison_result = "UNKNOWN - No MD5 available and ffmpeg failed"
-
-        # Secondary check: compare with ffmpeg if both succeeded (for additional validation)
-        if result.ffmpeg_decode_status == "success" and result.md5_match is not None:
+    if result.md5_match is True:
+        # MD5 verification passed - this is definitive proof of correct decode
+        result.test_passed = True
+        result.comparison_result = "PASS - MD5 verified"
+    elif result.md5_match is False:
+        # MD5 verification failed - decode is incorrect
+        result.test_passed = False
+        result.comparison_result = "FAIL - MD5 mismatch"
+    elif result.md5_match is None:
+        # No MD5 in file - fall back to ffmpeg comparison
+        if result.ffmpeg_decode_status == "success":
             our_pcm = extract_pcm_from_wav(our_output)
             ffmpeg_pcm = extract_pcm_from_wav(ffmpeg_output)
 
             if our_pcm is not None and ffmpeg_pcm is not None:
                 result.ffmpeg_md5 = compute_md5(ffmpeg_pcm)
-                result.pcm_match = (our_pcm == ffmpeg_pcm)
-
-                # Add note if ffmpeg disagrees with MD5 result
-                if result.test_passed and not result.pcm_match:
-                    result.comparison_result += " (WARNING: ffmpeg output differs)"
-                elif not result.test_passed and result.pcm_match:
-                    result.comparison_result += " (NOTE: ffmpeg output matches despite MD5 fail)"
-                elif result.test_passed and result.pcm_match:
-                    result.comparison_result += " + matches ffmpeg"
-
-        # The PCM comparisons skip the WAV header: its sample rate and channel count (from
-        # get_stream_info(), or the first frame of a stream with no STREAMINFO) must match
-        # ffmpeg's too. Not the depth: ffmpeg pads odd depths to the next container size.
-        if result.test_passed and result.ffmpeg_decode_status == "success":
-            ours, theirs = wav_format(our_output), wav_format(ffmpeg_output)
-            if ours is None or theirs is None or ours[:2] != theirs[:2]:
+                if our_pcm == ffmpeg_pcm:
+                    result.pcm_match = True
+                    result.test_passed = True
+                    result.comparison_result = "PASS - Matches ffmpeg (no MD5 in file)"
+                else:
+                    result.pcm_match = False
+                    result.test_passed = False
+                    result.comparison_result = f"FAIL - PCM mismatch with ffmpeg (our: {len(our_pcm)} bytes, ffmpeg: {len(ffmpeg_pcm)} bytes)"
+            else:
                 result.test_passed = False
-                result.comparison_result = (f"FAIL - WAV rate/channels {ours} differ from "
-                                            f"ffmpeg's {theirs}")
-
-        if result.test_passed and is_headerless(flac_file):
-            headerless_error = check_headerless_default(flac_file, our_output)
-            if headerless_error:
-                result.test_passed = False
-                result.comparison_result = f"FAIL - {headerless_error}"
-
-    elif result.our_decode_status == "failed":
-        result.test_passed = False
-        if result.ffmpeg_decode_status == "failed":
-            result.comparison_result = "EXPECTED - Both decoders failed (likely invalid file)"
-            result.test_passed = None  # Expected failure, not a real failure
+                result.comparison_result = "FAIL - Could not extract PCM data"
         else:
-            result.comparison_result = "FAIL - Decoder failed but ffmpeg succeeded"
-    else:
-        result.test_passed = None
-        result.comparison_result = "ERROR - Decode status unknown"
+            # Our decoder succeeded but no MD5 and ffmpeg failed
+            result.test_passed = False
+            result.comparison_result = "FAIL - No MD5 available and ffmpeg failed"
+
+    # Secondary check: compare with ffmpeg if both succeeded (for additional validation)
+    if result.ffmpeg_decode_status == "success" and result.md5_match is not None:
+        our_pcm = extract_pcm_from_wav(our_output)
+        ffmpeg_pcm = extract_pcm_from_wav(ffmpeg_output)
+
+        if our_pcm is not None and ffmpeg_pcm is not None:
+            result.ffmpeg_md5 = compute_md5(ffmpeg_pcm)
+            result.pcm_match = (our_pcm == ffmpeg_pcm)
+
+            # Add note if ffmpeg disagrees with MD5 result
+            if result.test_passed and not result.pcm_match:
+                result.comparison_result += " (WARNING: ffmpeg output differs)"
+            elif not result.test_passed and result.pcm_match:
+                result.comparison_result += " (NOTE: ffmpeg output matches despite MD5 fail)"
+            elif result.test_passed and result.pcm_match:
+                result.comparison_result += " + matches ffmpeg"
+
+    # The PCM comparisons skip the WAV header: its sample rate and channel count (from
+    # get_stream_info(), or the first frame of a stream with no STREAMINFO) must match
+    # ffmpeg's too. Not the depth: ffmpeg pads odd depths to the next container size.
+    if result.test_passed and result.ffmpeg_decode_status == "success":
+        ours, theirs = wav_format(our_output), wav_format(ffmpeg_output)
+        if ours is None or theirs is None or ours[:2] != theirs[:2]:
+            result.test_passed = False
+            result.comparison_result = (f"FAIL - WAV rate/channels {ours} differ from "
+                                        f"ffmpeg's {theirs}")
+
+    if result.test_passed and is_headerless(flac_file):
+        headerless_error = check_headerless_default(flac_file, our_output)
+        if headerless_error:
+            result.test_passed = False
+            result.comparison_result = f"FAIL - {headerless_error}"
 
     return result
 
@@ -698,10 +719,8 @@ def test_category(category, flac_files=None):
         # Print immediate result based on test_passed
         if result.test_passed is True:
             print(" PASS")
-        elif result.test_passed is False:
-            print(" FAIL")
         else:
-            print(f" - {result.comparison_result[:40]}")
+            print(f" {result.comparison_result}")
 
     return results
 
@@ -746,12 +765,10 @@ def test_streaming(categories, chunk_sizes=None):
             if passed is True:
                 print(" PASS")
                 chunk_passed += 1
-            elif passed is False:
+            else:
                 print(f" FAIL - {msg}")
                 chunk_failed += 1
                 all_passed = False
-            else:
-                print(f" ? - {msg}")
 
             streaming_results.append({
                 "file": flac_file.name,
@@ -783,13 +800,13 @@ def read_file_bytes(path):
         return None
 
 
-SANITIZER_MARKERS = ("Sanitizer", "runtime error:")
+CRASH_MARKERS = ("Sanitizer", "runtime error:", CRASH_MARKER)
 
 
-def has_sanitizer_report(stdout, stderr):
-    """True when a run's output holds an ASan or UBSan report"""
+def has_crash_report(stdout, stderr):
+    """True when a run ended in a crash or an ASan or UBSan report"""
     output = f"{stdout}\n{stderr}"
-    return any(marker in output for marker in SANITIZER_MARKERS)
+    return any(marker in output for marker in CRASH_MARKERS)
 
 
 def read_output_files(stdout, output):
@@ -1153,8 +1170,7 @@ def compare_32bit_with_native(native_wav, wav_32):
 
 
 def test_32bit_file(flac_file, category):
-    """Test a single FLAC file using --output-32bit and verify correctness. Only a faulty
-    file may fail to decode in both modes; any other category's file must decode."""
+    """Test a single FLAC file using --output-32bit and verify correctness"""
     base_name = Path(flac_file).stem
     output_32bit = RESULTS_DIR / "32bit" / f"{base_name}_32bit.wav"
     output_32bit.parent.mkdir(parents=True, exist_ok=True)
@@ -1163,18 +1179,9 @@ def test_32bit_file(flac_file, category):
     cmd = f'"{FLAC_TO_WAV}" --output-32bit {DECODE_FLAGS} "{flac_file}" "{output_32bit}"'
     success, stdout, stderr = run_command(cmd, timeout=120)
 
-    if not success:
-        # Check if normal decode also fails (expected failure for faulty files). Same flags
-        # as the 32-bit run, so an uncommon stream isn't rejected for lacking one
-        normal_check = RESULTS_DIR / "32bit" / f"{base_name}_normal_check.wav"
-        remove_segment_files(normal_check)
-        cmd_check = f'"{FLAC_TO_WAV}" {DECODE_FLAGS} "{flac_file}" "{normal_check}"'
-        norm_success, _, _ = run_command(cmd_check, timeout=30)
-        if not norm_success:
-            if category != "faulty":
-                return False, "FAIL - Both normal and 32-bit decode failed on a valid file"
-            return None, "EXPECTED - Both normal and 32-bit decode failed"
-        return False, f"Decode failed: {stderr.strip() if stderr else stdout.strip()}"
+    rejection = check_rejection(flac_file, category, success, stdout, stderr)
+    if rejection is not None:
+        return rejection
 
     # Check MD5 verification from output
     expected_md5, computed_md5, md5_passed = extract_md5_verification_from_output(stdout)
@@ -1238,11 +1245,9 @@ def test_32bit_output(category="subset", flac_files=None):
         if passed is True:
             print(" PASS")
             passed_count += 1
-        elif passed is False:
+        else:
             print(f" FAIL - {msg}")
             failed_count += 1
-        else:
-            print(f" ? - {msg}")
 
     print(f"  32-bit output: {passed_count} passed, {failed_count} failed")
     return failed_count == 0
@@ -1278,11 +1283,9 @@ def test_ogg_format_changes(chunk_sizes):
                 passed, msg = compare_segments_with_ffmpeg(str(flac_file), segments, work_dir)
             if passed is True:
                 print(" PASS")
-            elif passed is False:
+            else:
                 print(f" FAIL - {msg}")
                 all_passed = False
-            else:
-                print(f" ? - {msg}")
     return all_passed
 
 
@@ -1296,13 +1299,13 @@ def test_ogg_flac(category="subset", run_normal=True, run_streaming=True, chunk_
     ogg_files, gen_failed = generate_ogg_flac_files(category)
     print(f"  Generated {len(ogg_files)} files, {len(gen_failed)} failed")
     for name in gen_failed:
-        print(f"    SKIP - Could not convert: {name}")
+        print(f"    FAIL - could not convert {name}")
 
     if not ogg_files:
-        print("  No Ogg FLAC files to test!")
-        return True
+        print("  FAIL - no Ogg FLAC files to test")
+        return False
 
-    all_passed = True
+    all_passed = not gen_failed
 
     if run_normal:
         # Normal decode test
@@ -1320,12 +1323,10 @@ def test_ogg_flac(category="subset", run_normal=True, run_streaming=True, chunk_
             if passed is True:
                 print(" PASS")
                 normal_passed += 1
-            elif passed is False:
+            else:
                 print(f" FAIL - {msg}")
                 normal_failed += 1
                 all_passed = False
-            else:
-                print(f" ? - {msg}")
 
         print(f"  Normal Ogg decode: {normal_passed} passed, {normal_failed} failed")
 
@@ -1347,12 +1348,10 @@ def test_ogg_flac(category="subset", run_normal=True, run_streaming=True, chunk_
             if passed is True:
                 print(" PASS")
                 chunk_passed += 1
-            elif passed is False:
+            else:
                 print(f" FAIL - {msg}")
                 chunk_failed += 1
                 all_passed = False
-            else:
-                print(f" ? - {msg}")
 
         print(f"  chunk_size={chunk_size}: {chunk_passed} passed, {chunk_failed} failed")
 
@@ -1367,8 +1366,7 @@ def generate_report(all_results):
     stats = {
         "total": len(all_results),
         "passed": sum(1 for r in all_results if r.test_passed is True),
-        "failed": sum(1 for r in all_results if r.test_passed is False),
-        "errors": sum(1 for r in all_results if r.test_passed is None),
+        "failed": sum(1 for r in all_results if r.test_passed is not True),
     }
 
     # Generate text report
@@ -1383,7 +1381,6 @@ def generate_report(all_results):
         f"Total files tested: {stats['total']}",
         f"Passed (bit-perfect): {stats['passed']} ({stats['passed']*100//stats['total'] if stats['total'] else 0}%)",
         f"Failed: {stats['failed']}",
-        f"Errors/Expected failures: {stats['errors']}",
         "",
     ]
 
@@ -1400,7 +1397,7 @@ def generate_report(all_results):
         ])
 
         for result in category_results:
-            status = "PASS" if result.test_passed is True else "FAIL" if result.test_passed is False else "?"
+            status = "PASS" if result.test_passed is True else "FAIL"
             report_lines.append(f"{status} {result.filename}: {result.comparison_result}")
 
             # Show MD5 details if there was a mismatch
@@ -1511,8 +1508,11 @@ def main():
     else:
         FLAC_TO_WAV = DEFAULT_FLAC_TO_WAV
 
-    if args.categories:
+    if args.categories is not None:
         categories = [s.strip() for s in args.categories.split(",")]
+        unknown = [c for c in categories if c not in TEST_CATEGORIES]
+        if unknown:
+            parser.error(f"unknown categories: {', '.join(map(repr, unknown))}")
     else:
         categories = TEST_CATEGORIES
 
@@ -1522,6 +1522,11 @@ def main():
     run_streaming = args.mode in ("all", "streaming")
     run_32bit = args.mode in ("all", "32bit")
     run_partial = args.mode in ("all", "partial")
+    # Faulty files have no streaming, partial output or Ogg tests, and Ogg has no 32-bit ones
+    any_valid = set(categories) != {"faulty"}
+    if not ((run_flac and (run_normal or run_32bit or any_valid))
+            or (run_ogg and args.mode != "32bit" and any_valid)):
+        parser.error("these options select no tests")
     if args.output_frames:
         output_frames_list = [s.strip() for s in args.output_frames.split(",")]
     else:
@@ -1548,6 +1553,11 @@ def main():
         print("Please clone the test files:")
         print("  git clone --depth 1 https://github.com/ietf-wg-cellar/flac-test-files.git test/flac-test-files")
         return 1
+
+    for category in categories:
+        if not any((TEST_FILES_DIR / category).glob("*.flac")):
+            print(f"Error: no FLAC files in {TEST_FILES_DIR / category}")
+            return 1
 
     # Check ffmpeg
     success, _, _ = run_command("ffmpeg -version")
@@ -1586,14 +1596,12 @@ def main():
             stats = {
                 "total": len(all_results),
                 "passed": sum(1 for r in all_results if r.test_passed is True),
-                "failed": sum(1 for r in all_results if r.test_passed is False),
-                "errors": sum(1 for r in all_results if r.test_passed is None),
+                "failed": sum(1 for r in all_results if r.test_passed is not True),
             }
 
             print(f"Total: {stats['total']} files")
             print(f"Passed: {stats['passed']} ({stats['passed']*100//stats['total'] if stats['total'] else 0}%)")
             print(f"Failed: {stats['failed']}")
-            print(f"Errors/Expected: {stats['errors']}")
             print()
             print(f"Full report saved to: {report_file}")
             print(f"JSON report saved to: {json_file}")
@@ -1670,17 +1678,19 @@ def main():
 
     if run_ogg and run_partial and ("subset" in categories or "uncommon" in categories):
         ogg_inputs = []
-        change_passed = True
+        converted = True
         if "subset" in categories:
             ogg_files, gen_failed = generate_ogg_flac_files("subset")
+            converted = not gen_failed
             for name in gen_failed:
-                print(f"    SKIP - Could not convert: {name}")
+                print(f"    FAIL - could not convert {name}")
             ogg_inputs += [ogg for _, ogg in ogg_files]
         if "uncommon" in categories:
             change_pairs, change_passed = format_change_ogg_files()
+            converted = converted and change_passed
             ogg_inputs += [str(ogg) for _, ogg in change_pairs]
         if not test_partial_output(ogg_inputs, RESULTS_DIR / "partial" / "ogg",
-                                   "Ogg FLAC", output_frames_list) or not change_passed:
+                                   "Ogg FLAC", output_frames_list) or not converted:
             any_failed = True
             print("\nOgg FLAC partial output tests: SOME FAILURES")
         else:

@@ -50,6 +50,7 @@
 #endif
 
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -59,6 +60,14 @@
 // Test vectors, depths, block sizes and expected sizes are literal throughout;
 // naming each would only obscure what is being checked.
 // NOLINTBEGIN(readability-magic-numbers)
+
+#ifdef TEST_COUNT_ALLOCATIONS
+// Declared here because GCC, whose ASan has it, installs no header that does
+// NOLINTNEXTLINE(bugprone-reserved-identifier,readability-identifier-naming): fixed ASan name
+extern "C" int __sanitizer_install_malloc_and_free_hooks(void (*malloc_hook)(const volatile void*,
+                                                                             size_t),
+                                                         void (*free_hook)(const volatile void*));
+#endif
 
 namespace {
 
@@ -275,20 +284,57 @@ void check_config_validation() {
 // No allocation
 // ============================================================================
 
-void check_no_allocation() {
-    std::printf("\nEvery configuration works without allocating:\n");
+#ifdef TEST_COUNT_ALLOCATIONS
+uint32_t allocations = 0;
 
-    // The work buffer lives in the object, so no format needs an allocation.
-    const FLACEncoderOptions options = make_options(BLOCK);
-    check("6 channels", first_use(make_format(6, 16), options), FLAC_ENCODER_SUCCESS);
-    check("24-bit stereo", first_use(make_format(2, 24), options), FLAC_ENCODER_SUCCESS);
-    check("32-bit stereo (33-bit side)", first_use(make_format(2, 32), options),
-          FLAC_ENCODER_SUCCESS);
-    check("12-bit mono (left-justified, needs unpacking)", first_use(make_format(1, 12), options),
-          FLAC_ENCODER_SUCCESS);
-    check("8-bit mono (1-byte samples)", first_use(make_format(1, 8), options),
-          FLAC_ENCODER_SUCCESS);
+void count_allocation(const volatile void* /*ptr*/, size_t /*size*/) {
+    allocations++;
 }
+
+void ignore_free(const volatile void* /*ptr*/) {}
+
+// ASan's hooks see malloc() and new alike
+void check_no_allocation() {
+    std::printf("\nNo configuration allocates, with every option on:\n");
+
+    check_true("allocation hooks installed",
+               __sanitizer_install_malloc_and_free_hooks(count_allocation, ignore_free) != 0);
+    FLACEncoderOptions options = make_options(BLOCK);
+    options.lpc = true;
+    options.max_lpc_order = FLACEncoder::MAX_LPC_ORDER;
+    options.lpc_stereo_search = true;
+    options.lpc_window_subdivisions = FLACEncoder::MAX_LPC_WINDOW_SUBDIVISIONS;
+    options.max_rice_partition_order = FLACEncoder::MAX_RICE_PARTITION_ORDER;
+    for (const PcmFormat& format : {make_format(6, 16), make_format(2, 16), make_format(2, 24),
+                                    make_format(2, 32), make_format(1, 12), make_format(1, 8)}) {
+        const uint32_t before_buffers = allocations;
+        std::vector<uint8_t> in(static_cast<size_t>(BLOCK) * format.bytes_per_frame());
+        for (size_t i = 0; i < in.size(); i++) {
+            in[i] = static_cast<uint8_t>((i * 7) ^ (i >> 5));
+        }
+        std::vector<uint8_t> out(FLACEncoder::get_max_output_bytes(format, options));
+        const bool counting = allocations != before_buffers;
+
+        const uint32_t before = allocations;
+        FLACEncoder e(format, options);
+        size_t consumed = 0;
+        size_t written = 0;
+        const bool ok = e.write_header(out.data(), out.size(), written) == FLAC_ENCODER_SUCCESS &&
+                        e.encode(in.data(), in.size(), out.data(), out.size(), consumed, written) ==
+                            FLAC_ENCODER_SUCCESS &&
+                        e.finish(in.data(), in.size() / 2, out.data(), out.size(), written) ==
+                            FLAC_ENCODER_SUCCESS;
+        e.reset(format, options);
+        const uint32_t made = allocations - before;
+
+        char label[64];
+        std::snprintf(label, sizeof(label), "%u-bit, %u channels: allocations",
+                      format.bits_per_sample(), format.num_channels());
+        check_true("the test's own buffers are counted, and the encode works", counting && ok);
+        check(label, made, 0);
+    }
+}
+#endif
 
 // ============================================================================
 // encode() / finish() arguments and stream lifecycle
@@ -1264,6 +1310,25 @@ std::vector<uint8_t> make_stretches(uint32_t n, uint32_t channels, uint32_t bits
     return out;
 }
 
+// Stereo tones of different frequencies, the left one louder, under the same
+// noise in both channels
+std::vector<uint8_t> make_common_noise(uint32_t n, uint32_t bits) {
+    const uint32_t bytes = (bits + 7) / 8;
+    const double full = static_cast<double>(1U << (bits - 1));
+    std::vector<uint8_t> out(static_cast<size_t>(n) * 2 * bytes);
+    uint32_t state = 0x2545F491U;
+    for (uint32_t i = 0; i < n; i++) {
+        state = (state * 1664525U) + 1013904223U;
+        const double noise = 0.03 * ((static_cast<double>(state >> 8) / 8388608.0) - 1.0);
+        const double left = (0.4 * std::sin(1.3 * i)) + noise;
+        const double right = (0.1 * std::sin(2.1 * i)) + noise;
+        uint8_t* const dst = &out[static_cast<size_t>(i) * 2 * bytes];
+        pack_sample(dst, static_cast<int32_t>(full * left), bits, bytes, 0);
+        pack_sample(dst + bytes, static_cast<int32_t>(full * right), bits, bytes, 0);
+    }
+    return out;
+}
+
 // Encode `packed` whole and return the stream's size, or 0 on failure.
 size_t encoded_size(const PcmFormat& format, const FLACEncoderOptions& options,
                     const std::vector<uint8_t>& packed,
@@ -1361,6 +1426,25 @@ void check_lpc() {
                 check_true(label, !without.empty() && with == without && searched == without);
             }
         }
+    }
+
+    // The stereo search has to beat LPC with Pass A's assignment: tones, louder
+    // on the left, under noise common to both channels. The fixed predictors
+    // price left/right lowest, but LPC codes the noiseless side for almost
+    // nothing.
+    for (const uint32_t bits : {12U, 16U, 20U, 24U}) {
+        if (!FLACEncoder::LPC_AVAILABLE || beyond_lpc_depth(bits)) {
+            continue;
+        }
+        const std::vector<uint8_t> in = make_common_noise(BLOCK * 3, bits);
+        FLACEncoderOptions options = make_lpc_options(BLOCK, 8);
+        const size_t plain = encoded_size(make_format(2, bits), options, in);
+        options.lpc_stereo_search = true;
+        const size_t searched = encoded_size(make_format(2, bits), options, in);
+        char label[96];
+        std::snprintf(label, sizeof(label), "%u-bit: stereo search smaller than LPC (%zu vs %zu)",
+                      bits, searched, plain);
+        check_true(label, searched != 0 && searched < plain);
     }
 
     // Streams deeper than this build's LPC reaches ignore the option, stereo
@@ -2194,7 +2278,9 @@ int main() {  // NOLINT(bugprone-exception-escape)
     std::printf("test_encoder_config: FLACEncoder API contract and validation\n\n");
 
     check_config_validation();
+#ifdef TEST_COUNT_ALLOCATIONS
     check_no_allocation();
+#endif
     check_encode_arguments();
     check_finish_and_lifecycle();
     check_header();
