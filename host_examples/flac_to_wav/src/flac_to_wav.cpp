@@ -804,6 +804,11 @@ int main(int argc, char* argv[]) {  // NOLINT(bugprone-exception-escape)
             }
             if (step == Step::DONE) {
                 done = true;
+                if (offset < chunk_len || std::fgetc(flac_file) != EOF) {
+                    std::fprintf(stderr,
+                                 "Warning: the file goes on after the Ogg stream's last page; the "
+                                 "rest was not decoded\n");
+                }
                 break;
             }
             if (step == Step::NEED_DATA) {
@@ -812,7 +817,7 @@ int main(int argc, char* argv[]) {  // NOLINT(bugprone-exception-escape)
         }
     }
 
-    std::printf("Reached end of file.\n");
+    std::printf(done ? "Reached end of stream.\n" : "Reached end of file.\n");
 
     if (segments.empty()) {
         // No HEADER_READY: a truncated header, or with no fLaC header, no frame found before

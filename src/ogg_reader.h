@@ -47,7 +47,8 @@ public:
     /// @brief Get the next FLAC data
     /// @param[in,out] consumed The position in `input`: moves past what is read, `chunk` included
     /// @return FLAC_DECODER_SUCCESS: `chunk` is set.
-    ///         FLAC_DECODER_NEED_MORE_DATA, FLAC_DECODER_END_OF_STREAM: no more in this input.
+    ///         FLAC_DECODER_NEED_MORE_DATA: no more in this input.
+    ///         FLAC_DECODER_END_OF_STREAM: the last page is done. What follows it is left unread.
     ///         FLAC_DECODER_ERROR_SYNC_NOT_FOUND: bytes to skip in a packet, once a packet.
     ///         FLAC_DECODER_ERROR_OGG_DEMUX, FLAC_DECODER_ERROR_OGG_BAD_HEADER: fatal.
     FLACDecoderResult read(const uint8_t* input, size_t input_length, size_t& consumed,

@@ -336,9 +336,10 @@ public:
     ///         FLAC_DECODER_SUCCESS when samples were output (a whole frame, or with a
     ///         buffer smaller than the frame, the part that fit)
     ///         FLAC_DECODER_NEED_MORE_DATA when more input is needed
-    ///         FLAC_DECODER_END_OF_STREAM after an Ogg FLAC stream's last page. Native FLAC has
-    ///         no end marker, so it never returns this: stop once the input has run out and no
-    ///         samples are pending, which a stream cut short looks like too
+    ///         FLAC_DECODER_END_OF_STREAM after an Ogg FLAC stream's last page. What follows it
+    ///         is not consumed, so a chained stream can be decoded from there after a reset().
+    ///         Native FLAC has no end marker, so it never returns this: stop once the input has
+    ///         run out and no samples are pending, which a stream cut short looks like too
     ///         FLAC_DECODER_STREAM_INFO_CHANGED when a frame's sample rate, channel count, or
     ///         bit depth differs from the stream's and format changes are enabled
     ///         (recoverable, see the note below); FLAC_DECODER_ERROR_FRAME_MISMATCH when they
