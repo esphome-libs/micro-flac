@@ -105,12 +105,19 @@ FLACEncoderOptions make_options(uint32_t block_size) {
 }
 
 // Result of the first call on a fresh encoder, which is where the
-// constructor's verdict on the configuration surfaces.
+// constructor's verdict on the configuration surfaces. The static
+// get_max_output_bytes() must agree with it.
 FLACEncoderResult first_use(const PcmFormat& format, const FLACEncoderOptions& options) {
     FLACEncoder e(format, options);
     std::vector<uint8_t> out(FLACEncoder::HEADER_BYTES);
     size_t written = 0;
-    return e.write_header(out.data(), out.size(), written);
+    const FLACEncoderResult result = e.write_header(out.data(), out.size(), written);
+    const size_t static_bytes = FLACEncoder::get_max_output_bytes(format, options);
+    if (static_bytes != e.get_max_output_bytes() ||
+        (static_bytes != 0) != (result == FLAC_ENCODER_SUCCESS)) {
+        check_true("static get_max_output_bytes() matches the encoder", false);
+    }
+    return result;
 }
 
 // ============================================================================

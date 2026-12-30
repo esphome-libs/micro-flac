@@ -436,6 +436,14 @@ public:
         return this->max_output_bytes_;
     }
 
+    /// @brief The same size for a given configuration, without constructing an encoder
+    ///
+    /// @param format Layout of the PCM bytes to encode
+    /// @param options Compression settings
+    /// @return Bytes, or 0 if the configuration is unsupported
+    static size_t get_max_output_bytes(const PcmFormat& format,
+                                       const FLACEncoderOptions& options = FLACEncoderOptions());
+
     /// @brief Input bytes that one encode() call consumes
     /// @return block_size * PcmFormat::bytes_per_frame(), or 0 if the
     ///         configuration is unsupported

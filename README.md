@@ -270,6 +270,7 @@ Every format is unpacked 256 samples per channel at a time into a 2 KB buffer in
 | `reset()` | Reset stream state for encoding a new stream (preserves configuration) |
 | `reset(format, options = {})` | Reset and reconfigure, leaving the encoder as the constructor would. Never fails; a rejected configuration is reported by the next call. Re-check the output buffer against `get_max_output_bytes()` afterwards |
 | `get_max_output_bytes()` | Output buffer size that fits the header and every frame; constant until `reset(format, options)` reconfigures the encoder |
+| `FLACEncoder::get_max_output_bytes(format, options = {})` | Static: the same size without constructing an encoder, or 0 if the configuration is unsupported |
 | `get_input_block_bytes()` | Input bytes one `encode()` call consumes (`block_size * num_channels * bytes_per_sample`) |
 | `get_total_samples_encoded()` | Samples per channel encoded in the current stream |
 | `get_pcm_format()` / `get_options()` | The current configuration, from the constructor or the last `reset(format, options)` |

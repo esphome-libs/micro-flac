@@ -1554,6 +1554,53 @@ FLACEncoderResult FLACEncoder::finish(const uint8_t* input, size_t input_len, ui
 }
 
 // ============================================================================
+// FLACEncoder: Buffer Helpers
+// ============================================================================
+
+size_t FLACEncoder::get_max_output_bytes(const PcmFormat& format,
+                                         const FLACEncoderOptions& options) {
+    const uint32_t num_channels = format.num_channels();
+    const uint32_t bits_per_sample = format.bits_per_sample();
+    const uint32_t block_size = options.block_size;
+
+    if (num_channels < 1 || num_channels > MAX_CHANNELS) {
+        return 0;
+    }
+    if (bits_per_sample < MIN_BITS_PER_SAMPLE || bits_per_sample > MAX_BITS_PER_SAMPLE) {
+        return 0;
+    }
+    if (block_size < MIN_BLOCK_SIZE || block_size > MAX_BLOCK_SIZE) {
+        return 0;
+    }
+    if (options.lpc && (options.max_lpc_order < 1 || options.max_lpc_order > MAX_LPC_ORDER)) {
+        return 0;
+    }
+    if (options.lpc && (options.lpc_window_subdivisions < 1 ||
+                        options.lpc_window_subdivisions > MAX_LPC_WINDOW_SUBDIVISIONS)) {
+        return 0;
+    }
+    if (options.max_rice_partition_order > MAX_RICE_PARTITION_ORDER) {
+        return 0;
+    }
+    SampleRateCode rate;
+    if (!select_sample_rate_code(format.sample_rate(), rate)) {
+        return 0;
+    }
+
+    // The worst frame is all VERBATIM (see fixed_subframe_budget()), with a
+    // stereo side subframe one bit deeper. Per channel: a subframe header
+    // byte, the samples and a byte of slack.
+    const size_t bound_bps = bits_per_sample + ((num_channels == 2) ? 1U : 0U);
+    const size_t verbatim_payload_bytes = (static_cast<size_t>(block_size) * bound_bps + 7) / 8;
+    const size_t per_channel_bytes = 1 + verbatim_payload_bytes + 1;
+    const size_t frame_bound = FRAME_HEADER_MAX_WRITE_LENGTH +
+                               static_cast<size_t>(num_channels) * per_channel_bytes +
+                               1     // byte-alignment padding
+                               + 2;  // CRC-16
+    return (frame_bound > HEADER_BYTES) ? frame_bound : HEADER_BYTES;
+}
+
+// ============================================================================
 // FLACEncoder: Private Helpers
 // ============================================================================
 
@@ -1564,7 +1611,6 @@ void FLACEncoder::configure(const PcmFormat& format, const FLACEncoderOptions& o
     // Clear everything derived from a previous configuration first, so a
     // rejected one leaves the same state as a freshly constructed encoder
     this->config_result_ = FLAC_ENCODER_ERROR_BAD_CONFIG;
-    this->max_output_bytes_ = 0;
     this->input_block_bytes_ = 0;
     this->bits_per_sample_code_ = 0;
     this->sample_rate_code_ = 0;
@@ -1578,33 +1624,13 @@ void FLACEncoder::configure(const PcmFormat& format, const FLACEncoderOptions& o
 
     // Only validates and precomputes; config_result_ stays BAD_CONFIG unless
     // everything checks out.
-    const uint32_t num_channels = format.num_channels();
+    this->max_output_bytes_ = get_max_output_bytes(format, options);
+    SampleRateCode rate;
+    if (this->max_output_bytes_ == 0 || !select_sample_rate_code(format.sample_rate(), rate)) {
+        return;
+    }
     const uint32_t bits_per_sample = format.bits_per_sample();
     const uint32_t block_size = options.block_size;
-
-    if (num_channels < 1 || num_channels > MAX_CHANNELS) {
-        return;
-    }
-    if (bits_per_sample < MIN_BITS_PER_SAMPLE || bits_per_sample > MAX_BITS_PER_SAMPLE) {
-        return;
-    }
-    if (block_size < MIN_BLOCK_SIZE || block_size > MAX_BLOCK_SIZE) {
-        return;
-    }
-    if (options.lpc && (options.max_lpc_order < 1 || options.max_lpc_order > MAX_LPC_ORDER)) {
-        return;
-    }
-    if (options.lpc && (options.lpc_window_subdivisions < 1 ||
-                        options.lpc_window_subdivisions > MAX_LPC_WINDOW_SUBDIVISIONS)) {
-        return;
-    }
-    if (options.max_rice_partition_order > MAX_RICE_PARTITION_ORDER) {
-        return;
-    }
-    SampleRateCode rate;
-    if (!select_sample_rate_code(format.sample_rate(), rate)) {
-        return;
-    }
 
     this->bits_per_sample_code_ = select_bits_per_sample_code(bits_per_sample);
     this->sample_rate_code_ = rate.code;
@@ -1615,24 +1641,13 @@ void FLACEncoder::configure(const PcmFormat& format, const FLACEncoderOptions& o
     if (options.lpc && bits_per_sample <= MAX_LPC_BITS_PER_SAMPLE) {
         this->lpc_max_order_ = options.max_lpc_order;
         this->lpc_precision_ = static_cast<uint8_t>(lpc_precision(bits_per_sample, block_size));
-        this->lpc_stereo_search_ = options.lpc_stereo_search && (num_channels == 2);
+        this->lpc_stereo_search_ = options.lpc_stereo_search && (format.num_channels() == 2);
     }
 #endif
 #ifndef MICRO_FLAC_ENCODER_DISABLE_RICE_PARTITIONS
     this->max_partition_order_ = options.max_rice_partition_order;
 #endif
 
-    // The worst frame is all VERBATIM (see fixed_subframe_budget()), with a
-    // stereo side subframe one bit deeper. Per channel: a subframe header
-    // byte, the samples and a byte of slack.
-    const size_t bound_bps = bits_per_sample + ((num_channels == 2) ? 1U : 0U);
-    const size_t verbatim_payload_bytes = (static_cast<size_t>(block_size) * bound_bps + 7) / 8;
-    const size_t per_channel_bytes = 1 + verbatim_payload_bytes + 1;
-    const size_t frame_bound = FRAME_HEADER_MAX_WRITE_LENGTH +
-                               static_cast<size_t>(num_channels) * per_channel_bytes +
-                               1     // byte-alignment padding
-                               + 2;  // CRC-16
-    this->max_output_bytes_ = (frame_bound > HEADER_BYTES) ? frame_bound : HEADER_BYTES;
     this->input_block_bytes_ = static_cast<size_t>(block_size) * format.bytes_per_frame();
 
     this->config_result_ = FLAC_ENCODER_SUCCESS;
