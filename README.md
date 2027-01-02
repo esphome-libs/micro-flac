@@ -391,10 +391,10 @@ On a host the encoder can trade time for size as reference `flac -8` does. Two m
 
 | Settings | 16-bit size | Apple M1 Max | Core i5-4590 | 24-bit size | Apple M1 Max | Core i5-4590 |
 | -------- | ----------- | ------------ | ------------ | ----------- | ------------ | ------------ |
-| `lpc_window_subdivisions` 1 | 54.19% | 1.6 s | 2.3 s | 57.05% | 2.3 s | 3.6 s |
-| `lpc_window_subdivisions` 2 | 54.10% | 2.4 s | 3.6 s | 56.77% | 3.6 s | 6.1 s |
-| `lpc_window_subdivisions` 3 | 54.08% | 3.2 s | 5.0 s | 56.70% | 4.8 s | 8.8 s |
-| `flac -8` | 54.12% | 3.3 s | 6.5 s | 56.69% | 5.6 s | 10.4 s |
+| `lpc_window_subdivisions` 1 | 54.19% | 1.4 s | 2.3 s | 57.05% | 2.1 s | 3.5 s |
+| `lpc_window_subdivisions` 2 | 54.10% | 2.2 s | 3.6 s | 56.77% | 3.3 s | 6.1 s |
+| `lpc_window_subdivisions` 3 | 54.08% | 3.0 s | 4.9 s | 56.70% | 4.6 s | 8.7 s |
+| `flac -8` | 54.12% | 3.4 s | 6.5 s | 56.69% | 5.6 s | 10.4 s |
 
 `wav_to_flac` also takes `flac`'s levels `-0` to `-8`; [its README](host_examples/wav_to_flac/README.md#compression-levels) compares the two at each.
 
@@ -402,10 +402,10 @@ On x86-64 the encoder's loops run in AVX2 where the processor has it, as in the 
 
 | Settings | 16-bit AVX2 | 16-bit C++ | 24-bit AVX2 | 24-bit C++ |
 | -------- | ----------- | ---------- | ----------- | ---------- |
-| Defaults | 1.4 s | 2.0 s | 1.7 s | 2.3 s |
-| `lpc`, order 8 | 1.7 s | 3.3 s | 2.6 s | 4.5 s |
-| `lpc` order 12 + search + partitions | 2.3 s | 4.7 s | 3.6 s | 6.6 s |
-| The same with `lpc_window_subdivisions` 2 | 3.6 s | 8.4 s | 6.1 s | 12.8 s |
+| Defaults | 1.3 s | 1.9 s | 1.5 s | 2.2 s |
+| `lpc`, order 8 | 1.6 s | 3.1 s | 2.4 s | 4.4 s |
+| `lpc` order 12 + search + partitions | 2.3 s | 4.6 s | 3.5 s | 6.5 s |
+| The same with `lpc_window_subdivisions` 2 | 3.6 s | 8.2 s | 6.1 s | 12.7 s |
 
 ### Memory Usage
 

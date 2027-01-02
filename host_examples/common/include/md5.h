@@ -88,8 +88,10 @@ private:
         return (x & y) | (~x & z);
     }
 
+    // The halves share no bits, so adding them is the same as an OR. The compiler can then add
+    // (y & ~z) before x, the previous step's result, is ready.
     static inline uint32_t G(uint32_t x, uint32_t y, uint32_t z) {
-        return (x & z) | (y & ~z);
+        return (x & z) + (y & ~z);
     }
 
     static inline uint32_t H(uint32_t x, uint32_t y, uint32_t z) {
@@ -100,8 +102,14 @@ private:
         return y ^ (x | ~z);
     }
 
+    // On arm64, Clang merges the shifts of a written-out rotate into the add that follows it, which
+    // makes the whole hash 30% slower than a rotate instruction does
     static inline uint32_t rotate_left(uint32_t x, uint32_t n) {
+#if defined(__clang__)
+        return __builtin_rotateleft32(x, n);
+#else
         return (x << n) | (x >> (32 - n));
+#endif
     }
 
     static inline void FF(uint32_t& a, uint32_t b, uint32_t c, uint32_t d, uint32_t x, uint32_t s,
