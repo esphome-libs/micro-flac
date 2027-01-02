@@ -46,6 +46,14 @@ function(flac_configure_host TARGET SOURCE_DIR)
         target_compile_options(${TARGET} PRIVATE
             "SHELL:-Xclang -mllvm" "SHELL:-Xclang -inline-threshold=10000"
         )
+
+        # Clang's SLP vectorizer makes the per-order LPC restoration loops up
+        # to 3.6x slower: each prediction then loads whole vectors of samples
+        # that were just stored one at a time. The flag must follow -O3, which
+        # turns the vectorizer back on; source options come last, while
+        # CMAKE_CXX_FLAGS come first.
+        set_property(SOURCE ${SOURCE_DIR}/src/lpc.cpp
+            APPEND PROPERTY COMPILE_OPTIONS -fno-slp-vectorize)
     endif()
 
     # C++ standard

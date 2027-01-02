@@ -387,14 +387,14 @@ A chip before revision 3.0, at 360 MHz, runs most of the same kernels: the defau
 
 On a typical music corpus LPC gains more (7-9%) than on this clip. A desktop CPU encodes some 40-200 times faster. LPC on 24-bit audio needs more than 32-bit arithmetic, hence its lower speed. The 16-bit vector multipliers do not cover it, nor the stereo search's 17-bit side channel.
 
-On a host the encoder can trade time for size as reference `flac -8` does. Two minutes each of 18 music tracks (12 at 16 bits, 6 at 24) on one core, with `lpc` order 12, `lpc_stereo_search` and `max_rice_partition_order` 6, timing the whole `wav_to_flac` and `flac` commands (`flac` 1.5.0 on the M1, 1.4.2 on the i5):
+On a host the encoder can trade time for size as reference `flac -8` does. Two minutes each of 18 music tracks (12 at 16 bits, 6 at 24) on one core, with `lpc` order 12, `lpc_stereo_search` and `max_rice_partition_order` 6, timing the whole `wav_to_flac` and `flac` commands (`flac` 1.5.0 built from source with its default flags, since packaged builds can be much slower: Homebrew's is optimized for size):
 
 | Settings | 16-bit size | Apple M1 Max | Core i5-4590 | 24-bit size | Apple M1 Max | Core i5-4590 |
 | -------- | ----------- | ------------ | ------------ | ----------- | ------------ | ------------ |
 | `lpc_window_subdivisions` 1 | 54.19% | 1.6 s | 2.3 s | 57.05% | 2.3 s | 3.6 s |
 | `lpc_window_subdivisions` 2 | 54.10% | 2.4 s | 3.6 s | 56.77% | 3.6 s | 6.1 s |
 | `lpc_window_subdivisions` 3 | 54.08% | 3.2 s | 5.0 s | 56.70% | 4.8 s | 8.8 s |
-| `flac -8` | 54.12% | 5.0 s | 9.4 s | 56.69% | 7.2 s | 15.1 s |
+| `flac -8` | 54.12% | 3.3 s | 6.5 s | 56.69% | 5.6 s | 10.4 s |
 
 `wav_to_flac` also takes `flac`'s levels `-0` to `-8`; [its README](host_examples/wav_to_flac/README.md#compression-levels) compares the two at each.
 
